@@ -214,33 +214,60 @@ namespace
 	}
 }
 
+struct BvhModelHeader
+{
+	float mins[3];
+	float maxs[3];
+	float lightspot[3];
+	float lightspot_r2;
+	uint32_t root;
+};
+
 bool ExportStudioBVH( std::vector<float> &out )
 {
-	if( !g_studio_bounds_valid || num_models <= 0 )
+	const bool has_studio = ( g_studio_bounds_valid && num_models > 0 );
+	const bool has_opaque = ( g_opaque_face_count > 0 );
+	if( !has_studio && !has_opaque )
 		return false;
 
 	std::vector<int> valid_models;
-	valid_models.reserve( num_models );
-	for( int i = 0; i < num_models; i++ )
+	if( has_studio )
 	{
-		if( models[i].mesh.GetMesh() )
-			valid_models.push_back( i );
+		valid_models.reserve( num_models );
+		for( int i = 0; i < num_models; i++ )
+		{
+			if( models[i].mesh.GetMesh() )
+				valid_models.push_back( i );
+		}
 	}
-	if( valid_models.empty() )
+	if( valid_models.empty() && !has_opaque )
 		return false;
 
 	std::vector<StudioTriBuild> all_tris;
 	std::vector<StudioBvhNode> all_nodes;
-	std::vector<uint32_t> model_roots( valid_models.size(), 0xFFFFFFFEu );
+	std::vector<BvhModelHeader> headers;
+	headers.reserve( valid_models.size() + ( has_opaque ? (size_t)g_opaque_face_count : 0u ));
 	std::vector<AlphaTexPacked> alpha_texs;
 	std::vector<uint32_t> alpha_words;
 	std::map<std::pair<const void*, int>, int> alpha_tex_map;
 
+	float global_mins[3] = {  1e30f,  1e30f,  1e30f };
+	float global_maxs[3] = { -1e30f, -1e30f, -1e30f };
+	auto expand_global = [&]( const float mn[3], const float mx[3] )
+	{
+		for( int k = 0; k < 3; k++ )
+		{
+			if( mn[k] < global_mins[k] ) global_mins[k] = mn[k];
+			if( mx[k] > global_maxs[k] ) global_maxs[k] = mx[k];
+		}
+	};
+
 	for( size_t mi = 0; mi < valid_models.size(); mi++ )
 	{
 		const int idx = valid_models[mi];
-		mmesh_t *pMesh = models[idx].mesh.GetMesh();
-		const void *extradata = models[idx].extradata;
+		model_t &m = models[idx];
+		mmesh_t *pMesh = m.mesh.GetMesh();
+		const void *extradata = m.extradata;
 		const uint32_t tri_start = (uint32_t)all_tris.size();
 
 		for( uint f = 0; f < pMesh->numfacets; f++ )
@@ -299,11 +326,138 @@ bool ExportStudioBVH( std::vector<float> &out )
 			all_tris.push_back( tb );
 		}
 
-		if( all_tris.size() > tri_start )
+		BvhModelHeader hdr;
+		for( int k = 0; k < 3; k++ )
 		{
-			model_roots[mi] = BuildStudioBVHRecursive( all_tris, all_nodes, tri_start, (uint32_t)all_tris.size(), 0 );
+			hdr.mins[k] = (float)g_studio_mins[idx][k];
+			hdr.maxs[k] = (float)g_studio_maxs[idx][k];
+			hdr.lightspot[k] = m.has_lightspot ? (float)m.lightspot[k] : 0.0f;
 		}
+		hdr.lightspot_r2 = m.has_lightspot ? (float)( m.lightspot_radius * m.lightspot_radius ) : 0.0f;
+		hdr.root = ( all_tris.size() > tri_start )
+			? BuildStudioBVHRecursive( all_tris, all_nodes, tri_start, (uint32_t)all_tris.size(), 0 )
+			: 0xFFFFFFFEu;
+		expand_global( hdr.mins, hdr.maxs );
+		headers.push_back( hdr );
 	}
+
+	// Append opaque brush entities (g_opaque_face_list) to the same BVH:
+	// - Plain solid opaque brushes (including '{' alpha-tested grates/fences) are
+	//   raytraced natively on the GPU with zero shader changes.
+	// - Transparent (colored glass) or switchable-style opaque brushes emit an AABB
+	//   with root = 0xFFFFFFFFu so only samples whose rays hit them fall back to CPU.
+	for( unsigned oi = 0; oi < g_opaque_face_count; oi++ )
+	{
+		const opaqueList_t &op = g_opaque_face_list[oi];
+		if( op.modelnum < 0 || op.modelnum >= g_nummodels )
+			continue;
+		const dmodel_t &dm = g_dmodels[op.modelnum];
+
+		BvhModelHeader hdr;
+		for( int k = 0; k < 3; k++ )
+		{
+			hdr.mins[k] = (float)( dm.mins[k] + op.origin[k] ) - 1.0f;
+			hdr.maxs[k] = (float)( dm.maxs[k] + op.origin[k] ) + 1.0f;
+			hdr.lightspot[k] = 0.0f;
+		}
+		hdr.lightspot_r2 = 0.0f;
+
+		if( op.transparency || op.style != -1 )
+		{
+			hdr.root = 0xFFFFFFFFu;
+			expand_global( hdr.mins, hdr.maxs );
+			headers.push_back( hdr );
+			continue;
+		}
+
+		const uint32_t tri_start = (uint32_t)all_tris.size();
+		for( int fi = dm.firstface; fi < dm.firstface + dm.numfaces; fi++ )
+		{
+			const dface_t &df = g_dfaces[fi];
+			if( df.numedges < 3 )
+				continue;
+
+			const texinfo_t &ti = g_texinfo[df.texinfo];
+			const radtexture_t &tex = g_textures[ti.miptex];
+			int alpha_tex = -1;
+			if( tex.name[0] == '{' && tex.canvas != NULL && tex.width > 0 && tex.height > 0 )
+			{
+				const auto key = std::make_pair( (const void *)tex.canvas, ti.miptex );
+				auto it = alpha_tex_map.find( key );
+				if( it == alpha_tex_map.end() )
+				{
+					const uint32_t w = (uint32_t)tex.width;
+					const uint32_t h = (uint32_t)tex.height;
+					const uint32_t npix = w * h;
+					const uint32_t nwords = ( npix + 31u ) >> 5u;
+					const uint32_t wofs = (uint32_t)alpha_words.size();
+					alpha_words.resize( wofs + nwords, 0u );
+					for( uint32_t p = 0; p < npix; p++ )
+					{
+						if( tex.canvas[p] != 0xFF )
+							alpha_words[wofs + ( p >> 5u )] |= ( 1u << ( p & 31u ));
+					}
+					alpha_tex = (int)alpha_texs.size();
+					alpha_texs.push_back( AlphaTexPacked{ w, h, wofs } );
+					alpha_tex_map[key] = alpha_tex;
+				}
+				else
+				{
+					alpha_tex = it->second;
+				}
+			}
+
+			const int nverts = df.numedges;
+			std::vector<float> vx( (size_t)nverts ), vy( (size_t)nverts ), vz( (size_t)nverts );
+			std::vector<float> vs( (size_t)nverts, 0.0f ), vt( (size_t)nverts, 0.0f );
+			const float inv_w = ( alpha_tex >= 0 ) ? ( 1.0f / (float)tex.width ) : 0.0f;
+			const float inv_h = ( alpha_tex >= 0 ) ? ( 1.0f / (float)tex.height ) : 0.0f;
+			for( int ei = 0; ei < nverts; ei++ )
+			{
+				const int e = g_dsurfedges[df.firstedge + ei];
+				const vec_t *vl = g_dvertexes[( e >= 0 ) ? g_dedges[e].v[0] : g_dedges[-e].v[1]].point;
+				vx[ei] = (float)( vl[0] + op.origin[0] );
+				vy[ei] = (float)( vl[1] + op.origin[1] );
+				vz[ei] = (float)( vl[2] + op.origin[2] );
+				if( alpha_tex >= 0 )
+				{
+					vs[ei] = (float)( DotProduct( vl, ti.vecs[0] ) + ti.vecs[0][3] ) * inv_w;
+					vt[ei] = (float)( DotProduct( vl, ti.vecs[1] ) + ti.vecs[1][3] ) * inv_h;
+				}
+			}
+
+			for( int k = 1; k + 1 < nverts; k++ )
+			{
+				StudioTriBuild tb;
+				tb.alpha_tex = alpha_tex;
+				const float p0[3] = { vx[0], vy[0], vz[0] };
+				const float p1[3] = { vx[k], vy[k], vz[k] };
+				const float p2[3] = { vx[k + 1], vy[k + 1], vz[k + 1] };
+				for( int a = 0; a < 3; a++ )
+				{
+					tb.v0[a] = p0[a];
+					tb.e1[a] = p1[a] - p0[a];
+					tb.e2[a] = p2[a] - p0[a];
+					tb.mins[a] = std::min( p0[a], std::min( p1[a], p2[a] ));
+					tb.maxs[a] = std::max( p0[a], std::max( p1[a], p2[a] ));
+					tb.centroid[a] = ( p0[a] + p1[a] + p2[a] ) * ( 1.0f / 3.0f );
+				}
+				tb.st[0] = vs[0];     tb.st[1] = vt[0];
+				tb.st[2] = vs[k];     tb.st[3] = vt[k];
+				tb.st[4] = vs[k + 1]; tb.st[5] = vt[k + 1];
+				all_tris.push_back( tb );
+			}
+		}
+
+		hdr.root = ( all_tris.size() > tri_start )
+			? BuildStudioBVHRecursive( all_tris, all_nodes, tri_start, (uint32_t)all_tris.size(), 0 )
+			: 0xFFFFFFFEu;
+		expand_global( hdr.mins, hdr.maxs );
+		headers.push_back( hdr );
+	}
+
+	if( headers.empty() )
+		return false;
 
 	uint32_t num_alpha_tris = 0;
 	for( const StudioTriBuild &t : all_tris )
@@ -312,7 +466,7 @@ bool ExportStudioBVH( std::vector<float> &out )
 	}
 
 	const uint32_t base_ofs = (uint32_t)out.size();
-	const uint32_t nmodels = (uint32_t)valid_models.size();
+	const uint32_t nmodels = (uint32_t)headers.size();
 	const uint32_t nodes_ofs = base_ofs + 9u + nmodels * 12u;
 	const uint32_t tris_ofs = nodes_ofs + (uint32_t)all_nodes.size() * 8u;
 	const uint32_t alpha_meta_ofs = tris_ofs + (uint32_t)all_tris.size() * 10u;
@@ -324,29 +478,27 @@ bool ExportStudioBVH( std::vector<float> &out )
 	out.push_back( UintAsFloat( nmodels ));
 	out.push_back( UintAsFloat( nodes_ofs ));
 	out.push_back( UintAsFloat( tris_ofs ));
-	out.push_back( (float)g_studio_global_mins[0] );
-	out.push_back( (float)g_studio_global_mins[1] );
-	out.push_back( (float)g_studio_global_mins[2] );
-	out.push_back( (float)g_studio_global_maxs[0] );
-	out.push_back( (float)g_studio_global_maxs[1] );
-	out.push_back( (float)g_studio_global_maxs[2] );
+	out.push_back( global_mins[0] );
+	out.push_back( global_mins[1] );
+	out.push_back( global_mins[2] );
+	out.push_back( global_maxs[0] );
+	out.push_back( global_maxs[1] );
+	out.push_back( global_maxs[2] );
 
 	// Per-model headers (12 floats each)
-	for( size_t mi = 0; mi < valid_models.size(); mi++ )
+	for( const BvhModelHeader &hdr : headers )
 	{
-		const int idx = valid_models[mi];
-		const model_t &m = models[idx];
-		out.push_back( (float)g_studio_mins[idx][0] );
-		out.push_back( (float)g_studio_mins[idx][1] );
-		out.push_back( (float)g_studio_mins[idx][2] );
-		out.push_back( (float)g_studio_maxs[idx][0] );
-		out.push_back( (float)g_studio_maxs[idx][1] );
-		out.push_back( (float)g_studio_maxs[idx][2] );
-		out.push_back( m.has_lightspot ? (float)m.lightspot[0] : 0.0f );
-		out.push_back( m.has_lightspot ? (float)m.lightspot[1] : 0.0f );
-		out.push_back( m.has_lightspot ? (float)m.lightspot[2] : 0.0f );
-		out.push_back( m.has_lightspot ? (float)( m.lightspot_radius * m.lightspot_radius ) : 0.0f );
-		out.push_back( UintAsFloat( model_roots[mi] ));
+		out.push_back( hdr.mins[0] );
+		out.push_back( hdr.mins[1] );
+		out.push_back( hdr.mins[2] );
+		out.push_back( hdr.maxs[0] );
+		out.push_back( hdr.maxs[1] );
+		out.push_back( hdr.maxs[2] );
+		out.push_back( hdr.lightspot[0] );
+		out.push_back( hdr.lightspot[1] );
+		out.push_back( hdr.lightspot[2] );
+		out.push_back( hdr.lightspot_r2 );
+		out.push_back( UintAsFloat( hdr.root ));
 		out.push_back( 0.0f );
 	}
 
@@ -405,22 +557,46 @@ bool ExportStudioBVH( std::vector<float> &out )
 
 bool StudioSphereNearAny( const vec3_t center, vec_t radius )
 {
-	if( !g_studio_bounds_valid )
-		return false;
-	for( int k = 0; k < 3; k++ )
+	if( g_studio_bounds_valid )
 	{
-		if( center[k] + radius < g_studio_global_mins[k] || center[k] - radius > g_studio_global_maxs[k] )
-			return false;
-	}
-	for( int i = 0; i < num_models; i++ )
-	{
-		if( !models[i].mesh.GetMesh() )
-			continue;
-		if( center[0] + radius >= g_studio_mins[i][0] && center[0] - radius <= g_studio_maxs[i][0]
-			&& center[1] + radius >= g_studio_mins[i][1] && center[1] - radius <= g_studio_maxs[i][1]
-			&& center[2] + radius >= g_studio_mins[i][2] && center[2] - radius <= g_studio_maxs[i][2] )
+		bool in_global = true;
+		for( int k = 0; k < 3; k++ )
 		{
-			return true;
+			if( center[k] + radius < g_studio_global_mins[k] || center[k] - radius > g_studio_global_maxs[k] )
+			{
+				in_global = false;
+				break;
+			}
+		}
+		if( in_global )
+		{
+			for( int i = 0; i < num_models; i++ )
+			{
+				if( !models[i].mesh.GetMesh() )
+					continue;
+				if( center[0] + radius >= g_studio_mins[i][0] && center[0] - radius <= g_studio_maxs[i][0]
+					&& center[1] + radius >= g_studio_mins[i][1] && center[1] - radius <= g_studio_maxs[i][1]
+					&& center[2] + radius >= g_studio_mins[i][2] && center[2] - radius <= g_studio_maxs[i][2] )
+				{
+					return true;
+				}
+			}
+		}
+	}
+	if( g_opaque_face_count > 0 )
+	{
+		for( unsigned oi = 0; oi < g_opaque_face_count; oi++ )
+		{
+			const opaqueList_t &op = g_opaque_face_list[oi];
+			if( op.modelnum < 0 || op.modelnum >= g_nummodels )
+				continue;
+			const dmodel_t &dm = g_dmodels[op.modelnum];
+			if( center[0] + radius >= dm.mins[0] + op.origin[0] - 1.0 && center[0] - radius <= dm.maxs[0] + op.origin[0] + 1.0
+				&& center[1] + radius >= dm.mins[1] + op.origin[1] - 1.0 && center[1] - radius <= dm.maxs[1] + op.origin[1] + 1.0
+				&& center[2] + radius >= dm.mins[2] + op.origin[2] - 1.0 && center[2] - radius <= dm.maxs[2] + op.origin[2] + 1.0 )
+			{
+				return true;
+			}
 		}
 	}
 	return false;

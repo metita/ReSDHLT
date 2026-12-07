@@ -288,8 +288,23 @@ namespace
                 scene.face_gap[(size_t)f * 6 + x * 3 + 2] = (float)textoworld[x][2];
             }
         }
-        // Append flat studio model BVH + triangles to face_gap so gather.comp
-        // can raytrace opaque studio shadows directly on the GPU without any
+        // Register switchable opaque entity styles into the compact style table so
+        // CPU-resolved rays hitting them can write their redirected style cleanly.
+        for (unsigned oi = 0; oi < g_opaque_face_count; oi++)
+        {
+            const int st = g_opaque_face_list[oi].style;
+            if (st >= 0 && st < ALLSTYLES && g_data->style_to_compact[st] < 0)
+            {
+                if ((int)g_data->compact_to_style.size () >= rad::gpu::max_compact_styles)
+                {
+                    return false;
+                }
+                g_data->style_to_compact[st] = (int)g_data->compact_to_style.size ();
+                g_data->compact_to_style.push_back (st);
+            }
+        }
+        // Append flat studio + opaque brush entity BVH + triangles to face_gap so
+        // gather.comp can raytrace opaque shadows directly on the GPU without any
         // extra Vulkan descriptor bindings.
         scene.studio_box_ofs = 0;
         {
@@ -309,7 +324,7 @@ namespace
     // reference result.
     bool ResolveNearPair (const vec3_t pos, const vec3_t normal, const directlight_t *l,
                           vec_t lighting_power, vec_t lighting_scale, const float *gap6,
-                          vec3_t add_out)
+                          vec3_t add_out, int &style_out)
     {
         const bool lighting_diversify = (lighting_power != 1.0 || lighting_scale != 1.0);
 
@@ -425,7 +440,26 @@ namespace
         {
             return false;
         }
+        vec3_t transparency = { 1.0, 1.0, 1.0 };
+        int opaquestyle = -1;
+        if (TestSegmentAgainstOpaqueList (pos, testline_origin, transparency, opaquestyle))
+        {
+            return false;
+        }
+        style_out = l->style;
+        if (opaquestyle != -1)
+        {
+            if (style_out == 0 || style_out == opaquestyle)
+            {
+                style_out = opaquestyle;
+            }
+            else
+            {
+                return false;
+            }
+        }
         VectorScale (l->intensity, ratio, add_out);
+        VectorMultiply (add_out, transparency, add_out);
         return true;
     }
 }
@@ -756,15 +790,19 @@ namespace
             vec3_t pos, normal, add;
             VectorCopy (item.pos, pos);
             VectorCopy (item.normal, normal);
+            int style_out = l->style;
             if (ResolveNearPair (pos, normal, l, item.cone_power, item.cone_scale,
-                                 &g_face_gap[(size_t)item.face * 6], add))
+                                 &g_face_gap[(size_t)item.face * 6], add, style_out))
             {
                 rad::gpu::gather_result_gpu &out = c.results[pair.item];
-                const int compact = g_data->style_to_compact[l->style];
-                out.adds[compact * 3 + 0] += (float)add[0];
-                out.adds[compact * 3 + 1] += (float)add[1];
-                out.adds[compact * 3 + 2] += (float)add[2];
-                out.touched |= 1u << compact;
+                const int compact = g_data->style_to_compact[style_out];
+                if (compact >= 0 && compact < rad::gpu::max_compact_styles)
+                {
+                    out.adds[compact * 3 + 0] += (float)add[0];
+                    out.adds[compact * 3 + 1] += (float)add[1];
+                    out.adds[compact * 3 + 2] += (float)add[2];
+                    out.touched |= 1u << compact;
+                }
             }
         }
     }
@@ -956,14 +994,6 @@ namespace
 
 bool GpuBuildFacelights ()
 {
-    // The kernel implements the gather, not the whole lighting model. Anything
-    // it cannot see has to keep the CPU path, and saying so plainly beats a
-    // subtly wrong lightmap.
-    if (g_opaque_face_count != 0)
-    {
-        Warning ("-gpu: the map has opaque entities; using the CPU path");
-        return false;
-    }
     if (g_numfaces <= 0)
     {
         return false;
