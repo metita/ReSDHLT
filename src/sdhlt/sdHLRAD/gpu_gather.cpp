@@ -46,7 +46,8 @@ namespace
     const double GATHER_CEILING_SECONDS = 0.70;
     const size_t GATHER_CHUNK_MIN = 256;
     const size_t GATHER_CHUNK_START = 2048;
-    const size_t GPU_AUTO_GATHER_LIGHTS = 150;
+    const size_t GPU_AUTO_GATHER_LIGHTS = 400;
+    const size_t GPU_AUTO_SKY_RAYS = 64;
 
     struct gpu_gather_data
     {
@@ -114,25 +115,45 @@ namespace
     // good for the chunk it came from.
     int g_row_generation = 0;
 
-    size_t CountDirectLights ()
+    struct direct_light_stats
     {
-        size_t count = 0;
+        size_t total;
+        size_t surface;
+        size_t point_spot;
+        size_t sky_rays;
+    };
+
+    direct_light_stats CountDirectLights ()
+    {
+        direct_light_stats stats = { 0, 0, 0, 0 };
         const int numleafs = 1 + g_dmodels[0].visleafs;
         for (int leaf = 0; leaf < numleafs; leaf++)
         {
             for (directlight_t *light = RadGpuDirectLights (leaf); light; light = light->next)
             {
-                if (light->type == emit_skylight && light->numsunnormals > 1)
+                if (light->topatch)
                 {
-                    count += (size_t)light->numsunnormals;
+                    continue;
+                }
+                if (light->type == emit_skylight)
+                {
+                    const size_t rays = (light->numsunnormals > 1) ? (size_t)light->numsunnormals : 1;
+                    stats.sky_rays += rays;
+                    stats.total += rays;
+                }
+                else if (light->type == emit_surface)
+                {
+                    stats.surface++;
+                    stats.total++;
                 }
                 else
                 {
-                    count++;
+                    stats.point_spot++;
+                    stats.total++;
                 }
             }
         }
-        return count;
+        return stats;
     }
 
     bool MarshalScene (rad::gpu::gather_scene &scene)
@@ -949,11 +970,11 @@ bool GpuBuildFacelights ()
     }
     if (g_gpu_auto)
     {
-        const size_t light_count = CountDirectLights ();
-        if (light_count < GPU_AUTO_GATHER_LIGHTS)
+        const direct_light_stats stats = CountDirectLights ();
+        if (stats.sky_rays < GPU_AUTO_SKY_RAYS && stats.total < GPU_AUTO_GATHER_LIGHTS)
         {
-            Log ("BuildFacelights: GPU auto chose CPU (%d lights; crossover starts near %d)\n",
-                 (int)light_count, (int)GPU_AUTO_GATHER_LIGHTS);
+            Log ("BuildFacelights: GPU auto chose CPU (%d active lights, %d sky rays; GPU crossover starts near %d lights or %d sky rays)\n",
+                 (int)stats.total, (int)stats.sky_rays, (int)GPU_AUTO_GATHER_LIGHTS, (int)GPU_AUTO_SKY_RAYS);
             return false;
         }
     }

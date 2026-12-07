@@ -515,7 +515,14 @@ static bool IsPositionValid (positionmap_t *map, const vec3_t &pos_st, vec3_t &p
 	return true;
 }
 
-static void CalcSinglePosition (positionmap_t *map, int is, int it)
+struct texedge2d_t
+{
+	vec_t nx;
+	vec_t ny;
+	vec_t dist;
+};
+
+static void CalcSinglePosition (positionmap_t *map, int is, int it, const texedge2d_t *edges, int num_edges)
 {
 	position_t *p;
 	vec_t smin, smax, tmin, tmax;
@@ -530,12 +537,60 @@ static void CalcSinglePosition (positionmap_t *map, int is, int it)
 	tmin = map->start[1] + it * map->step[1];
 	tmax = map->start[1] + (it + 1) * map->step[1];
 
+	p->nudged = true; // it's nudged unless it can get its position directly from its s,t
+
+	// Exact 2D half-space classification against map->texwinding:
+	// - Strictly outside any edge: zone is guaranteed empty (no Winding alloc/clip).
+	// - Strictly inside all edges: zone is the exact cell rectangle and original_st
+	//   is at its center, so snap_to_winding is an identity operation.
+	if (num_edges > 0)
+	{
+		const vec_t margin = 0.05;
+		bool strictly_inside = true;
+		for (int e = 0; e < num_edges; e++)
+		{
+			const vec_t nx = edges[e].nx;
+			const vec_t ny = edges[e].ny;
+			const vec_t d = edges[e].dist;
+			const vec_t max_dot = (nx > 0 ? nx * smax : nx * smin) + (ny > 0 ? ny * tmax : ny * tmin) - d;
+			if (max_dot < -margin)
+			{
+				p->valid = false;
+				return;
+			}
+			if (strictly_inside)
+			{
+				const vec_t min_dot = (nx > 0 ? nx * smin : nx * smax) + (ny > 0 ? ny * tmin : ny * tmax) - d;
+				if (min_dot <= margin)
+				{
+					strictly_inside = false;
+				}
+			}
+		}
+
+		if (strictly_inside)
+		{
+			vec3_t original_st;
+			original_st[0] = map->start[0] + (is + 0.5) * map->step[0];
+			original_st[1] = map->start[1] + (it + 0.5) * map->step[1];
+			original_st[2] = 0.0;
+
+			if (IsPositionValid (map, original_st, p->pos))
+			{
+				p->valid = true;
+				p->nudged = false;
+				p->best_s = original_st[0];
+				p->best_t = original_st[1];
+				return;
+			}
+		}
+	}
+
 	VectorScale (v_s,  1, clipplanes[0].normal); clipplanes[0].dist =  smin;
 	VectorScale (v_s, -1, clipplanes[1].normal); clipplanes[1].dist = -smax;
 	VectorScale (v_t,  1, clipplanes[2].normal); clipplanes[2].dist =  tmin;
 	VectorScale (v_t, -1, clipplanes[3].normal); clipplanes[3].dist = -tmax;
 
-	p->nudged = true; // it's nudged unless it can get its position directly from its s,t
 	zone = new Winding (*map->texwinding);
 	for (int x = 0; x < 4 && zone->m_NumPoints > 0; x++)
 	{
@@ -730,11 +785,63 @@ void FindFacePositions (int facenum)
 	map->grid = (position_t *)malloc (map->w * map->h * sizeof (position_t));
 	hlassume (map->grid != NULL, assume_NoMemory);
 
+	texedge2d_t edges_buf[MAX_POINTS_ON_WINDING];
+	int num_edges = 0;
+	if (map->texwinding->m_NumPoints >= 3 && map->texwinding->m_NumPoints <= MAX_POINTS_ON_WINDING)
+	{
+		const int npts = map->texwinding->m_NumPoints;
+		vec_t cx = 0.0, cy = 0.0;
+		for (x = 0; x < npts; x++)
+		{
+			cx += map->texwinding->m_Points[x][0];
+			cy += map->texwinding->m_Points[x][1];
+		}
+		cx /= (vec_t)npts;
+		cy /= (vec_t)npts;
+
+		bool ok = true;
+		for (x = 0; x < npts; x++)
+		{
+			const vec_t *p0 = map->texwinding->m_Points[x];
+			const vec_t *p1 = map->texwinding->m_Points[(x + 1) % npts];
+			const vec_t dx = p1[0] - p0[0];
+			const vec_t dy = p1[1] - p0[1];
+			const vec_t len = sqrt (dx * dx + dy * dy);
+			if (len <= ON_EPSILON)
+			{
+				ok = false;
+				break;
+			}
+			vec_t nx = -dy / len;
+			vec_t ny = dx / len;
+			vec_t d = nx * p0[0] + ny * p0[1];
+			const vec_t cdist = nx * cx + ny * cy - d;
+			if (fabs (cdist) <= ON_EPSILON)
+			{
+				ok = false;
+				break;
+			}
+			if (cdist < 0.0)
+			{
+				nx = -nx;
+				ny = -ny;
+				d = -d;
+			}
+			edges_buf[x].nx = nx;
+			edges_buf[x].ny = ny;
+			edges_buf[x].dist = d;
+		}
+		if (ok)
+		{
+			num_edges = npts;
+		}
+	}
+
 	for (it = 0; it < map->h; it++)
 	{
 		for (is = 0; is < map->w; is++)
 		{
-			CalcSinglePosition (map, is, it);
+			CalcSinglePosition (map, is, it, edges_buf, num_edges);
 		}
 	}
 

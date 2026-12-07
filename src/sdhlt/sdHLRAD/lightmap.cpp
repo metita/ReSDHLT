@@ -2942,6 +2942,7 @@ static thread_local unsigned long long t_gatherlights_clock;
 
 static thread_local bool t_face_cull_active = false;
 static thread_local bool t_face_cull_plane_ok = false;
+static thread_local float t_face_cull_lightscale = 1.0f;
 static thread_local vec3_t t_face_cull_normal;
 static thread_local vec_t t_face_cull_dist;
 static thread_local vec3_t t_face_cull_mins;
@@ -2971,7 +2972,8 @@ static const std::vector<directlight_t*>& GatherLightsForPVS(const byte* const p
         t_face_cull_pvs_face = t_face_cull_id;
         t_face_cull_pvs.assign(pvs, pvs + bytes);
         t_face_cull_lights.clear();
-        const float eff_skip = (g_lightskip > 0.0f) ? g_lightskip : 0.001f;
+        const float eff_skip = (g_lightskip > 0.0f) ? g_lightskip : 0.02f;
+        const float skip_thresh = eff_skip * 0.95f;
         for (int i = 0; i < 1 + visleafs; i++)
         {
             directlight_t* l = directlights[i];
@@ -2998,31 +3000,29 @@ static const std::vector<directlight_t*>& GatherLightsForPVS(const byte* const p
                             if (max_front <= min_front)
                                 continue;
                         }
-                        float dx = (l->origin[0] < t_face_cull_mins[0]) ? (t_face_cull_mins[0] - l->origin[0])
-                                 : (l->origin[0] > t_face_cull_maxs[0]) ? (l->origin[0] - t_face_cull_maxs[0]) : 0.0f;
-                        float dy = (l->origin[1] < t_face_cull_mins[1]) ? (t_face_cull_mins[1] - l->origin[1])
-                                 : (l->origin[1] > t_face_cull_maxs[1]) ? (l->origin[1] - t_face_cull_maxs[1]) : 0.0f;
-                        float dz = (l->origin[2] < t_face_cull_mins[2]) ? (t_face_cull_mins[2] - l->origin[2])
-                                 : (l->origin[2] > t_face_cull_maxs[2]) ? (l->origin[2] - t_face_cull_maxs[2]) : 0.0f;
-                        float min_d2 = dx * dx + dy * dy + dz * dz;
-                        if (min_d2 > 1.0f)
+                        if (t_face_cull_lightscale > 0.0f)
                         {
-                            if (l->type == emit_surface)
+                            float dx = (l->origin[0] < t_face_cull_mins[0]) ? (t_face_cull_mins[0] - l->origin[0])
+                                     : (l->origin[0] > t_face_cull_maxs[0]) ? (l->origin[0] - t_face_cull_maxs[0]) : 0.0f;
+                            float dy = (l->origin[1] < t_face_cull_mins[1]) ? (t_face_cull_mins[1] - l->origin[1])
+                                     : (l->origin[1] > t_face_cull_maxs[1]) ? (l->origin[1] - t_face_cull_maxs[1]) : 0.0f;
+                            float dz = (l->origin[2] < t_face_cull_mins[2]) ? (t_face_cull_mins[2] - l->origin[2])
+                                     : (l->origin[2] > t_face_cull_maxs[2]) ? (l->origin[2] - t_face_cull_maxs[2]) : 0.0f;
+                            float min_d2 = dx * dx + dy * dy + dz * dz;
+                            if (min_d2 > 1.0f)
                             {
-                                float er = l->patch_emitter_range * 2.0f;
-                                if (min_d2 > er * er)
+                                float max_i = VectorMaximum(l->intensity) * t_face_cull_lightscale;
+                                if (l->type == emit_surface)
                                 {
-                                    float max_i = VectorMaximum(l->intensity);
-                                    if (max_i / ((float)Q_PI * min_d2) < eff_skip * 0.5f)
+                                    float er = l->patch_emitter_range * 2.0f + 1.0f;
+                                    if (min_d2 > er * er && max_i < skip_thresh * min_d2)
                                         continue;
                                 }
-                            }
-                            else
-                            {
-                                float max_i = VectorMaximum(l->intensity);
-                                float fade = (l->fade > 0.0f) ? l->fade : 1.0f;
-                                if (max_i / (fade * min_d2) < eff_skip * 0.5f)
-                                    continue;
+                                else if (l->fade > 0.0f)
+                                {
+                                    if (max_i < skip_thresh * l->fade * min_d2)
+                                        continue;
+                                }
                             }
                         }
                     }
@@ -3745,6 +3745,33 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 							else if (DotProduct (delta, normal) <= -band)
 							{
 								continue;
+							}
+						}
+						// Fast squared-distance lightskip pre-reject before sqrt/normalize:
+						// exact upper bound matching the eff_lightskip cutoff below.
+						if (!lighting_diversify || lighting_power >= 0.0)
+						{
+							const float d2 = (float)(delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]);
+							if (d2 > 1.0f)
+							{
+								const float eff_skip = (g_lightskip > 0.0f) ? g_lightskip : 0.02f;
+								const float scale_bound = lighting_diversify ? fabsf((float)lighting_scale) : 1.0f;
+								const float max_i = VectorMaximum(l->intensity) * scale_bound;
+								if (l->type == emit_surface)
+								{
+									const float er = l->patch_emitter_range * 2.0f + 1.0f;
+									if (d2 > er * er && max_i < eff_skip * 0.95f * d2)
+									{
+										continue;
+									}
+								}
+								else if (l->fade > 0.0f)
+								{
+									if (max_i < eff_skip * 0.95f * l->fade * d2)
+									{
+										continue;
+									}
+								}
 							}
 						}
                         dist = VectorNormalize(delta);
@@ -5754,6 +5781,11 @@ static bool     BuildFacelights_Begin(const int facenum, facebuild_t *fb, int pa
 	if (pass == LM_NORMAL)
 	{
 		t_face_cull_plane_ok = (!l.translucent_b && !s_face_has_smooth[facenum]);
+		{
+			const vec_t lp = g_lightingconeinfo[l.miptex][0];
+			const vec_t ls = g_lightingconeinfo[l.miptex][1];
+			t_face_cull_lightscale = (lp < 0.0) ? -1.0f : ((lp != 1.0 || ls != 1.0) ? fabsf((float)ls) : 1.0f);
+		}
 		VectorCopy(l.facenormal, t_face_cull_normal);
 		t_face_cull_dist = l.facedist + DotProduct(g_face_offset[facenum], l.facenormal);
 		VectorFill(t_face_cull_mins, 1e9f);
