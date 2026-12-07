@@ -4,6 +4,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.25.2] - 2026-12-07
+
+### Fixed
+- **RAD (`sdHLRAD`):** replaced `FindPositionOnFaceFast` with
+  `FindInteriorPositionFast` (strictly interior, non-nudged points only) and
+  restored `FindFacePositions` grid `density = 3.0`, fixing missing
+  cross-face edge smoothing and displaced shadow samples on curved/terrain
+  geometry.
+- **RAD (`sdHLRAD`):** bypassed the 2×2 coarse-to-fine path on Phong-smoothed
+  faces (`s_face_has_smooth`), blended bounced light across smooth-edge
+  neighbors (1–2 hops) in `AddPatchLights`, and restored default light-cull
+  skip threshold to `0.001`.
+- **VIS (`sdHLVIS`):** raised `MAX_PORTAL_VISITS` to `4096` so large
+  multi-room/corridor maps preserve tight PVS and low in-game `wpoly`.
+
 ## [0.25.1] - 2026-12-07
 
 ### Fixed
