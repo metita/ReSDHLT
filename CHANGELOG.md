@@ -4,6 +4,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.25.8] - 2026-12-07
+
+### Fixed
+- **RAD (`sdHLRAD` `-pcf`):** fixed broken/pitch-black lighting on brush
+  entities with an `origin` (`PCFPlaneForFace` now subtracts `g_face_offset`
+  projection so world-space taps match model-local `texbounds`), fixed black
+  luxels on narrow trims/corners (`tested == 0` now falls back to testing the
+  sample center instead of returning `0.0`), and rejected rotated PCF taps that
+  cross perpendicular walls into solid geometry (`TestLine(pos, tap) !=
+  CONTENTS_EMPTY`).
+- **RAD (`sdHLRAD` `-pcf` performance):** added per-face `thread_local` caching
+  for `PCFPlaneForFace` and 4-corner adaptive early-out in `PCFVisibility`
+  (skipping interior taps when all 4 corners agree, cutting `-pcf` compile
+  times dramatically in open lit and deep-shadow regions).
+
+### Changed
+- **GUI:** moved GPU acceleration out of *Avanzado* into its own dedicated card
+  with clearer EN/ES documentation recommending `-gpuauto` (automatic CPU/GPU
+  selection per map).
+
 ## [0.25.7] - 2026-12-07
 
 ### Changed
