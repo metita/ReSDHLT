@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.25.1] - 2026-12-07
+
+### Fixed
+- **RAD (`sdHLRAD`):** restored full `g_blur` lightmap smoothing (removed the
+  `WALLFLAG_SMOOTH` blur skip) and tightened adaptive 2×2 / `-extra` thresholds
+  (`interp_thresh = 4.0`, `edge_thresh = 6.0`) so shadow transitions and smooth
+  gradients blur cleanly.
+- **VIS (`sdHLVIS`):** raised `MAX_PORTAL_VISITS` from `16` to `256` to prevent
+  inflated PVS / `wpoly` counts in corridor and multi-room maps while keeping
+  ~180×–210× speedups on open maps.
+
+### Changed
+- **RAD (`sdHLRAD`):** extended hierarchical clustered radiosity to support
+  `-rgbtransfers`, `-customshadowwithbounce`, and multiple light styles (shared
+  RGB cluster transfers across all active styles).
+
 ## [0.25.0] - 2026-12-07
 
 ### Added
