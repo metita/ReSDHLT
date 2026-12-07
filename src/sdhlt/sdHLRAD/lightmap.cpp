@@ -6167,8 +6167,10 @@ void AddPatchLights (int facenum)
 
 	if (g_numfaces > 0)
 	{
-		// Fast face-patch IDW interpolation: avoids O(neighbors * triangles)
-		// Delaunay triangulation lookup per luxel for smooth bounced light.
+		// Fast coplanar-patch IDW interpolation: gathers patches from this face AND
+		// nearby coplanar faces (same planenum & side) so bounced light blends seamlessly
+		// across brush/face seams (e.g., walls split around windows/doors) without
+		// O(triangles) Delaunay triangulation overhead.
 		if (g_face_patches[facenum] == NULL)
 			return;
 		struct fast_patch_t
@@ -6177,30 +6179,73 @@ void AddPatchLights (int facenum)
 			unsigned char styles[MAXLIGHTMAPS];
 			vec3_t light[MAXLIGHTMAPS];
 		};
-		fast_patch_t local_patches[64];
+		fast_patch_t local_patches[128];
 		std::vector<fast_patch_t> heap_patches;
 		int np = 0;
+		auto append_patch = [&](const patch_t *p)
+		{
+			fast_patch_t fp;
+			VectorCopy(p->origin, fp.origin);
+			for (int m = 0; m < MAXLIGHTMAPS; m++)
+			{
+				fp.styles[m] = p->totalstyle[m];
+				VectorCopy(p->totallight[m], fp.light[m]);
+			}
+			if (np < 128)
+				local_patches[np++] = fp;
+			else
+			{
+				if (heap_patches.empty())
+					heap_patches.assign(local_patches, local_patches + 128);
+				heap_patches.push_back(fp);
+				np++;
+			}
+		};
+
+		vec3_t fmins = { 1e9f, 1e9f, 1e9f };
+		vec3_t fmaxs = { -1e9f, -1e9f, -1e9f };
 		for (int pass_out = 0; pass_out < 2 && np == 0; pass_out++)
 		{
 			for (patch_t *p = g_face_patches[facenum]; p; p = p->next)
 			{
 				if (pass_out == 0 && p->flags == ePatchFlagOutside)
 					continue;
-				fast_patch_t fp;
-				VectorCopy(p->origin, fp.origin);
-				for (int m = 0; m < MAXLIGHTMAPS; m++)
+				append_patch(p);
+				for (int a = 0; a < 3; a++)
 				{
-					fp.styles[m] = p->totalstyle[m];
-					VectorCopy(p->totallight[m], fp.light[m]);
+					if (p->origin[a] < fmins[a]) fmins[a] = p->origin[a];
+					if (p->origin[a] > fmaxs[a]) fmaxs[a] = p->origin[a];
 				}
-				if (np < 64)
-					local_patches[np++] = fp;
-				else
+			}
+		}
+
+		// Include patches from nearby coplanar faces (same plane & side within 256u of face bbox)
+		if (np > 0)
+		{
+			const float pad = 256.0f;
+			const vec3_t bmin = { fmins[0] - pad, fmins[1] - pad, fmins[2] - pad };
+			const vec3_t bmax = { fmaxs[0] + pad, fmaxs[1] + pad, fmaxs[2] + pad };
+			const unsigned short my_plane = f->planenum;
+			const short my_side = f->side;
+			const entity_t *my_ent = g_face_entity[facenum];
+			for (int f2 = 0; f2 < g_numfaces; f2++)
+			{
+				if (f2 == facenum)
+					continue;
+				const dface_t *df2 = &g_dfaces[f2];
+				if (df2->planenum != my_plane || df2->side != my_side)
+					continue;
+				if (g_face_entity[f2] != my_ent)
+					continue;
+				for (patch_t *p = g_face_patches[f2]; p; p = p->next)
 				{
-					if (heap_patches.empty())
-						heap_patches.assign(local_patches, local_patches + 64);
-					heap_patches.push_back(fp);
-					np++;
+					if (p->flags == ePatchFlagOutside)
+						continue;
+					if (p->origin[0] < bmin[0] || p->origin[0] > bmax[0] ||
+						p->origin[1] < bmin[1] || p->origin[1] > bmax[1] ||
+						p->origin[2] < bmin[2] || p->origin[2] > bmax[2])
+						continue;
+					append_patch(p);
 				}
 			}
 		}
@@ -6240,7 +6285,7 @@ void AddPatchLights (int facenum)
 							float dx = samp->pos[0] - plist[pi].origin[0];
 							float dy = samp->pos[1] - plist[pi].origin[1];
 							float dz = samp->pos[2] - plist[pi].origin[2];
-							float w = 1.0f / (dx * dx + dy * dy + dz * dz + 256.0f);
+							float w = 1.0f / (dx * dx + dy * dy + dz * dz + 1024.0f);
 							wsum += w;
 							for (int m = 0; m < MAXLIGHTMAPS && plist[pi].styles[m] != 255; m++)
 							{
