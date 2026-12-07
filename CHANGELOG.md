@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.25.4] - 2026-12-07
+
+### Changed
+- **RAD (`sdHLRAD`):** parallelized `EmbedLightmapInTextures` palette
+  quantization and mipmap generation across all CPU threads while keeping
+  texinfo emission and deduplication deterministic (**~14× faster** embedded
+  lightmap baking, bit-identical BSP output).
+- **RAD (`sdHLRAD`):** added exact emitter back-face culling (against
+  `l->normal`) and AABB distance culling for `emit_surface` (texlights) and
+  `emit_spotlight` in `GatherLightsForPVS`, cutting `BuildFacelights` time on
+  maps with hundreds/thousands of texlights with bit-identical output.
+
 ## [0.25.3] - 2026-12-07
 
 ### Changed
