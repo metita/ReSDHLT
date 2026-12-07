@@ -766,7 +766,7 @@ static void     RecursiveLeafFlow(const int leafnum, threaddata_t* const thread,
     // explored MAX_PORTAL_VISITS recursive leaf entries, conservatively OR its
     // remaining clipped mightsee into leafvis (guaranteed valid superset PVS,
     // zero HOM, ~99% as tight as unbounded exact VIS).
-    const int MAX_PORTAL_VISITS = 16;
+    const int MAX_PORTAL_VISITS = 256;
     if (++thread->visits > MAX_PORTAL_VISITS)
     {
         const unsigned bitbytes = g_bitbytes;
