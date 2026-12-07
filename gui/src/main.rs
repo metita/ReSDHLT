@@ -3390,71 +3390,80 @@ impl App {
 
         self.ui_rad_shading(ui, m);
 
-        card(ui, tr("Avanzado"), "", |ui| {
-            toggle_row(
-                ui,
-                m,
-                tr("Aceleración GPU"),
-                tr(
-                    "Activa el backend Vulkan de RAD para el gather directo y las transferencias \
-                 compatibles. Si una fase o entidad no está soportada, o no hay driver \
-                 Vulkan, RAD informa el motivo y vuelve a CPU.\n\n\
-                 CUÁNTO GANA: depende de cuántas luces tiene el mapa. En ze_elysium, con \
-                 1561 luces directas, RAD bajó de 88 a 49 segundos con una GTX 1060. En \
-                 mapas con pocas luces la selección automática deja esa fase en la CPU.\n\n\
-                 QUÉ CAMBIA: la GPU calcula en float; frente a la CPU cambia menos del 1% \
-                 de los luxels, en 3/255 como mucho. Apágala si necesitas el .bsp idéntico \
-                 al de la CPU.",
-                ),
-                Some(tr("recomendado")),
-                &mut self.opts.gpu,
-            );
-            if self.opts.gpu {
+        card(
+            ui,
+            tr("Aceleración GPU"),
+            tr("Activado con selección automática elige CPU o GPU según el mapa (recomendado)."),
+            |ui| {
                 toggle_row(
                     ui,
                     m,
-                    tr("Selección automática"),
+                    tr("Aceleración GPU"),
                     tr(
-                        "RAD mide cada fase antes de abrir Vulkan. Usa CPU en trabajos pequeños, \
-                     donde copiar datos cuesta más que calcularlos, y GPU al superar el umbral.",
+                        "Recomendado dejarlo activado junto con Selección automática (-gpuauto): \
+                     RAD analiza el mapa y elige CPU en mapas chicos o medianos (donde el CPU \
+                     es más rápido) y GPU Vulkan en mapas pesados (400+ luces activas o sol \
+                     con -spread pesado), incluyendo entidades brush opacas y studio models.\n\n\
+                     Si no hay driver Vulkan o activas opciones solo de CPU (como -pcf), RAD \
+                     vuelve a CPU automáticamente sin fallar.\n\n\
+                     QUÉ CAMBIA: la GPU calcula en float; frente a la CPU cambia menos del 1% \
+                     de los luxels, en 3/255 como mucho. Apágala solo si necesitas el .bsp \
+                     bit-a-bit idéntico al de la CPU.",
                     ),
                     Some(tr("recomendado")),
-                    &mut self.opts.gpu_auto,
+                    &mut self.opts.gpu,
                 );
-                toggle_row(
-                    ui,
-                    m,
-                    tr("Gather directo"),
-                    tr(
-                        "Permite que Vulkan calcule las luces directas compatibles. Entidades o \
-                     modelos no soportados vuelven a CPU sin cambiar el resultado.",
-                    ),
-                    Some("-gpu-gather"),
-                    &mut self.opts.gpu_gather,
-                );
-                toggle_row(
-                    ui,
-                    m,
-                    tr("Transferencias Sparse"),
-                    tr("Permite que Vulkan calcule los factores entre parches de la matriz Sparse. \
-                     Los rebotes consumen luego esos mismos factores con la ruta de referencia."),
-                    Some("-gpu-transfers"),
-                    &mut self.opts.gpu_transfers,
-                );
-                row(
-                    ui,
-                    m,
-                    tr("Adaptador GPU"),
-                    tr("Índice del dispositivo Vulkan que RAD debe usar. -1 elige \
-                     automáticamente; usa un número solo si tienes varias GPU y sabes el \
-                     índice que imprime RAD."),
-                    Some(tr("-1 = automático")),
-                    |ui| {
-                        ui.spacing_mut().slider_width = (m.ctrl_w - 78.0).max(90.0);
-                        ui.add(egui::Slider::new(&mut self.opts.gpu_adapter, -1..=15));
-                    },
-                );
-            }
+                if self.opts.gpu {
+                    toggle_row(
+                        ui,
+                        m,
+                        tr("Selección automática"),
+                        tr(
+                            "Elige automáticamente entre CPU y GPU en cada fase según la carga \
+                         del mapa (recomendado). Desactívalo solo si quieres forzar siempre GPU \
+                         (-gpu) incluso en mapas pequeños.",
+                        ),
+                        Some(tr("recomendado")),
+                        &mut self.opts.gpu_auto,
+                    );
+                    toggle_row(
+                        ui,
+                        m,
+                        tr("Gather directo"),
+                        tr(
+                            "Permite que Vulkan calcule las luces directas compatibles. Entidades o \
+                         modelos no soportados vuelven a CPU sin cambiar el resultado.",
+                        ),
+                        Some("-gpu-gather"),
+                        &mut self.opts.gpu_gather,
+                    );
+                    toggle_row(
+                        ui,
+                        m,
+                        tr("Transferencias Sparse"),
+                        tr("Permite que Vulkan calcule los factores entre parches de la matriz Sparse. \
+                         Los rebotes consumen luego esos mismos factores con la ruta de referencia."),
+                        Some("-gpu-transfers"),
+                        &mut self.opts.gpu_transfers,
+                    );
+                    row(
+                        ui,
+                        m,
+                        tr("Adaptador GPU"),
+                        tr("Índice del dispositivo Vulkan que RAD debe usar. -1 elige \
+                         automáticamente; usa un número solo si tienes varias GPU y sabes el \
+                         índice que imprime RAD."),
+                        Some(tr("-1 = automático")),
+                        |ui| {
+                            ui.spacing_mut().slider_width = (m.ctrl_w - 78.0).max(90.0);
+                            ui.add(egui::Slider::new(&mut self.opts.gpu_adapter, -1..=15));
+                        },
+                    );
+                }
+            },
+        );
+
+        card(ui, tr("Avanzado"), "", |ui| {
             row(
                 ui,
                 m,

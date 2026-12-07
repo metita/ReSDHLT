@@ -2848,6 +2848,7 @@ static void PCFPlaneForFace (int facenum, pcfplane_t *p)
 {
 	const dface_t *f = &g_dfaces[facenum];
 	const texinfo_t *tex = &g_texinfo[f->texinfo];
+	const vec_t *offset = g_face_offset[facenum];
 	int bmins[2], bmaxs[2];
 	GetFaceExtents (facenum, bmins, bmaxs);
 	CalcTexToWorld (facenum, p->textoworld);
@@ -2857,12 +2858,28 @@ static void PCFPlaneForFace (int facenum, pcfplane_t *p)
 		{
 			p->worldtotex[x][y] = tex->vecs[x][y];
 		}
-		p->texshift[x] = tex->vecs[x][3];
+		// Subtract g_face_offset projection so world-space taps match model-local texbounds
+		// on brush entities with an origin (func_door, func_wall, func_train, etc.).
+		p->texshift[x] = tex->vecs[x][3] - DotProduct (offset, p->worldtotex[x]);
 	}
 	p->texbounds[0] = bmins[0] * TEXTURE_STEP;
 	p->texbounds[1] = bmaxs[0] * TEXTURE_STEP;
 	p->texbounds[2] = bmins[1] * TEXTURE_STEP;
 	p->texbounds[3] = bmaxs[1] * TEXTURE_STEP;
+}
+
+static thread_local int t_pcf_face = -1;
+static thread_local pcfplane_t t_pcf_plane;
+
+static const pcfplane_t *GetPCFPlaneForFace (int facenum)
+{
+	if (facenum == t_pcf_face)
+	{
+		return &t_pcf_plane;
+	}
+	PCFPlaneForFace (facenum, &t_pcf_plane);
+	t_pcf_face = facenum;
+	return &t_pcf_plane;
 }
 
 // Visible share of the taps; test returns true when a tap sees what it looks for
@@ -2873,32 +2890,78 @@ static float PCFVisibility (const vec3_t pos, const pcfplane_t *p, Test test)
 	const vec_t step = (vec_t)TEXTURE_STEP / n;
 	const vec_t start = -TEXTURE_STEP / 2.0 + step / 2.0;
 	const vec_t rot = 0.70710678118; // the grid is turned 45 degrees
+
+	auto eval_tap = [&](int i, int j, int &tested_acc, int &visible_acc)
+	{
+		const vec_t raw_s = start + i * step;
+		const vec_t raw_t = start + j * step;
+		vec3_t tap;
+		VectorCopy (pos, tap);
+		VectorMA (tap, raw_s * rot - raw_t * rot, p->textoworld[0], tap);
+		VectorMA (tap, raw_s * rot + raw_t * rot, p->textoworld[1], tap);
+		const vec_t s = DotProduct (tap, p->worldtotex[0]) + p->texshift[0];
+		const vec_t t = DotProduct (tap, p->worldtotex[1]) + p->texshift[1];
+		if (s < p->texbounds[0] || s > p->texbounds[1] || t < p->texbounds[2] || t > p->texbounds[3])
+		{
+			return;
+		}
+		// Reject taps that cross a perpendicular wall into solid or another room.
+		if (TestLine (pos, tap) != CONTENTS_EMPTY)
+		{
+			return;
+		}
+		tested_acc++;
+		if (test (tap))
+		{
+			visible_acc++;
+		}
+	};
+
 	int visible = 0;
 	int tested = 0;
-	for (int i = 0; i < n; i++)
+	if (n >= 3)
 	{
-		for (int j = 0; j < n; j++)
+		// 4-corner probe: if all 4 corners are valid and agree (fully lit or fully shadowed),
+		// skip the remaining (n*n - 4) interior taps.
+		eval_tap (0, 0, tested, visible);
+		eval_tap (0, n - 1, tested, visible);
+		eval_tap (n - 1, 0, tested, visible);
+		eval_tap (n - 1, n - 1, tested, visible);
+		if (tested == 4)
 		{
-			const vec_t raw_s = start + i * step;
-			const vec_t raw_t = start + j * step;
-			vec3_t tap;
-			VectorCopy (pos, tap);
-			VectorMA (tap, raw_s * rot - raw_t * rot, p->textoworld[0], tap);
-			VectorMA (tap, raw_s * rot + raw_t * rot, p->textoworld[1], tap);
-			const vec_t s = DotProduct (tap, p->worldtotex[0]) + p->texshift[0];
-			const vec_t t = DotProduct (tap, p->worldtotex[1]) + p->texshift[1];
-			if (s < p->texbounds[0] || s > p->texbounds[1] || t < p->texbounds[2] || t > p->texbounds[3])
+			if (visible == 4)
+				return 1.0f;
+			if (visible == 0)
+				return 0.0f;
+		}
+		for (int i = 0; i < n; i++)
+		{
+			for (int j = 0; j < n; j++)
 			{
-				continue;
-			}
-			tested++;
-			if (test (tap))
-			{
-				visible++;
+				if ((i == 0 || i == n - 1) && (j == 0 || j == n - 1))
+				{
+					continue;
+				}
+				eval_tap (i, j, tested, visible);
 			}
 		}
 	}
-	return tested? (float)visible / (float)tested: 0.0f;
+	else
+	{
+		for (int i = 0; i < n; i++)
+		{
+			for (int j = 0; j < n; j++)
+			{
+				eval_tap (i, j, tested, visible);
+			}
+		}
+	}
+	// Fall back to testing the sample center when all rotated taps fell outside a thin/narrow face.
+	if (tested == 0)
+	{
+		return test (pos) ? 1.0f : 0.0f;
+	}
+	return (float)visible / (float)tested;
 }
 
 static float PCFShadowPoint (const vec3_t pos, const vec3_t target, const pcfplane_t *p)
@@ -3368,11 +3431,7 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 	// Scans every sky leaf, so only when a sky light asks: many maps have none.
 	int				sample_may_reach_sky = -1;
 	const bool		pcf = g_pcf > 1;
-	pcfplane_t		pcfplane;
-	if (pcf)
-	{
-		PCFPlaneForFace (texlightgap_surfacenum, &pcfplane);
-	}
+	const pcfplane_t *pcfplane = pcf ? GetPCFPlaneForFace (texlightgap_surfacenum) : NULL;
 
 	// The block's lights only make sense for its own samples, and the shadow
 	// rays it saves are TestLine's, which PCF does not use.
@@ -3480,7 +3539,7 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 								{
 									continue;
 								}
-								skyvis = pcf? PCFShadowSky (pos, l->sunnormals[j], &pcfplane): 1.0f;
+								skyvis = pcf? PCFShadowSky (pos, l->sunnormals[j], pcfplane): 1.0f;
 								if (skyvis <= 0.0f)
 								{
 									continue;
@@ -3676,7 +3735,7 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 									{
 										continue;
 									}
-									skyvis = pcf? PCFShadowSky (pos, skynormals[j], &pcfplane): 1.0f;
+									skyvis = pcf? PCFShadowSky (pos, skynormals[j], pcfplane): 1.0f;
 									if (skyvis <= 0.0f)
 									{
 										continue;
@@ -3974,7 +4033,7 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 						float shadowvis = 1.0f;
 						if (pcf)
 						{
-							shadowvis = PCFShadowPoint (pos, testline_origin, &pcfplane);
+							shadowvis = PCFShadowPoint (pos, testline_origin, pcfplane);
 							if (shadowvis <= 0.0f)
 							{
 								continue;
