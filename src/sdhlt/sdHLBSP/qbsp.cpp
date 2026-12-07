@@ -1743,7 +1743,11 @@ int             main(const int argc_input, char** argv_input)
     // check command line args
     for (i = 1; i < argc; i++)
     {
-        if (!strcasecmp(argv[i], "-threads"))
+        if (!strcasecmp(argv[i], "-gridsubdivide"))
+        {
+            // Accepted for compatibility with newer ReSDHLT GUI presets
+        }
+        else if (!strcasecmp(argv[i], "-threads"))
         {
             if (i + 1 < argc)	//added "1" .--vluzacn
             {

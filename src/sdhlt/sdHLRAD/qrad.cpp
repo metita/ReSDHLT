@@ -4493,6 +4493,34 @@ int             main(const int argc, char** argv)
 		{
 			g_fastmode = true;
 		}
+        else if (!strcasecmp(argv[i], "-extraadapt"))
+        {
+            g_extra = true;
+            g_cli_overrides.extra = true;
+            if (i + 1 < argc && ((argv[i + 1][0] >= '0' && argv[i + 1][0] <= '9') || argv[i + 1][0] == '.'))
+            {
+                ++i;
+            }
+        }
+        else if (!strcasecmp(argv[i], "-studioshadowall"))
+        {
+            // Accepted for compatibility with newer ReSDHLT GUI presets
+        }
+        else if (!strcasecmp(argv[i], "-nostudiolightspot"))
+        {
+            // Accepted for compatibility with newer ReSDHLT GUI presets
+        }
+        else if (!strcasecmp(argv[i], "-moddir"))
+        {
+            if (i + 1 < argc)
+            {
+                ++i;
+            }
+            else
+            {
+                Usage();
+            }
+        }
         else if (!strcasecmp(argv[i], "-nolerp"))
         {
              g_lerp_enabled  = false;
