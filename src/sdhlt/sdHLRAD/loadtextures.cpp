@@ -1286,7 +1286,7 @@ static void EmbedLightmapFaceWorker (int jobidx)
 {
 	embed_job_t *job = &s_embed_jobs[jobidx];
 	const int i = job->facenum;
-	const dface_t *f = &g_dfaces[i];
+	dface_t *f = &g_dfaces[i];
 	entity_t *ent = g_face_entity[i];
 	const int originaltexinfonum = job->originaltexinfonum;
 	const texinfo_t *originaltexinfo = &g_texinfo[originaltexinfonum];
@@ -1683,7 +1683,7 @@ void EmbedLightmapInTextures ()
 	hlassume (turbperiod != NULL, assume_NoMemory);
 	for (i = 0; i < g_numfaces; i++)
 	{
-		const dface_t *f = &g_dfaces[i];
+		dface_t *f = &g_dfaces[i];
 		entity_t *ent = g_face_entity[i];
 		char texname[16];
 		if (f->lightofs == -1 || f->texinfo < 0 || f->texinfo >= numtexinfo || ent == &g_entities[0]
