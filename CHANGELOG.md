@@ -4,6 +4,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.25.5] - 2026-12-07
+
+### Changed
+- **RAD (`sdHLRAD`):** replaced brute-force 4,098-ray sphere sampling in
+  `CalcSightArea` (standard `lighting_power == 1.0`) with the exact analytical
+  Lambert contour integral (Baum, Rushmeier & Winget 1989) clipped to the
+  receiver hemisphere — ~10× faster GPU `near pairs` (`11.44 s → 1.14 s`) and
+  faster CPU `BuildFacelights` (`15.41 s → 11.44 s`) on texlight-heavy maps,
+  with higher geometric precision and zero sphere-sampling quantization noise.
+- **RAD (`sdHLRAD`):** recalibrated `-gpuauto` to count only active `step == 0`
+  direct lights (excluding `topatch` lights) and raised the GPU crossover to
+  `400` active lights or `64` sun rays so small/medium maps stay on the fast
+  CPU path while heavy maps use GPU.
+- **RAD (`sdHLRAD`):** added exact 2D half-space interior/exterior fast path in
+  `FindFacePositions` / `CalcSinglePosition` to avoid per-cell `Winding`
+  allocations and clips, plus exact `d2` lightskip pre-rejection before
+  `VectorNormalize` in `GatherSampleLight` / `GatherLightsForPVS`.
+
 ## [0.25.4] - 2026-12-07
 
 ### Changed
