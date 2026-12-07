@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.25.9] - 2026-12-07
+
+### Changed
+- **GUI (Tuned Presets):**
+  - *Recomendado / Recommended* (startup default): now enables `-lmoptimize`,
+    `-blurclamp 1`, `-gpuauto`, and `ao_level = 2` for the best quality/speed
+    sweet spot out of the box.
+  - *Publicar / Release*: now adds `-aoall -aolevel 2`, `-studioshadowall`, and
+    `-gridsubdivide` (replacing the wasteful `-skylevel 7` override).
+  - *Borrador / Draft*: explicitly disables `-lmoptimize`, `-gridsubdivide`,
+    `-ao`, and `-blurclamp` for fastest iteration.
+
 ## [0.25.8] - 2026-12-07
 
 ### Fixed
