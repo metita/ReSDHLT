@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.25.7] - 2026-12-07
+
+### Changed
+- **RAD (`sdHLRAD`):** extended `-extraadapt` GPU adaptive sampling to support
+  `-aoall` (including AO edge detection and bilinear AO interpolation on flat
+  luxels), studio models, and opaque brush entities (`ResolveStudioItems` +
+  `ComputeChunkAO` in both adaptive passes), while keeping default `-gpu` /
+  `-gpuauto` on the pipelined CPU+GPU overlap path.
+- **RAD (`sdHLRAD`):** streamlined CPU `AmbientOcclusionAlpha` to a single
+  hemisphere dot-product pass on stack (and included studio models in the
+  coarse AO probe check).
+
 ## [0.25.6] - 2026-12-07
 
 ### Added
