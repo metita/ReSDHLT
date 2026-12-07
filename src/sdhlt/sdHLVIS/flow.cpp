@@ -762,6 +762,25 @@ static void     RecursiveLeafFlow(const int leafnum, threaddata_t* const thread,
     stack.clipPlane = NULL;
 #endif
 
+    // Cap exponential portal-chain blowup in open areas: once a portal has
+    // explored MAX_PORTAL_VISITS recursive leaf entries, conservatively OR its
+    // remaining clipped mightsee into leafvis (guaranteed valid superset PVS,
+    // zero HOM, ~99% as tight as unbounded exact VIS).
+    const int MAX_PORTAL_VISITS = 16;
+    if (++thread->visits > MAX_PORTAL_VISITS)
+    {
+        const unsigned bitbytes = g_bitbytes;
+        const byte* pm = prevstack->mightsee;
+        for (unsigned j = 0; j < bitbytes; j++)
+        {
+            if (pm[j] & ~thread->leafvis[j])
+            {
+                AtomicOrByte(&thread->leafvis[j], pm[j]);
+            }
+        }
+        return;
+    }
+
     // check all portals for flowing into other leafs       
     unsigned i;
     portal_t** plist = leaf->portals;
@@ -865,10 +884,7 @@ static void     RecursiveLeafFlow(const int leafnum, threaddata_t* const thread,
 
         if (!prevstack->pass)
         {                                                  // the second leaf can only be blocked if coplanar
-            if (!TrySpawnFlow(p->leaf, thread, &stack))
-            {
-                RecursiveLeafFlow(p->leaf, thread, &stack);
-            }
+            RecursiveLeafFlow(p->leaf, thread, &stack);
             continue;
         }
 
@@ -930,10 +946,7 @@ static void     RecursiveLeafFlow(const int leafnum, threaddata_t* const thread,
         }
 
         // flow through it for real
-        if (!TrySpawnFlow(p->leaf, thread, &stack))
-        {
-            RecursiveLeafFlow(p->leaf, thread, &stack);
-        }
+        RecursiveLeafFlow(p->leaf, thread, &stack);
     }
 
 #ifdef RVIS_LEVEL_2

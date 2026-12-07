@@ -190,7 +190,7 @@ void BuildSurfaceTree_r (surfacetree_t *tree, surfacetreenode_t *node)
 			}
 		}
 	}
-	if (node->size <= 5 || tree->dontbuild == true || bestaxis == -1)
+	if (node->size <= 24 || tree->dontbuild == true || bestaxis == -1)
 	{
 		node->isleaf = true;
 		return;
@@ -207,8 +207,10 @@ void BuildSurfaceTree_r (surfacetree_t *tree, surfacetreenode_t *node)
 	node->nodefaces_discardablesize = 0;
 	node->children[0] = (surfacetreenode_t *)malloc (sizeof (surfacetreenode_t));
 	node->children[0]->leaffaces = new std::vector< face_t * >;
+	node->children[0]->leaffaces->reserve (node->size);
 	node->children[1] = (surfacetreenode_t *)malloc (sizeof (surfacetreenode_t));
 	node->children[1]->leaffaces = new std::vector< face_t * >;
+	node->children[1]->leaffaces->reserve (node->size);
 	for (std::vector< face_t * >::iterator i = node->leaffaces->begin (); i != node->leaffaces->end (); ++i)
 	{
 		face_t *f = *i;
@@ -531,7 +533,10 @@ static surface_t* ChoosePlaneFromList(surface_t* surfaces, const vec3_t mins, co
 
 	planecount = 0;
 	totalsplit = 0;
-	tmpvalue = (double (*)[2])malloc (g_numplanes * sizeof (double [2]));
+	static std::vector<double> s_tmpvalue;
+	if ((int)s_tmpvalue.size() < g_numplanes * 2)
+		s_tmpvalue.resize((size_t)g_numplanes * 2);
+	tmpvalue = (double (*)[2])s_tmpvalue.data();
 	surfacetree = BuildSurfaceTree (surfaces, ON_EPSILON);
 
 	//
@@ -638,7 +643,6 @@ static surface_t* ChoosePlaneFromList(surface_t* surfaces, const vec3_t mins, co
 
 	if (!bestsurface)
 		Error("ChoosePlaneFromList: no valid planes");
-	free (tmpvalue);
 	DeleteSurfaceTree (surfacetree);
 	return bestsurface;
 }

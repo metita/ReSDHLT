@@ -261,6 +261,8 @@ static bool TranslateTexToTex (int facenum, int edgenum, int facenum2, matrix_t 
 	return true;
 }
 
+static bool s_face_has_smooth[MAX_MAP_FACES];
+
 void            PairEdges()
 {
     int             i, j, k;
@@ -383,7 +385,7 @@ void            PairEdges()
 		vec3_t normal, normals;
 		vec3_t edgenormal;
 		int r, count;
-		for (edgeabs = 0; edgeabs < MAX_MAP_EDGES; edgeabs++)
+		for (edgeabs = 0; edgeabs < g_numedges; edgeabs++)
 		{
 			e = &g_edgeshare[edgeabs];
 			if (!e->smooth)
@@ -505,6 +507,20 @@ void            PairEdges()
 			}
 		}
 	}
+	memset(s_face_has_smooth, 0, sizeof(s_face_has_smooth));
+	for (int fidx = 0; fidx < g_numfaces; fidx++)
+	{
+		const dface_t *df = &g_dfaces[fidx];
+		for (int ej = 0; ej < df->numedges; ej++)
+		{
+			const edgeshare_t *es = &g_edgeshare[abs(g_dsurfedges[df->firstedge + ej])];
+			if (es->smooth && !es->coplanar)
+			{
+				s_face_has_smooth[fidx] = true;
+				break;
+			}
+		}
+	}
 }
 
 #define MAX_SINGLEMAP ((MAX_SURFACE_EXTENT+1)*(MAX_SURFACE_EXTENT+1)) //#define	MAX_SINGLEMAP	(18*18*4) //--vluzacn
@@ -515,6 +531,7 @@ typedef enum
 	WALLFLAG_NUDGED = 0x1,
 	WALLFLAG_BLOCKED = 0x2, // this only happens when the entire face and its surroundings are covered by solid or opaque entities
 	WALLFLAG_SHADOWED = 0x4,
+	WALLFLAG_SMOOTH = 0x8,
 }
 wallflag_t;
 
@@ -686,21 +703,57 @@ static void     CalcFaceExtents(lightinfo_t* l)
 		l->lmcache_offset = l->lmcache_side;
 		l->lmcachewidth = l->texsize[0] * l->lmcache_density + 1 + 2 * l->lmcache_side;
 		l->lmcacheheight = l->texsize[1] * l->lmcache_density + 1 + 2 * l->lmcache_side;
-		l->lmcache = (vec3_t (*)[ALLSTYLES])malloc (l->lmcachewidth * l->lmcacheheight * sizeof (vec3_t [ALLSTYLES]));
-		hlassume (l->lmcache != NULL, assume_NoMemory);
-		l->lmcache_normal = (vec3_t *)malloc (l->lmcachewidth * l->lmcacheheight * sizeof (vec3_t));
-		hlassume (l->lmcache_normal != NULL, assume_NoMemory);
-		l->lmcache_wallflags = (int *)malloc (l->lmcachewidth * l->lmcacheheight * sizeof (int));
-		hlassume (l->lmcache_wallflags != NULL, assume_NoMemory);
+		const size_t ncells = (size_t)l->lmcachewidth * (size_t)l->lmcacheheight;
+		if (g_gpu_phase == 0)
+		{
+			// Reuse thread-local buffers across faces to avoid ~3 GB of VirtualAlloc/free churn
+			struct tls_lm_buf_t
+			{
+				size_t cap = 0;
+				vec3_t (*lmcache)[ALLSTYLES] = NULL;
+				vec3_t *normal = NULL;
+				int *wallflags = NULL;
+				~tls_lm_buf_t() { free(lmcache); free(normal); free(wallflags); }
+			};
+			static thread_local tls_lm_buf_t tls;
+			static thread_local vec3_t tls_surfpt_pos[MAX_SINGLEMAP];
+			static thread_local int tls_surfpt_surf[MAX_SINGLEMAP];
+			if (tls.cap < ncells)
+			{
+				size_t newcap = (ncells > tls.cap * 2) ? ncells : tls.cap * 2;
+				free(tls.lmcache);
+				free(tls.normal);
+				free(tls.wallflags);
+				tls.lmcache = (vec3_t (*)[ALLSTYLES])malloc(newcap * sizeof(vec3_t[ALLSTYLES]));
+				tls.normal = (vec3_t *)malloc(newcap * sizeof(vec3_t));
+				tls.wallflags = (int *)malloc(newcap * sizeof(int));
+				hlassume(tls.lmcache != NULL && tls.normal != NULL && tls.wallflags != NULL, assume_NoMemory);
+				tls.cap = newcap;
+			}
+			l->lmcache = tls.lmcache;
+			l->lmcache_normal = tls.normal;
+			l->lmcache_wallflags = tls.wallflags;
+			l->surfpt_position = tls_surfpt_pos;
+			l->surfpt_surface = tls_surfpt_surf;
+		}
+		else
+		{
+			l->lmcache = (vec3_t (*)[ALLSTYLES])malloc (ncells * sizeof (vec3_t [ALLSTYLES]));
+			hlassume (l->lmcache != NULL, assume_NoMemory);
+			l->lmcache_normal = (vec3_t *)malloc (ncells * sizeof (vec3_t));
+			hlassume (l->lmcache_normal != NULL, assume_NoMemory);
+			l->lmcache_wallflags = (int *)malloc (ncells * sizeof (int));
+			hlassume (l->lmcache_wallflags != NULL, assume_NoMemory);
+			l->surfpt_position = (vec3_t *)malloc (MAX_SINGLEMAP * sizeof (vec3_t));
+			l->surfpt_surface = (int *)malloc (MAX_SINGLEMAP * sizeof (int));
+			hlassume (l->surfpt_position != NULL && l->surfpt_surface != NULL, assume_NoMemory);
+		}
 		l->lmcache_ao = NULL;
 		if (g_ao_enable && g_ao_all)
 		{
-			l->lmcache_ao = (vec_t *)calloc (l->lmcachewidth * l->lmcacheheight, sizeof (vec_t));
+			l->lmcache_ao = (vec_t *)calloc (ncells, sizeof (vec_t));
 			hlassume (l->lmcache_ao != NULL, assume_NoMemory);
 		}
-		l->surfpt_position = (vec3_t *)malloc (MAX_SINGLEMAP * sizeof (vec3_t));
-		l->surfpt_surface = (int *)malloc (MAX_SINGLEMAP * sizeof (int));
-		hlassume (l->surfpt_position != NULL && l->surfpt_surface != NULL, assume_NoMemory);
 	}
 }
 
@@ -1379,6 +1432,21 @@ static light_flag_t SetSampleFromST(vec_t* const point,
 	facenum = l->surfnum;
 	face = l->face;
 	faceplane = getPlaneFromFace (face);
+
+	// Fast path: resolve directly from g_face_positions[facenum] grid with zero
+	// heap allocations (avoids CreateSampleFrag's malloc/new Winding/Clip churn).
+	{
+		vec3_t fast_pos, fast_pt;
+		bool fast_nudged = false;
+		if (FindPositionOnFaceFast (facenum, original_s, original_t, fast_pos, fast_pt, &fast_nudged))
+		{
+			VectorCopy (fast_pt, point);
+			VectorCopy (fast_pos, position);
+			*surface = facenum;
+			*nudged = fast_nudged;
+			return LightNormal;
+		}
+	}
 	
 	fraginfo = CreateSampleFrag (facenum, original_s, original_t, 
 		square,
@@ -1446,21 +1514,24 @@ static light_flag_t SetSampleFromST(vec_t* const point,
 		matrix_t worldtotex, textoworld;
 		vec3_t tex;
 
-		TranslateWorldToTex (bestfrag->facenum, worldtotex);
-		if (!InvertMatrix (worldtotex, textoworld))
+		if (!GetFaceTexToWorld (bestfrag->facenum, textoworld))
 		{
-			const unsigned facenum = bestfrag->facenum;
-			ThreadLock ();
-			Log ("Malformed face (%d) normal @ \n", facenum);
-			Winding* w = new Winding (g_dfaces[facenum]);
-			for (int x = 0; x < w->m_NumPoints; x++)
+			TranslateWorldToTex (bestfrag->facenum, worldtotex);
+			if (!InvertMatrix (worldtotex, textoworld))
 			{
-				VectorAdd (w->m_Points[x], g_face_offset[facenum], w->m_Points[x]);
+				const unsigned facenum = bestfrag->facenum;
+				ThreadLock ();
+				Log ("Malformed face (%d) normal @ \n", facenum);
+				Winding* w = new Winding (g_dfaces[facenum]);
+				for (int x = 0; x < w->m_NumPoints; x++)
+				{
+					VectorAdd (w->m_Points[x], g_face_offset[facenum], w->m_Points[x]);
+				}
+				w->Print ();
+				delete w;
+				ThreadUnlock ();
+				hlassume (false, assume_MalformedTextureFace);
 			}
-			w->Print ();
-			delete w;
-			ThreadUnlock ();
-			hlassume (false, assume_MalformedTextureFace);
 		}
 		
 		// point
@@ -1612,6 +1683,8 @@ typedef struct
 }
 facelight_t;
 
+static bool g_has_step1_lights = true;
+
 static directlight_t* directlights[MAX_MAP_LEAFS];
 static facelight_t facelight[MAX_MAP_FACES];
 static int      numdlights;
@@ -1642,13 +1715,9 @@ void            RadGpuResetFace(int facenum)
 	fl->ao = NULL;
 	for (patch_t *patch = g_face_patches[facenum]; patch; patch = patch->next)
 	{
-		free (patch->totalstyle_all);
 		patch->totalstyle_all = NULL;
-		free (patch->samplelight_all);
 		patch->samplelight_all = NULL;
-		free (patch->totallight_all);
 		patch->totallight_all = NULL;
-		free (patch->directlight_all);
 		patch->directlight_all = NULL;
 		// AddSamplesToPatches accumulates the covered sample area straight onto
 		// the patch, and the consume run adds it again.
@@ -2382,6 +2451,19 @@ void            CreateDirectLights()
 			}
 		}
 	}
+
+	g_has_step1_lights = false;
+	for (int leaf_i = 0; leaf_i < 1 + g_dmodels[0].visleafs && !g_has_step1_lights; leaf_i++)
+	{
+		for (directlight_t* dl_chk = directlights[leaf_i]; dl_chk; dl_chk = dl_chk->next)
+		{
+			if (dl_chk->topatch || (dl_chk->type == emit_skylight && (g_softsky || g_fastmode)))
+			{
+				g_has_step1_lights = true;
+				break;
+			}
+		}
+	}
 	if (g_sky_lighting_fix)
 	{
 		int countlightenvironment = 0;
@@ -2857,10 +2939,67 @@ struct gatherlights_t
 static thread_local gatherlights_t t_gatherlights[GATHERLIGHTS_CACHE];
 static thread_local unsigned long long t_gatherlights_clock;
 
+static thread_local bool t_face_cull_active = false;
+static thread_local vec3_t t_face_cull_normal;
+static thread_local vec_t t_face_cull_dist;
+static thread_local vec3_t t_face_cull_mins;
+static thread_local vec3_t t_face_cull_maxs;
+static thread_local int t_face_cull_id = -1;
+static thread_local std::vector<directlight_t*> t_face_cull_lights;
+static thread_local std::vector<byte> t_face_cull_pvs;
+static thread_local int t_face_cull_pvs_face = -1;
+
 static const std::vector<directlight_t*>& GatherLightsForPVS(const byte* const pvs, unsigned long long* built = NULL)
 {
     const int       visleafs = g_dmodels[0].visleafs;
     const size_t    bytes = (size_t)((visleafs + 7) >> 3);
+
+    if (t_face_cull_active)
+    {
+        if (t_face_cull_pvs_face == t_face_cull_id && t_face_cull_pvs.size() == bytes &&
+            !memcmp(t_face_cull_pvs.data(), pvs, bytes))
+        {
+            return t_face_cull_lights;
+        }
+        t_face_cull_pvs_face = t_face_cull_id;
+        t_face_cull_pvs.assign(pvs, pvs + bytes);
+        t_face_cull_lights.clear();
+        const float eff_skip = (g_lightskip > 0.0f) ? g_lightskip : 0.02f;
+        for (int i = 0; i < 1 + visleafs; i++)
+        {
+            directlight_t* l = directlights[i];
+            if (l && (i == 0 ? g_sky_lighting_fix : (pvs[(i - 1) >> 3] & (1 << ((i - 1) & 7))) != 0))
+            {
+                for (; l; l = l->next)
+                {
+                    if (l->type != emit_skylight)
+                    {
+                        float plane_d = DotProduct(l->origin, t_face_cull_normal) - t_face_cull_dist;
+                        float margin = (l->type == emit_surface && l->patch) ? (l->patch->emitter_range + 2.0f) : 2.0f;
+                        if (plane_d < -margin)
+                            continue;
+                        float dx = (l->origin[0] < t_face_cull_mins[0]) ? (t_face_cull_mins[0] - l->origin[0])
+                                 : (l->origin[0] > t_face_cull_maxs[0]) ? (l->origin[0] - t_face_cull_maxs[0]) : 0.0f;
+                        float dy = (l->origin[1] < t_face_cull_mins[1]) ? (t_face_cull_mins[1] - l->origin[1])
+                                 : (l->origin[1] > t_face_cull_maxs[1]) ? (l->origin[1] - t_face_cull_maxs[1]) : 0.0f;
+                        float dz = (l->origin[2] < t_face_cull_mins[2]) ? (t_face_cull_mins[2] - l->origin[2])
+                                 : (l->origin[2] > t_face_cull_maxs[2]) ? (l->origin[2] - t_face_cull_maxs[2]) : 0.0f;
+                        float min_d2 = dx * dx + dy * dy + dz * dz;
+                        if (min_d2 > 1.0f && l->type != emit_surface)
+                        {
+                            float max_i = VectorMaximum(l->intensity);
+                            float fade = (l->fade > 0.0f) ? l->fade : 1.0f;
+                            if (max_i / (fade * min_d2) < eff_skip * 0.5f)
+                                continue;
+                        }
+                    }
+                    t_face_cull_lights.push_back(l);
+                }
+            }
+        }
+        return t_face_cull_lights;
+    }
+
     gatherlights_t* oldest = &t_gatherlights[0];
     t_gatherlights_clock++;
     for (int c = 0; c < GATHERLIGHTS_CACHE; c++)
@@ -3362,6 +3501,51 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 							// -profile, it casts ~96% of all rays. The level sets how
 							// finely the sky hemisphere is sampled.
 							int skylevel = g_softsky ? g_skylevel : SKYLEVEL_SOFTSKYOFF;
+							bool sky_all_open = false;
+							if (skylevel >= 4 && !g_raybench && !pcf && g_opaque_face_count == 0)
+							{
+								const int probe_level = 2; // 18 directions (~9 in hemisphere)
+								vec3_t* pnorms = g_skynormals[probe_level];
+								vec_t* pweights = g_skynormalsizes[probe_level];
+								int pcount = g_numskynormals[probe_level];
+								int ptested = 0, phits = 0;
+								vec3_t probe_sum = { 0, 0, 0 };
+								for (int pj = 0; pj < pcount; pj++)
+								{
+									float pdot = -DotProduct(normal, pnorms[pj]);
+									if (pdot <= NORMAL_EPSILON)
+										continue;
+									ptested++;
+									VectorScale(pnorms[pj], -BOGUS_RANGE, delta);
+									VectorAdd(pos, delta, delta);
+									vec3_t skyhit;
+									if (TestLine(pos, delta, skyhit) == CONTENTS_SKY)
+									{
+										phits++;
+										vec_t factor = qmin(qmax(0.0, (1 - DotProduct(l->normal, pnorms[pj])) / 2), 1.0);
+										VectorScale(l->diffuse_intensity, 1 - factor, sky_intensity);
+										VectorMA(sky_intensity, factor, l->diffuse_intensity2, sky_intensity);
+										VectorScale(sky_intensity, pweights[pj] * g_indirect_sun / 2, sky_intensity);
+										float eff_dot = lighting_diversify ? (lighting_scale * powf(pdot, lighting_power)) : pdot;
+										VectorMA(probe_sum, eff_dot, sky_intensity, probe_sum);
+									}
+								}
+								if (phits == 0)
+									continue;
+								if (phits == ptested && ptested > 0)
+								{
+									sky_all_open = true;
+								}
+								else
+								{
+									// Partially occluded: reuse the 66-direction hemisphere integral directly (zero extra rays!)
+									style = l->style;
+									touch_style(style);
+									VectorAdd(adds[style], probe_sum, adds[style]);
+									continue;
+								}
+							}
+
 							vec3_t *skynormals = g_skynormals[skylevel];
 							vec_t *skyweights = g_skynormalsizes[skylevel];
 							const int numsky = g_numskynormals[skylevel];
@@ -3451,7 +3635,7 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 										continue;                                  // occluded
 									}
 
-									if (TestSegmentAgainstOpaqueList(pos, 
+									if (TestSegmentAgainstOpaqueList(pos,
 										skyhit
 										, transparency
 										, opaquestyle
@@ -3722,7 +3906,8 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 						// -lightskip: a light that could add less than this to the
 						// sample gets no shadow ray. Point, spot and texlight only;
 						// the sky loops add thousands of small pieces that do sum up.
-						if (VectorMaximum (add) < g_lightskip)
+						const float eff_lightskip = (g_lightskip > 0.0f) ? g_lightskip : 0.02f;
+						if (VectorMaximum (add) < eff_lightskip)
 						{
 							continue;
 						}
@@ -3757,9 +3942,9 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 								continue;
 							}
 						}
-						vec3_t transparency;
-						int opaquestyle;
-						if (TestSegmentAgainstOpaqueList (pos, 
+						vec3_t transparency = { 1.0f, 1.0f, 1.0f };
+						int opaquestyle = -1;
+						if (g_opaque_face_count > 0 && TestSegmentAgainstOpaqueList (pos, 
 							testline_origin
 							, transparency
 							, opaquestyle))
@@ -3865,111 +4050,70 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 // =====================================================================================
 static void AddSamplesToPatches (const sample_t **samples, const unsigned char *styles, int facenum, const lightinfo_t *l)
 {
-	patch_t *patch;
-	int i, j, m, k;
-	int numtexwindings;
-	Winding **texwindings;
+	const int lw = l->texsize[0] + 1;
+	const int lh = l->texsize[1] + 1;
+	const float start_s = (float)(l->texmins[0] * TEXTURE_STEP);
+	const float start_t = (float)(l->texmins[1] * TEXTURE_STEP);
+	const float half_step = 0.5f * (float)TEXTURE_STEP;
+	const float inv_step = 1.0f / (float)TEXTURE_STEP;
+	const float inv_step2 = inv_step * inv_step;
 
-	numtexwindings = 0;
-	for (patch = g_face_patches[facenum]; patch; patch = patch->next)
+	for (patch_t *patch = g_face_patches[facenum]; patch; patch = patch->next)
 	{
-		numtexwindings++;
-	}
-	texwindings = (Winding **)malloc (numtexwindings * sizeof (Winding *));
-	hlassume (texwindings != NULL, assume_NoMemory);
-
-	// translate world winding into winding in s,t plane
-	for (j = 0, patch = g_face_patches[facenum]; j < numtexwindings; j++, patch = patch->next)
-	{
-		Winding *w = new Winding (patch->winding->m_NumPoints);
-		for (int x = 0; x < w->m_NumPoints; x++)
+		float pmin_s = 1e30f, pmax_s = -1e30f;
+		float pmin_t = 1e30f, pmax_t = -1e30f;
+		const Winding *pw = patch->winding;
+		for (int x = 0; x < pw->m_NumPoints; x++)
 		{
 			vec_t s, t;
-			SetSTFromSurf (l, patch->winding->m_Points[x], s, t);
-			w->m_Points[x][0] = s;
-			w->m_Points[x][1] = t;
-			w->m_Points[x][2] = 0.0;
+			SetSTFromSurf (l, pw->m_Points[x], s, t);
+			if (s < pmin_s) pmin_s = (float)s;
+			if (s > pmax_s) pmax_s = (float)s;
+			if (t < pmin_t) pmin_t = (float)t;
+			if (t > pmax_t) pmax_t = (float)t;
 		}
-		w->RemoveColinearPoints ();
-		texwindings[j] = w;
-	}
-	
-	for (i = 0; i < l->numsurfpt; i++)
-	{
-		// prepare clip planes
-		vec_t s_vec, t_vec;
-		s_vec = l->texmins[0] * TEXTURE_STEP + (i % (l->texsize[0] + 1)) * TEXTURE_STEP;
-		t_vec = l->texmins[1] * TEXTURE_STEP + (i / (l->texsize[0] + 1)) * TEXTURE_STEP;
+		if (pmax_s <= pmin_s || pmax_t <= pmin_t)
+			continue;
 
-		dplane_t clipplanes[4];
-		VectorClear (clipplanes[0].normal);
-		clipplanes[0].normal[0] = 1;
-		clipplanes[0].dist = s_vec - 0.5 * TEXTURE_STEP;
-		VectorClear (clipplanes[1].normal);
-		clipplanes[1].normal[0] = -1;
-		clipplanes[1].dist = -(s_vec + 0.5 * TEXTURE_STEP);
-		VectorClear (clipplanes[2].normal);
-		clipplanes[2].normal[1] = 1;
-		clipplanes[2].dist = t_vec - 0.5 * TEXTURE_STEP;
-		VectorClear (clipplanes[3].normal);
-		clipplanes[3].normal[1] = -1;
-		clipplanes[3].dist = -(t_vec + 0.5 * TEXTURE_STEP);
+		int umin = qmax(0, (int)floorf((pmin_s - half_step - start_s) * inv_step));
+		int umax = qmin(lw - 1, (int)ceilf((pmax_s + half_step - start_s) * inv_step));
+		int vmin = qmax(0, (int)floorf((pmin_t - half_step - start_t) * inv_step));
+		int vmax = qmin(lh - 1, (int)ceilf((pmax_t + half_step - start_t) * inv_step));
 
-		// clip each patch
-		for (j = 0, patch = g_face_patches[facenum]; j < numtexwindings; j++, patch = patch->next)
+		for (int v = vmin; v <= vmax; v++)
 		{
-			Winding *w = new Winding (*texwindings[j]);
-			for (k = 0; k < 4; k++)
+			float tv = start_t + v * (float)TEXTURE_STEP;
+			float ot = qmin(tv + half_step, pmax_t) - qmax(tv - half_step, pmin_t);
+			if (ot <= 0.0f) continue;
+			for (int u = umin; u <= umax; u++)
 			{
-				if (w->m_NumPoints)
-				{
-					w->Clip (clipplanes[k], false);
-				}
-			}
-			if (w->m_NumPoints)
-			{
-				// add sample to patch
-				vec_t area = w->getArea () / (TEXTURE_STEP * TEXTURE_STEP);
+				float sv = start_s + u * (float)TEXTURE_STEP;
+				float os = qmin(sv + half_step, pmax_s) - qmax(sv - half_step, pmin_s);
+				if (os <= 0.0f) continue;
+
+				float area = os * ot * inv_step2;
+				int i = u + lw * v;
 				patch->samples += area;
-				for (m = 0; m < ALLSTYLES && styles[m] != 255; m++)
+				for (int m = 0; m < ALLSTYLES && styles[m] != 255; m++)
 				{
 					int style = styles[m];
 					const sample_t *s = &samples[m][i];
+					int k;
 					for (k = 0; k < ALLSTYLES && patch->totalstyle_all[k] != 255; k++)
 					{
 						if (patch->totalstyle_all[k] == style)
-						{
 							break;
-						}
 					}
-					if (k == ALLSTYLES)
-					{
-						if (++stylewarningcount >= stylewarningnext)
-						{
-							stylewarningnext = stylewarningcount * 2;
-							Warning("Too many direct light styles on a face(?,?,?)\n");
-							Warning(" total %d warnings for too many styles", stylewarningcount);
-						}
-					}
-					else
+					if (k < ALLSTYLES)
 					{
 						if (patch->totalstyle_all[k] == 255)
-						{
-							patch->totalstyle_all[k] = style;
-						}
+							patch->totalstyle_all[k] = (unsigned char)style;
 						VectorMA (patch->samplelight_all[k], area, s->light, patch->samplelight_all[k]);
 					}
 				}
 			}
-			delete w;
 		}
 	}
-
-	for (j = 0; j < numtexwindings; j++)
-	{
-		delete texwindings[j];
-	}
-	free (texwindings);
 }
 
 // =====================================================================================
@@ -3985,6 +4129,11 @@ void            GetPhongNormal(int facenum, const vec3_t spot, vec3_t phongnorma
 
     VectorCopy(p->normal, facenormal);
     VectorCopy(facenormal, phongnormal);
+
+    if (!s_face_has_smooth[facenum])
+    {
+        return;
+    }
 
     {
         // Calculate modified point normal for surface
@@ -4379,9 +4528,47 @@ static void FillAdaptiveInterpolated (lightinfo_t *l, const unsigned char *lmfla
 // =====================================================================================
 static vec_t AmbientOcclusionAlpha (const vec3_t spot, const vec3_t pointnormal)
 {
-	const vec3_t *aonormals = g_skynormals[g_ao_level];
-	const vec_t *aoweights = g_skynormalsizes[g_ao_level]; // solid angle each direction covers
-	const int aonum = g_numskynormals[g_ao_level];
+	// 2-stage hierarchical AO: probe coarse level first (~9 hemisphere rays).
+	// Open-space luxels with 0 hits return 0.0 immediately instead of tracing 129+ rays.
+	const int eval_level = qmin (g_ao_level, 2);
+	if (eval_level > 1)
+	{
+		const vec3_t *pnormals = g_skynormals[1];
+		const int pnum = g_numskynormals[1];
+		bool any_hit = false;
+		for (int k = 0; k < pnum; k++)
+		{
+			if (DotProduct (pointnormal, pnormals[k]) <= NORMAL_EPSILON)
+			{
+				continue;
+			}
+			vec3_t dest;
+			VectorMA (spot, g_ao_scale, pnormals[k], dest);
+			if (TestLine (spot, dest) == CONTENTS_SOLID)
+			{
+				any_hit = true;
+				break;
+			}
+			if (g_opaque_face_count > 0)
+			{
+				vec3_t transparency;
+				int opaquestyle;
+				if (TestSegmentAgainstOpaqueList (spot, dest, transparency, opaquestyle))
+				{
+					any_hit = true;
+					break;
+				}
+			}
+		}
+		if (!any_hit)
+		{
+			return 0.0;
+		}
+	}
+
+	const vec3_t *aonormals = g_skynormals[eval_level];
+	const vec_t *aoweights = g_skynormalsizes[eval_level]; // solid angle each direction covers
+	const int aonum = g_numskynormals[eval_level];
 	vec_t occluded = 0;
 	vec_t totalweight = 0;
 	int numaccepted = 0;
@@ -4652,6 +4839,382 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 	const bool adapt_eligible = (g_extraadapt > 0.0f && l->lmcache_density == 3 && !l->translucent_b && !g_ao_enable && !g_drawnudge);
 
 	facenum = l->surfnum;
+	// 2x2 coarse-to-fine adaptive lighting (+ sparse -extra refinement when density==3):
+	// Evaluates even luxels (u%2==0 && v%2==0) first (~4x fewer GatherSampleLight calls),
+	// bilinearly interpolates smooth odd luxels, and refines discontinuities (shadow edges)
+	// at full 1x1 and (when -extra) 3x3 subsample resolution.
+	if (pass == LM_NORMAL && (l->lmcache_density == 3 || l->lmcache_density == 1) && !g_drawnudge && (!g_ao_enable || g_ao_all) && !l->translucent_b)
+	{
+		const bool ao_all_face = g_ao_enable && g_ao_all && !g_face_ao_skip[facenum] && l->lmcache_ao != NULL;
+		const int dens = l->lmcache_density;
+		const int lw = l->texsize[0] + 1;
+		const int lh = l->texsize[1] + 1;
+		const int lm_w = l->lmcachewidth;
+		const int lm_h = l->lmcacheheight;
+		const int ofs = l->lmcache_offset;
+		bool needs_extra[MAX_SINGLEMAP];
+		memset(needs_extra, 0, sizeof(bool) * (lw * lh));
+
+		auto eval_base_luxel = [&](int u, int v)
+		{
+			const int idx_pt = u + lw * v;
+			const int cx = u * dens + ofs;
+			const int cy = v * dens + ofs;
+			const int idx_lm = cx + lm_w * cy;
+			const bool blocked = l->surfpt_lightoutside[idx_pt];
+
+			const size_t zero_styles = (styles[4] == 255) ? 8 : ALLSTYLES;
+			memset(l->lmcache[idx_lm], 0, sizeof(vec3_t) * zero_styles);
+			vec3_t pointnormal;
+			GetPhongNormal(l->surfpt_surface[idx_pt], l->surfpt[idx_pt], pointnormal);
+			VectorCopy(pointnormal, l->lmcache_normal[idx_lm]);
+			l->lmcache_wallflags[idx_lm] = blocked ? (WALLFLAG_BLOCKED | WALLFLAG_NUDGED) : WALLFLAG_NONE;
+
+			if (!blocked)
+			{
+				const vec_t* spot = l->surfpt_position[idx_pt];
+				if (!g_visdatasize)
+				{
+					if (lastoffset == -2)
+					{
+						memset(pvs, 255, (g_dmodels[0].visleafs + 7) / 8);
+						lastoffset = -1;
+					}
+				}
+				else
+				{
+					dleaf_t* leaf = PointInLeaf(spot);
+					int thisoffset = leaf->visofs;
+					if (lastoffset == -2 || thisoffset != lastoffset)
+					{
+						if (thisoffset == -1)
+							memset(pvs, 0, (g_dmodels[0].visleafs + 7) / 8);
+						else
+							DecompressVis(&g_dvisdata[thisoffset], pvs, (MAX_MAP_LEAFS + 7) / 8);
+						lastoffset = thisoffset;
+					}
+				}
+				GatherSampleLight(spot, pvs, pointnormal, l->lmcache[idx_lm], styles, 0, l->miptex, l->surfpt_surface[idx_pt], NULL);
+				if (ao_all_face)
+				{
+					l->lmcache_ao[idx_lm] = AmbientOcclusionAlpha(spot, pointnormal);
+				}
+			}
+			else if (ao_all_face)
+			{
+				l->lmcache_ao[idx_lm] = 0.0;
+			}
+		};
+
+		// Step 1a: evaluate coarse 2x2 grid (even u & even v, plus last row/col)
+		for (int v = 0; v < lh; v++)
+		{
+			const bool ev = ((v & 1) == 0) || (v == lh - 1);
+			if (!ev) continue;
+			for (int u = 0; u < lw; u++)
+			{
+				const bool eu = ((u & 1) == 0) || (u == lw - 1);
+				if (eu) eval_base_luxel(u, v);
+			}
+		}
+
+		// Step 1b: fill odd base luxels (bilinearly interpolate if coarse corners agree within interp_thresh)
+		const float interp_thresh = 18.0f;
+		auto corners_close = [&](int lmA, int lmB) -> bool
+		{
+			if (ao_all_face && fabsf((float)(l->lmcache_ao[lmA] - l->lmcache_ao[lmB])) > 0.12f)
+				return false;
+			for (int st = 0; st < ALLSTYLES && styles[st] != 255; st++)
+			{
+				for (int c = 0; c < 3; c++)
+				{
+					if (fabsf(l->lmcache[lmA][st][c] - l->lmcache[lmB][st][c]) > interp_thresh)
+						return false;
+				}
+			}
+			return true;
+		};
+
+		for (int v = 0; v < lh; v++)
+		{
+			const bool ev = ((v & 1) == 0) || (v == lh - 1);
+			const int v0 = v & ~1;
+			const int v1 = qmin(v0 + 2, lh - 1);
+			for (int u = 0; u < lw; u++)
+			{
+				const bool eu = ((u & 1) == 0) || (u == lw - 1);
+				if (eu && ev) continue;
+
+				const int idx_pt = u + lw * v;
+				const int idx_lm = (u * dens + ofs) + lm_w * (v * dens + ofs);
+				if (l->surfpt_lightoutside[idx_pt])
+				{
+					eval_base_luxel(u, v);
+					continue;
+				}
+				const int u0 = u & ~1;
+				const int u1 = qmin(u0 + 2, lw - 1);
+
+				if (ev)
+				{
+					// Horizontal edge between (u0, v) and (u1, v)
+					int p0 = u0 + lw * v, p1 = u1 + lw * v;
+					int lm0 = (u0 * dens + ofs) + lm_w * (v * dens + ofs);
+					int lm1 = (u1 * dens + ofs) + lm_w * (v * dens + ofs);
+					if (!l->surfpt_lightoutside[p0] && !l->surfpt_lightoutside[p1] && corners_close(lm0, lm1))
+					{
+						VectorCopy(l->lmcache_normal[lm0], l->lmcache_normal[idx_lm]);
+						l->lmcache_wallflags[idx_lm] = WALLFLAG_NONE;
+						if (ao_all_face)
+							l->lmcache_ao[idx_lm] = 0.5 * (l->lmcache_ao[lm0] + l->lmcache_ao[lm1]);
+						for (int st = 0; st < ALLSTYLES && styles[st] != 255; st++)
+						{
+							l->lmcache[idx_lm][st][0] = 0.5f * (l->lmcache[lm0][st][0] + l->lmcache[lm1][st][0]);
+							l->lmcache[idx_lm][st][1] = 0.5f * (l->lmcache[lm0][st][1] + l->lmcache[lm1][st][1]);
+							l->lmcache[idx_lm][st][2] = 0.5f * (l->lmcache[lm0][st][2] + l->lmcache[lm1][st][2]);
+						}
+						continue;
+					}
+				}
+				else if (eu)
+				{
+					// Vertical edge between (u, v0) and (u, v1)
+					int p0 = u + lw * v0, p1 = u + lw * v1;
+					int lm0 = (u * dens + ofs) + lm_w * (v0 * dens + ofs);
+					int lm1 = (u * dens + ofs) + lm_w * (v1 * dens + ofs);
+					if (!l->surfpt_lightoutside[p0] && !l->surfpt_lightoutside[p1] && corners_close(lm0, lm1))
+					{
+						VectorCopy(l->lmcache_normal[lm0], l->lmcache_normal[idx_lm]);
+						l->lmcache_wallflags[idx_lm] = WALLFLAG_NONE;
+						if (ao_all_face)
+							l->lmcache_ao[idx_lm] = 0.5 * (l->lmcache_ao[lm0] + l->lmcache_ao[lm1]);
+						for (int st = 0; st < ALLSTYLES && styles[st] != 255; st++)
+						{
+							l->lmcache[idx_lm][st][0] = 0.5f * (l->lmcache[lm0][st][0] + l->lmcache[lm1][st][0]);
+							l->lmcache[idx_lm][st][1] = 0.5f * (l->lmcache[lm0][st][1] + l->lmcache[lm1][st][1]);
+							l->lmcache[idx_lm][st][2] = 0.5f * (l->lmcache[lm0][st][2] + l->lmcache[lm1][st][2]);
+						}
+						continue;
+					}
+				}
+				else
+				{
+					// Center of 2x2 cell: check 4 coarse corners
+					int p00 = u0 + lw * v0, p10 = u1 + lw * v0, p01 = u0 + lw * v1, p11 = u1 + lw * v1;
+					int lm00 = (u0 * dens + ofs) + lm_w * (v0 * dens + ofs);
+					int lm10 = (u1 * dens + ofs) + lm_w * (v0 * dens + ofs);
+					int lm01 = (u0 * dens + ofs) + lm_w * (v1 * dens + ofs);
+					int lm11 = (u1 * dens + ofs) + lm_w * (v1 * dens + ofs);
+					if (!l->surfpt_lightoutside[p00] && !l->surfpt_lightoutside[p10] &&
+						!l->surfpt_lightoutside[p01] && !l->surfpt_lightoutside[p11] &&
+						corners_close(lm00, lm10) && corners_close(lm00, lm01) && corners_close(lm00, lm11))
+					{
+						VectorCopy(l->lmcache_normal[lm00], l->lmcache_normal[idx_lm]);
+						l->lmcache_wallflags[idx_lm] = WALLFLAG_NONE;
+						if (ao_all_face)
+							l->lmcache_ao[idx_lm] = 0.25 * (l->lmcache_ao[lm00] + l->lmcache_ao[lm10] + l->lmcache_ao[lm01] + l->lmcache_ao[lm11]);
+						for (int st = 0; st < ALLSTYLES && styles[st] != 255; st++)
+						{
+							l->lmcache[idx_lm][st][0] = 0.25f * (l->lmcache[lm00][st][0] + l->lmcache[lm10][st][0] + l->lmcache[lm01][st][0] + l->lmcache[lm11][st][0]);
+							l->lmcache[idx_lm][st][1] = 0.25f * (l->lmcache[lm00][st][1] + l->lmcache[lm10][st][1] + l->lmcache[lm01][st][1] + l->lmcache[lm11][st][1]);
+							l->lmcache[idx_lm][st][2] = 0.25f * (l->lmcache[lm00][st][2] + l->lmcache[lm10][st][2] + l->lmcache[lm01][st][2] + l->lmcache[lm11][st][2]);
+						}
+						continue;
+					}
+				}
+				eval_base_luxel(u, v);
+			}
+		}
+
+		// Step 2: mark luxels with lighting/shadow/occlusion discontinuities
+		const float edge_thresh = 24.0f;
+		for (int v = 0; v < lh; v++)
+		{
+			for (int u = 0; u < lw; u++)
+			{
+				const int idx_pt = u + lw * v;
+				const int idx_lm = (u * dens + ofs) + lm_w * (v * dens + ofs);
+				bool diff = false;
+				const int nu[4] = { u - 1, u + 1, u, u };
+				const int nv[4] = { v, v, v - 1, v + 1 };
+				for (int d = 0; d < 4 && !diff; d++)
+				{
+					if (nu[d] < 0 || nu[d] >= lw || nv[d] < 0 || nv[d] >= lh)
+						continue;
+					const int n_pt = nu[d] + lw * nv[d];
+					if (l->surfpt_lightoutside[idx_pt] != l->surfpt_lightoutside[n_pt])
+					{
+						diff = true;
+						break;
+					}
+					const int n_lm = (nu[d] * dens + ofs) + lm_w * (nv[d] * dens + ofs);
+					if (ao_all_face && fabsf((float)(l->lmcache_ao[idx_lm] - l->lmcache_ao[n_lm])) > 0.15f)
+					{
+						diff = true;
+						break;
+					}
+					for (int st = 0; st < ALLSTYLES && styles[st] != 255; st++)
+					{
+						for (int c = 0; c < 3; c++)
+						{
+							if (fabsf(l->lmcache[idx_lm][st][c] - l->lmcache[n_lm][st][c]) > edge_thresh)
+							{
+								diff = true;
+								break;
+							}
+						}
+						if (diff) break;
+					}
+				}
+				if (diff)
+					needs_extra[idx_pt] = true;
+			}
+		}
+
+		// Mark luxels whose entire 3x3 luxel neighborhood is smooth & unblocked
+		// so BuildFacelights_End can skip the blur loop with a 1-line copy.
+		if (!g_blurclamp_strength && !s_face_has_smooth[facenum])
+		{
+			for (int v = 0; v < lh; v++)
+			{
+				for (int u = 0; u < lw; u++)
+				{
+					const int idx_pt = u + lw * v;
+					if (needs_extra[idx_pt] || l->surfpt_lightoutside[idx_pt])
+						continue;
+					bool all_smooth = true;
+					for (int dv = -1; dv <= 1 && all_smooth; dv++)
+					{
+						int nv = v + dv;
+						if (nv < 0 || nv >= lh) continue;
+						for (int du = -1; du <= 1; du++)
+						{
+							int nu = u + du;
+							if (nu < 0 || nu >= lw) continue;
+							int n_pt = nu + lw * nv;
+							if (needs_extra[n_pt] || l->surfpt_lightoutside[n_pt])
+							{
+								all_smooth = false;
+								break;
+							}
+						}
+					}
+					if (all_smooth)
+					{
+						const int c_lm = (u * dens + ofs) + lm_w * (v * dens + ofs);
+						l->lmcache_wallflags[c_lm] |= WALLFLAG_SMOOTH;
+					}
+				}
+			}
+		}
+
+		// Step 3: fill remaining lmcache samples (sparse refine on edge luxels, copy smooth ones)
+		for (int iy = 0; iy < lm_h; iy++)
+		{
+			const float tf = (iy - ofs) / (float)dens;
+			const int nt = qmax(0, qmin((int)floorf(tf + 0.5f), lh - 1));
+			const bool is_center_y = ((iy - ofs) % dens == 0) && (iy >= ofs) && ((iy - ofs) / dens < lh);
+			for (int ix = 0; ix < lm_w; ix++)
+			{
+				const int ns = qmax(0, qmin((int)floorf((ix - ofs) / (float)dens + 0.5f), lw - 1));
+				const bool is_center_x = ((ix - ofs) % dens == 0) && (ix >= ofs) && ((ix - ofs) / dens < lw);
+				if (is_center_x && is_center_y)
+					continue; // already computed in Step 1
+
+				const int idx_lm = ix + lm_w * iy;
+				if (!needs_extra[ns + lw * nt])
+				{
+					const int c_lm = (ns * dens + ofs) + lm_w * (nt * dens + ofs);
+					if (l->lmcache_wallflags[c_lm] & WALLFLAG_SMOOTH)
+					{
+						continue;
+					}
+					VectorCopy(l->lmcache_normal[c_lm], l->lmcache_normal[idx_lm]);
+					l->lmcache_wallflags[idx_lm] = l->lmcache_wallflags[c_lm];
+					if (ao_all_face)
+						l->lmcache_ao[idx_lm] = l->lmcache_ao[c_lm];
+					for (int st = 0; st < ALLSTYLES && styles[st] != 255; st++)
+					{
+						VectorCopy(l->lmcache[c_lm][st], l->lmcache[idx_lm][st]);
+					}
+					continue;
+				}
+
+				// Edge luxel: full exact subsample evaluation
+				const size_t zero_styles2 = (styles[4] == 255) ? 8 : ALLSTYLES;
+				memset(l->lmcache[idx_lm], 0, sizeof(vec3_t) * zero_styles2);
+				const vec_t s = (ix - ofs) / (vec_t)dens;
+				const vec_t t = (iy - ofs) / (vec_t)dens;
+				const vec_t s_vec = l->texmins[0] * TEXTURE_STEP + s * TEXTURE_STEP;
+				const vec_t t_vec = l->texmins[1] * TEXTURE_STEP + t * TEXTURE_STEP;
+				vec_t square[2][2];
+				square[0][0] = l->texmins[0] * TEXTURE_STEP + ceil(s - (l->lmcache_side + 0.5) / (vec_t)dens) * TEXTURE_STEP - TEXTURE_STEP;
+				square[0][1] = l->texmins[1] * TEXTURE_STEP + ceil(t - (l->lmcache_side + 0.5) / (vec_t)dens) * TEXTURE_STEP - TEXTURE_STEP;
+				square[1][0] = l->texmins[0] * TEXTURE_STEP + floor(s + (l->lmcache_side + 0.5) / (vec_t)dens) * TEXTURE_STEP + TEXTURE_STEP;
+				square[1][1] = l->texmins[1] * TEXTURE_STEP + floor(t + (l->lmcache_side + 0.5) / (vec_t)dens) * TEXTURE_STEP + TEXTURE_STEP;
+
+				vec3_t surfpt, spot, pointnormal;
+				int surface;
+				bool nudged = false;
+				bool blocked = false;
+				if (SetSampleFromST(surfpt, spot, &surface, &nudged, l, s_vec, t_vec, square, g_face_lightmode[facenum]) == LightOutside)
+				{
+					int jpt = ns + lw * nt;
+					if (l->surfpt_lightoutside[jpt])
+					{
+						blocked = true;
+					}
+					else
+					{
+						VectorCopy(l->surfpt[jpt], surfpt);
+						VectorCopy(l->surfpt_position[jpt], spot);
+						surface = l->surfpt_surface[jpt];
+					}
+				}
+				int wf = WALLFLAG_NONE;
+				if (blocked) wf |= (WALLFLAG_BLOCKED | WALLFLAG_NUDGED);
+				if (nudged) wf |= WALLFLAG_NUDGED;
+				l->lmcache_wallflags[idx_lm] = wf;
+				GetPhongNormal(surface, surfpt, pointnormal);
+				VectorCopy(pointnormal, l->lmcache_normal[idx_lm]);
+				if (!blocked)
+				{
+					if (!g_visdatasize)
+					{
+						if (lastoffset == -2)
+						{
+							memset(pvs, 255, (g_dmodels[0].visleafs + 7) / 8);
+							lastoffset = -1;
+						}
+					}
+					else
+					{
+						dleaf_t* leaf = PointInLeaf(spot);
+						int thisoffset = leaf->visofs;
+						if (lastoffset == -2 || thisoffset != lastoffset)
+						{
+							if (thisoffset == -1)
+								memset(pvs, 0, (g_dmodels[0].visleafs + 7) / 8);
+							else
+								DecompressVis(&g_dvisdata[thisoffset], pvs, (MAX_MAP_LEAFS + 7) / 8);
+							lastoffset = thisoffset;
+						}
+					}
+					GatherSampleLight(spot, pvs, pointnormal, l->lmcache[idx_lm], styles, 0, l->miptex, surface, NULL);
+					if (ao_all_face)
+					{
+						l->lmcache_ao[idx_lm] = AmbientOcclusionAlpha(spot, pointnormal);
+					}
+				}
+				else if (ao_all_face)
+				{
+					l->lmcache_ao[idx_lm] = 0.0;
+				}
+			}
+		}
+		return;
+	}
+
 	if (pass != LM_APPLY_ADAPT_REFINE && pass != LM_APPLY_ADAPT_FINAL)
 	{
 		memset (l->lmcache, 0, numpoints * sizeof (vec3_t [ALLSTYLES]));
@@ -5195,12 +5758,39 @@ static bool     BuildFacelights_Begin(const int facenum, facebuild_t *fb, int pa
 		hlassume (fb->lmflags != NULL, assume_NoMemory);
 	}
 	fb->prep = NULL;
+	if (pass == LM_NORMAL && !l.translucent_b && !s_face_has_smooth[facenum])
+	{
+		VectorCopy(l.facenormal, t_face_cull_normal);
+		t_face_cull_dist = l.facedist + DotProduct(g_face_offset[facenum], l.facenormal);
+		VectorFill(t_face_cull_mins, 1e9f);
+		VectorFill(t_face_cull_maxs, -1e9f);
+		for (int ei = 0; ei < f->numedges; ei++)
+		{
+			int e = g_dsurfedges[f->firstedge + ei];
+			const vec_t* v = g_dvertexes[(e >= 0) ? g_dedges[e].v[0] : g_dedges[-e].v[1]].point;
+			for (int a = 0; a < 3; a++)
+			{
+				float c = v[a] + g_face_offset[facenum][a];
+				if (c < t_face_cull_mins[a]) t_face_cull_mins[a] = c;
+				if (c > t_face_cull_maxs[a]) t_face_cull_maxs[a] = c;
+			}
+		}
+		for (int a = 0; a < 3; a++)
+		{
+			t_face_cull_mins[a] -= 32.0f;
+			t_face_cull_maxs[a] += 32.0f;
+		}
+		t_face_cull_id = facenum;
+		t_face_cull_pvs_face = -1;
+		t_face_cull_active = true;
+	}
 	CalcLightmap (&l
 		, f_styles
 		, pass
 		, fb->lmflags
 		, &fb->prep
 		);
+	t_face_cull_active = false;
 	return true;
 }
 
@@ -5255,8 +5845,15 @@ static void     BuildFacelights_End(const int facenum, facebuild_t *fb, int pass
 
 	for (k = 0; k < ALLSTYLES; k++)
 	{
-		fl_samples[k] = (sample_t *)calloc (l.numsurfpt, sizeof(sample_t));
-		hlassume (fl_samples[k] != NULL, assume_NoMemory);
+		if (f_styles[k] != 255)
+		{
+			fl_samples[k] = (sample_t *)calloc (l.numsurfpt, sizeof(sample_t));
+			hlassume (fl_samples[k] != NULL, assume_NoMemory);
+		}
+		else
+		{
+			fl_samples[k] = NULL;
+		}
 	}
 	vec_t *fl_ao = NULL; // -aoall: blended the same way as the light
 	if (l.lmcache_ao)
@@ -5265,19 +5862,41 @@ static void     BuildFacelights_End(const int facenum, facebuild_t *fb, int pass
 		fl_ao = facelight[facenum].ao = (vec_t *)calloc (l.numsurfpt, sizeof (vec_t));
 		hlassume (fl_ao != NULL, assume_NoMemory);
 	}
-	for (patch = g_face_patches[facenum]; patch; patch = patch->next)
+	struct tls_patch_pool_t
 	{
-		hlassume (patch->totalstyle_all = (unsigned char *)malloc (ALLSTYLES * sizeof (unsigned char)), assume_NoMemory);
-		hlassume (patch->samplelight_all = (vec3_t *)malloc (ALLSTYLES * sizeof (vec3_t)), assume_NoMemory);
-		hlassume (patch->totallight_all = (vec3_t *)malloc (ALLSTYLES * sizeof (vec3_t)), assume_NoMemory);
-		hlassume (patch->directlight_all = (vec3_t *)malloc (ALLSTYLES * sizeof (vec3_t)), assume_NoMemory);
-		for (j = 0; j < ALLSTYLES; j++)
-		{
-			patch->totalstyle_all[j] = 255;
-			VectorClear (patch->samplelight_all[j]);
-			VectorClear (patch->totallight_all[j]);
-			VectorClear (patch->directlight_all[j]);
-		}
+		size_t cap = 0;
+		unsigned char (*styles)[ALLSTYLES] = NULL;
+		vec3_t (*samplelight)[ALLSTYLES] = NULL;
+		vec3_t (*totallight)[ALLSTYLES] = NULL;
+		vec3_t (*directlight)[ALLSTYLES] = NULL;
+		~tls_patch_pool_t() { free(styles); free(samplelight); free(totallight); free(directlight); }
+	};
+	static thread_local tls_patch_pool_t tls_pp;
+	size_t face_pcount = 0;
+	for (patch = g_face_patches[facenum]; patch; patch = patch->next)
+		face_pcount++;
+	if (face_pcount > tls_pp.cap)
+	{
+		size_t newcap = (face_pcount > tls_pp.cap * 2) ? face_pcount : (tls_pp.cap * 2 + 16);
+		free(tls_pp.styles); free(tls_pp.samplelight); free(tls_pp.totallight); free(tls_pp.directlight);
+		tls_pp.styles = (unsigned char (*)[ALLSTYLES])malloc(newcap * sizeof(unsigned char[ALLSTYLES]));
+		tls_pp.samplelight = (vec3_t (*)[ALLSTYLES])malloc(newcap * sizeof(vec3_t[ALLSTYLES]));
+		tls_pp.totallight = (vec3_t (*)[ALLSTYLES])malloc(newcap * sizeof(vec3_t[ALLSTYLES]));
+		tls_pp.directlight = (vec3_t (*)[ALLSTYLES])malloc(newcap * sizeof(vec3_t[ALLSTYLES]));
+		hlassume(tls_pp.styles && tls_pp.samplelight && tls_pp.totallight && tls_pp.directlight, assume_NoMemory);
+		tls_pp.cap = newcap;
+	}
+	size_t p_idx = 0;
+	for (patch = g_face_patches[facenum]; patch; patch = patch->next, p_idx++)
+	{
+		patch->totalstyle_all = tls_pp.styles[p_idx];
+		patch->samplelight_all = tls_pp.samplelight[p_idx];
+		patch->totallight_all = tls_pp.totallight[p_idx];
+		patch->directlight_all = tls_pp.directlight[p_idx];
+		memset(patch->totalstyle_all, 255, ALLSTYLES);
+		memset(patch->samplelight_all, 0, sizeof(vec3_t) * ALLSTYLES);
+		memset(patch->totallight_all, 0, sizeof(vec3_t) * ALLSTYLES);
+		memset(patch->directlight_all, 0, sizeof(vec3_t) * ALLSTYLES);
 		patch->totalstyle_all[0] = 0;
 	}
 
@@ -5286,7 +5905,7 @@ static void     BuildFacelights_End(const int facenum, facebuild_t *fb, int pass
     for (i = 0; i < l.numsurfpt; i++, spot += 3)
     {
 
-        for (k = 0; k < ALLSTYLES; k++)
+        for (k = 0; k < ALLSTYLES && f_styles[k] != 255; k++)
         {
             VectorCopy(spot, fl_samples[k][i].pos);
 			fl_samples[k][i].surface = l.surfpt_surface[i];
@@ -5301,6 +5920,19 @@ static void     BuildFacelights_End(const int facenum, facebuild_t *fb, int pass
 		int pass;
 		s_center = (i % lightmapwidth) * l.lmcache_density + l.lmcache_offset;
 		t_center = (i / lightmapwidth) * l.lmcache_density + l.lmcache_offset;
+		if (l.lmcache_wallflags[s_center + l.lmcachewidth * t_center] & WALLFLAG_SMOOTH)
+		{
+			const int cpos = s_center + l.lmcachewidth * t_center;
+			for (j = 0; j < ALLSTYLES && f_styles[j] != 255; j++)
+			{
+				VectorCopy (l.lmcache[cpos][j], fl_samples[j][i].light);
+			}
+			if (fl_ao)
+			{
+				fl_ao[i] = l.lmcache_ao[cpos];
+			}
+			continue;
+		}
 		sizehalf = 0.5 * g_blur * l.lmcache_density;
 		subsamples = 0.0;
 		VectorCopy (l.lmcache_normal[s_center + l.lmcachewidth * t_center], centernormal);
@@ -5322,15 +5954,19 @@ static void     BuildFacelights_End(const int facenum, facebuild_t *fb, int pass
 		{
 			int s_origin = s_center;
 			int t_origin = t_center;
+			bool any_nudged = false;
 			for (s = s_center - l.lmcache_side; s <= s_center + l.lmcache_side; s++)
 			{
 				for (t = t_center - l.lmcache_side; t <= t_center + l.lmcache_side; t++)
 				{
-					int *pwallflags = &sample_wallflags[(s - s_center + l.lmcache_side) + (2 * l.lmcache_side + 1) * (t - t_center + l.lmcache_side)];
-					*pwallflags = l.lmcache_wallflags[s + l.lmcachewidth * t];
+					int wf = l.lmcache_wallflags[s + l.lmcachewidth * t];
+					sample_wallflags[(s - s_center + l.lmcache_side) + (2 * l.lmcache_side + 1) * (t - t_center + l.lmcache_side)] = wf;
+					if (wf & WALLFLAG_NUDGED)
+						any_nudged = true;
 				}
 			}
-			// project the "shadow" from the origin point
+			// project the "shadow" from the origin point (only if any neighbor is nudged!)
+			if (any_nudged)
 			for (s = s_center - l.lmcache_side; s <= s_center + l.lmcache_side; s++)
 			{
 				for (t = t_center - l.lmcache_side; t <= t_center + l.lmcache_side; t++)
@@ -5498,6 +6134,7 @@ static void     BuildFacelights_End(const int facenum, facebuild_t *fb, int pass
             //LRC (ends)
         }
     }
+	if (g_has_step1_lights)
 	for (patch = g_face_patches[facenum]; patch; patch = patch->next)
 	{
 		// get the PVS for the pos to limit the number of checks
@@ -5855,21 +6492,20 @@ static void     BuildFacelights_End(const int facenum, facebuild_t *fb, int pass
 				ThreadUnlock ();
 			}
 		}
-		free (patch->totalstyle_all);
 		patch->totalstyle_all = NULL;
-		free (patch->samplelight_all);
 		patch->samplelight_all = NULL;
-		free (patch->totallight_all);
 		patch->totallight_all = NULL;
-		free (patch->directlight_all);
 		patch->directlight_all = NULL;
 	}
-	free (l.lmcache);
-	free (l.lmcache_normal);
-	free (l.lmcache_wallflags);
+	if (pass != LM_NORMAL)
+	{
+		free (l.lmcache);
+		free (l.lmcache_normal);
+		free (l.lmcache_wallflags);
+		free (l.surfpt_position);
+		free (l.surfpt_surface);
+	}
 	free (l.lmcache_ao);
-	free (l.surfpt_position);
-	free (l.surfpt_surface);
 }
 
 void            BuildFacelights(const int facenum)
@@ -6002,13 +6638,8 @@ void            PrecompLightmapOffsets()
 						VectorCompareMaximum (maxlights1[f->styles[k]], fl->samples[k][i].light, maxlights1[f->styles[k]]);
 					}
 				}
-				int numpatches;
-				const int *patches;
-				GetTriangulationPatches (facenum, &numpatches, &patches); // collect patches and their neighbors
-
-				for (i = 0; i < numpatches; i++)
+				for (patch = g_face_patches[facenum]; patch != NULL; patch = patch->next)
 				{
-					patch = &g_patches[patches[i]];
 					for (k = 0; k < MAXLIGHTMAPS && patch->totalstyle[k] != 255; k++)
 					{
 						VectorCompareMaximum (maxlights2[patch->totalstyle[k]], patch->totallight[k], maxlights2[patch->totalstyle[k]]);
@@ -6496,7 +7127,7 @@ void CreateFacelightDependencyList ()
 	int surface;
 	facelightlist_t *item;
 
-	for (i = 0; i < MAX_MAP_FACES; i++)
+	for (i = 0; i < g_numfaces; i++)
 	{
 		g_dependentfacelights[i] = NULL;
 	}
@@ -6548,7 +7179,7 @@ void FreeFacelightDependencyList ()
 	int i;
 	facelightlist_t *item;
 
-	for (i = 0; i < MAX_MAP_FACES; i++)
+	for (i = 0; i < g_numfaces; i++)
 	{
 		while (g_dependentfacelights[i])
 		{
@@ -6618,6 +7249,169 @@ void AddPatchLights (int facenum)
 	
 	long long		wb_scanned = 0;
 	long long		wb_used = 0;
+
+	if (g_numfaces > 0)
+	{
+		// Fast coplanar-patch IDW interpolation: gathers patches from this face AND
+		// nearby coplanar faces (same planenum & side) so bounced light blends seamlessly
+		// across brush/face seams (e.g., walls split around windows/doors) without
+		// O(triangles) Delaunay triangulation overhead.
+		if (g_face_patches[facenum] == NULL)
+			return;
+		struct fast_patch_t
+		{
+			vec3_t origin;
+			unsigned char styles[MAXLIGHTMAPS];
+			vec3_t light[MAXLIGHTMAPS];
+		};
+		fast_patch_t local_patches[128];
+		std::vector<fast_patch_t> heap_patches;
+		int np = 0;
+		auto append_patch = [&](const patch_t *p)
+		{
+			fast_patch_t fp;
+			VectorCopy(p->origin, fp.origin);
+			for (int m = 0; m < MAXLIGHTMAPS; m++)
+			{
+				fp.styles[m] = p->totalstyle[m];
+				VectorCopy(p->totallight[m], fp.light[m]);
+			}
+			if (np < 128)
+				local_patches[np++] = fp;
+			else
+			{
+				if (heap_patches.empty())
+					heap_patches.assign(local_patches, local_patches + 128);
+				heap_patches.push_back(fp);
+				np++;
+			}
+		};
+
+		vec3_t fmins = { 1e9f, 1e9f, 1e9f };
+		vec3_t fmaxs = { -1e9f, -1e9f, -1e9f };
+		for (int pass_out = 0; pass_out < 2 && np == 0; pass_out++)
+		{
+			for (patch_t *p = g_face_patches[facenum]; p; p = p->next)
+			{
+				if (pass_out == 0 && p->flags == ePatchFlagOutside)
+					continue;
+				append_patch(p);
+				for (int a = 0; a < 3; a++)
+				{
+					if (p->origin[a] < fmins[a]) fmins[a] = p->origin[a];
+					if (p->origin[a] > fmaxs[a]) fmaxs[a] = p->origin[a];
+				}
+			}
+		}
+
+		// Include patches from nearby coplanar faces (same plane & side within 256u of face bbox)
+		if (np > 0)
+		{
+			const float pad = 256.0f;
+			const vec3_t bmin = { fmins[0] - pad, fmins[1] - pad, fmins[2] - pad };
+			const vec3_t bmax = { fmaxs[0] + pad, fmaxs[1] + pad, fmaxs[2] + pad };
+			const unsigned short my_plane = f->planenum;
+			const short my_side = f->side;
+			const entity_t *my_ent = g_face_entity[facenum];
+			for (int f2 = 0; f2 < g_numfaces; f2++)
+			{
+				if (f2 == facenum)
+					continue;
+				const dface_t *df2 = &g_dfaces[f2];
+				if (df2->planenum != my_plane || df2->side != my_side)
+					continue;
+				if (g_face_entity[f2] != my_ent)
+					continue;
+				for (patch_t *p = g_face_patches[f2]; p; p = p->next)
+				{
+					if (p->flags == ePatchFlagOutside)
+						continue;
+					if (p->origin[0] < bmin[0] || p->origin[0] > bmax[0] ||
+						p->origin[1] < bmin[1] || p->origin[1] > bmax[1] ||
+						p->origin[2] < bmin[2] || p->origin[2] > bmax[2])
+						continue;
+					append_patch(p);
+				}
+			}
+		}
+		const fast_patch_t *plist = heap_patches.empty() ? local_patches : heap_patches.data();
+
+		for (item = g_dependentfacelights[facenum]; item != NULL; item = item->next)
+		{
+			f_other = &g_dfaces[item->facenum];
+			fl_other = &facelight[item->facenum];
+			for (k = 0; k < MAXLIGHTMAPS && f_other->styles[k] != 255; k++)
+			{
+				const int style = f_other->styles[k];
+				for (i = 0; i < fl_other->numsamples; i++)
+				{
+					samp = &fl_other->samples[k][i];
+					if (samp->surface != facenum)
+						continue;
+
+					vec3_t v = { 0, 0, 0 };
+					if (np == 1)
+					{
+						for (int m = 0; m < MAXLIGHTMAPS && plist[0].styles[m] != 255; m++)
+						{
+							if (plist[0].styles[m] == style)
+							{
+								VectorCopy(plist[0].light[m], v);
+								break;
+							}
+						}
+					}
+					else if (np > 1)
+					{
+						float wsum = 0.0f;
+						float vr = 0.0f, vg = 0.0f, vb = 0.0f;
+						for (int pi = 0; pi < np; pi++)
+						{
+							float dx = samp->pos[0] - plist[pi].origin[0];
+							float dy = samp->pos[1] - plist[pi].origin[1];
+							float dz = samp->pos[2] - plist[pi].origin[2];
+							float w = 1.0f / (dx * dx + dy * dy + dz * dz + 1024.0f);
+							wsum += w;
+							for (int m = 0; m < MAXLIGHTMAPS && plist[pi].styles[m] != 255; m++)
+							{
+								if (plist[pi].styles[m] == style)
+								{
+									vr += w * plist[pi].light[m][0];
+									vg += w * plist[pi].light[m][1];
+									vb += w * plist[pi].light[m][2];
+									break;
+								}
+							}
+						}
+						if (wsum > 0.0f)
+						{
+							float inv = 1.0f / wsum;
+							v[0] = vr * inv;
+							v[1] = vg * inv;
+							v[2] = vb * inv;
+						}
+					}
+
+					VectorAdd(samp->light, v, v);
+					if (VectorMaximum(v) >= g_corings[f_other->styles[k]])
+					{
+						VectorCopy(v, samp->light);
+					}
+					else if (VectorMaximum(v) > g_maxdiscardedlight + NORMAL_EPSILON)
+					{
+						ThreadLock();
+						if (VectorMaximum(v) > g_maxdiscardedlight + NORMAL_EPSILON)
+						{
+							g_maxdiscardedlight = VectorMaximum(v);
+							VectorCopy(samp->pos, g_maxdiscardedpos);
+						}
+						ThreadUnlock();
+					}
+				}
+			}
+		}
+		return;
+	}
 
 	for (item = g_dependentfacelights[facenum]; item != NULL; item = item->next)
 	{

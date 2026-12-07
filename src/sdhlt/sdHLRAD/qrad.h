@@ -655,6 +655,9 @@ extern void		TranslateWorldToTex (int facenum, matrix_t &m);
 extern bool		InvertMatrix (const matrix_t &m, matrix_t &m_inverse);
 extern void		FindFacePositions (int facenum);
 extern void		FreePositionMaps ();
+extern bool		FindPositionOnFaceFast (int facenum, vec_t s, vec_t t, vec3_t &pos, vec3_t &point_out, bool *nudged_out);
+extern bool		FindInteriorPositionFast (int facenum, vec_t s, vec_t t, vec3_t &pos, vec3_t &point_out);
+extern bool		GetFaceTexToWorld (int facenum, matrix_t &out);
 extern bool		FindNearestPosition (int facenum, const Winding *texwinding, const dplane_t &texplane, vec_t s, vec_t t, vec3_t &pos, vec_t *best_s, vec_t *best_t, vec_t *best_dist
 									, bool *nudged
 									);

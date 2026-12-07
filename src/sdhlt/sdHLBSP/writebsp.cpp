@@ -920,6 +920,22 @@ static void OptimizeFaceOrder ()
 // =====================================================================================
 //  FinishBSPFile
 // =====================================================================================
+static void *(*s_brinkinfo)[NUM_HULLS];
+static void CreateBrinkinfoWorker(int threadnum)
+{
+	(void)threadnum;
+	const int total = g_nummodels * (NUM_HULLS - 1);
+	while (1)
+	{
+		int work = GetThreadWork();
+		if (work == -1)
+			break;
+		int i = work / (NUM_HULLS - 1);
+		int j = 1 + (work % (NUM_HULLS - 1));
+		s_brinkinfo[i][j] = CreateBrinkinfo (g_dclipnodes, g_dmodels[i].headnode[j]);
+	}
+}
+
 void            FinishBSPFile()
 {
     Verbose("--- FinishBSPFile ---\n");
@@ -1100,15 +1116,9 @@ void            FinishBSPFile()
 		hlassume (headnode != NULL, assume_NoMemory);
 
 		int i, j, level;
-		for (i = 0; i < g_nummodels; i++)
-		{
-			dmodel_t *m = &g_dmodels[i];
-			Developer (DEVELOPER_LEVEL_MESSAGE, " model %d\n", i);
-			for (j = 1; j < NUM_HULLS; j++)
-			{
-				brinkinfo[i][j] = CreateBrinkinfo (g_dclipnodes, m->headnode[j]);
-			}
-		}
+		s_brinkinfo = brinkinfo;
+		NamedRunThreadsOn (g_nummodels * (NUM_HULLS - 1), false, CreateBrinkinfoWorker);
+		s_brinkinfo = NULL;
 		for (level = BrinkAny; level > BrinkNone; level--)
 		{
 			numclipnodes = 0;

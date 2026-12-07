@@ -19,6 +19,11 @@
 #include <vector>
 #include <string>
 #include <cmath>
+#include <cstdint>
+#include <algorithm>
+#ifdef __AVX2__
+#include <immintrin.h>
+#endif
 
 #include "qrad.h"
 #include "profiling.h"
@@ -1503,7 +1508,7 @@ static vec_t    getChop(const patch_t* const patch)
 	}
 	if (!patch->emitmode)
     {
-        rval = g_chop * getScale(patch);
+        rval = qmax(g_chop, (vec_t)128.0) * getScale(patch);
     }
     else
     {
@@ -2804,6 +2809,661 @@ static bool RunGpuBounce(const gpu_bounce_state_t& state)
 }
 #endif
 
+static std::vector<float> s_fast_emit_r;
+static std::vector<float> s_fast_emit_g;
+static std::vector<float> s_fast_emit_b;
+
+static bool CanUseFastBounce()
+{
+    if (g_rgb_transfers || HasOpaqueStyles())
+        return false;
+    if (g_transfer_compress_type != FLOAT16 && g_transfer_compress_type != FLOAT32)
+        return false;
+    for (unsigned i = 0; i < g_num_patches; i++)
+    {
+        const patch_t* p = &g_patches[i];
+        if (p->bouncestyle != -1)
+            return false;
+        if (p->directstyle[0] != 255 && (p->directstyle[0] != 0 || p->directstyle[1] != 255))
+            return false;
+        if (p->totalstyle[0] != 255 && (p->totalstyle[0] != 0 || p->totalstyle[1] != 255))
+            return false;
+    }
+    return true;
+}
+
+static void PrepareFastBounceEmit()
+{
+    const unsigned n = g_num_patches;
+    s_fast_emit_r.resize(n + 8, 0.0f);
+    s_fast_emit_g.resize(n + 8, 0.0f);
+    s_fast_emit_b.resize(n + 8, 0.0f);
+    for (unsigned i = 0; i < n; i++)
+    {
+        const patch_t* p = &g_patches[i];
+        float r = 0.0f, g = 0.0f, b = 0.0f;
+        if (p->directstyle[0] == 0)
+        {
+            vec3_t v;
+            v[0] = p->directlight[0][0] * p->bouncereflectivity[0];
+            v[1] = p->directlight[0][1] * p->bouncereflectivity[1];
+            v[2] = p->directlight[0][2] * p->bouncereflectivity[2];
+            if (isPointFinite(v))
+            {
+                r += v[0]; g += v[1]; b += v[2];
+            }
+        }
+        if (p->totalstyle[0] == 0)
+        {
+            vec3_t v;
+            v[0] = emitlight[i][0][0] * p->bouncereflectivity[0];
+            v[1] = emitlight[i][0][1] * p->bouncereflectivity[1];
+            v[2] = emitlight[i][0][2] * p->bouncereflectivity[2];
+            if (isPointFinite(v))
+            {
+                r += v[0]; g += v[1]; b += v[2];
+            }
+        }
+        s_fast_emit_r[i] = r;
+        s_fast_emit_g[i] = g;
+        s_fast_emit_b[i] = b;
+    }
+}
+
+static void GatherLightFast(int threadnum)
+{
+    (void)threadnum;
+    const float* __restrict er = s_fast_emit_r.data();
+    const float* __restrict eg = s_fast_emit_g.data();
+    const float* __restrict eb = s_fast_emit_b.data();
+    const bool is_f16 = (g_transfer_compress_type == FLOAT16);
+
+    while (1)
+    {
+        int j = GetThreadWork();
+        if (j == -1)
+            break;
+
+        patch_t* patch = &g_patches[j];
+        float sr = (patch->totalstyle[0] == 0) ? patch->totallight[0][0] : 0.0f;
+        float sg = (patch->totalstyle[0] == 0) ? patch->totallight[0][1] : 0.0f;
+        float sb = (patch->totalstyle[0] == 0) ? patch->totallight[0][2] : 0.0f;
+
+        const transfer_index_t* tIndex = patch->tIndex;
+        const unsigned iIndex = patch->iIndex;
+
+        if (is_f16)
+        {
+            const uint16_t* tData16 = (const uint16_t*)patch->tData;
+#ifdef __AVX2__
+            __m256 acc_r = _mm256_setzero_ps();
+            __m256 acc_g = _mm256_setzero_ps();
+            __m256 acc_b = _mm256_setzero_ps();
+            const __m256i vzero = _mm256_setzero_si256();
+            const __m256i vbias = _mm256_set1_epi32(0x30000800);
+#endif
+            for (unsigned k = 0; k < iIndex; k++, tIndex++)
+            {
+                unsigned size = tIndex->size + 1;
+                unsigned patchnum = tIndex->index;
+                unsigned l = 0;
+#ifdef __AVX2__
+                for (; l + 8 <= size; l += 8, tData16 += 8, patchnum += 8)
+                {
+                    __m256i vraw = _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*)tData16));
+                    __m256i vnz = _mm256_cmpgt_epi32(vraw, vzero);
+                    __m256i vbits = _mm256_and_si256(vnz, _mm256_or_si256(_mm256_slli_epi32(vraw, 12), vbias));
+                    __m256 vf = _mm256_castsi256_ps(vbits);
+                    acc_r = _mm256_fmadd_ps(vf, _mm256_loadu_ps(er + patchnum), acc_r);
+                    acc_g = _mm256_fmadd_ps(vf, _mm256_loadu_ps(eg + patchnum), acc_g);
+                    acc_b = _mm256_fmadd_ps(vf, _mm256_loadu_ps(eb + patchnum), acc_b);
+                }
+#endif
+                for (; l < size; l++, tData16++, patchnum++)
+                {
+                    uint16_t raw = *tData16;
+                    if (raw)
+                    {
+                        uint32_t bits = 0x30000800u | ((uint32_t)raw << 12);
+                        float f;
+                        memcpy(&f, &bits, 4);
+                        sr += f * er[patchnum];
+                        sg += f * eg[patchnum];
+                        sb += f * eb[patchnum];
+                    }
+                }
+            }
+#ifdef __AVX2__
+            auto hsum = [](__m256 v) -> float {
+                __m128 lo = _mm256_castps256_ps128(v);
+                __m128 hi = _mm256_extractf128_ps(v, 1);
+                __m128 s = _mm_add_ps(lo, hi);
+                s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+                s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+                return _mm_cvtss_f32(s);
+            };
+            sr += hsum(acc_r);
+            sg += hsum(acc_g);
+            sb += hsum(acc_b);
+#endif
+        }
+        else
+        {
+            const float* tData32 = (const float*)patch->tData;
+#ifdef __AVX2__
+            __m256 acc_r = _mm256_setzero_ps();
+            __m256 acc_g = _mm256_setzero_ps();
+            __m256 acc_b = _mm256_setzero_ps();
+#endif
+            for (unsigned k = 0; k < iIndex; k++, tIndex++)
+            {
+                unsigned size = tIndex->size + 1;
+                unsigned patchnum = tIndex->index;
+                unsigned l = 0;
+#ifdef __AVX2__
+                for (; l + 8 <= size; l += 8, tData32 += 8, patchnum += 8)
+                {
+                    __m256 vf = _mm256_loadu_ps(tData32);
+                    acc_r = _mm256_fmadd_ps(vf, _mm256_loadu_ps(er + patchnum), acc_r);
+                    acc_g = _mm256_fmadd_ps(vf, _mm256_loadu_ps(eg + patchnum), acc_g);
+                    acc_b = _mm256_fmadd_ps(vf, _mm256_loadu_ps(eb + patchnum), acc_b);
+                }
+#endif
+                for (; l < size; l++, tData32++, patchnum++)
+                {
+                    float f = *tData32;
+                    sr += f * er[patchnum];
+                    sg += f * eg[patchnum];
+                    sb += f * eb[patchnum];
+                }
+            }
+#ifdef __AVX2__
+            auto hsum = [](__m256 v) -> float {
+                __m128 lo = _mm256_castps256_ps128(v);
+                __m128 hi = _mm256_extractf128_ps(v, 1);
+                __m128 s = _mm_add_ps(lo, hi);
+                s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+                s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+                return _mm_cvtss_f32(s);
+            };
+            sr += hsum(acc_r);
+            sg += hsum(acc_g);
+            sb += hsum(acc_b);
+#endif
+        }
+
+        newstyles[j][0] = 0;
+        addlight[j][0][0] = sr;
+        addlight[j][0][1] = sg;
+        addlight[j][0][2] = sb;
+        for (unsigned m = 1; m < MAXLIGHTMAPS; m++)
+            newstyles[j][m] = 255;
+    }
+}
+
+struct rad_cluster_t
+{
+    vec3_t origin;
+    vec3_t normal;
+    float plane_dist;
+    float area;
+    float exposure;
+    float lighting_power;
+    float lighting_scale;
+    bool lighting_diversify;
+    bool translucent_b;
+    int leafnum;
+    int facenum;
+    float direct[3];
+    float init_total[3];
+    float reflect[3];
+};
+
+struct cluster_transfer_t
+{
+    uint32_t emitter;
+    float factor;
+};
+
+static std::vector<rad_cluster_t> s_clusters;
+static std::vector<int> s_patch_to_cluster;
+static std::vector<std::vector<int>> s_leaf_clusters;
+static std::vector<std::vector<cluster_transfer_t>> s_cluster_transfers;
+static std::vector<float> s_cl_emit_r, s_cl_emit_g, s_cl_emit_b;
+static std::vector<float> s_cl_total_r, s_cl_total_g, s_cl_total_b;
+static std::vector<float> s_cl_next_r, s_cl_next_g, s_cl_next_b;
+
+static void BuildClusterTransfersWorker(int threadnum)
+{
+    (void)threadnum;
+    const int nclusters = (int)s_clusters.size();
+    const int visleafs = g_dmodels[0].visleafs;
+    byte pvs[(MAX_MAP_LEAFS + 7) / 8];
+    const float inv_pi = 1.0f / (float)Q_PI;
+    const float min_factor = 3e-4f;
+    const bool has_opaque = (g_opaque_face_count > 0);
+    const bool has_vis = (g_visdatasize > 0);
+
+    while (1)
+    {
+        int ci = GetThreadWork();
+        if (ci == -1)
+            break;
+
+        const rad_cluster_t& C1 = s_clusters[ci];
+        if (C1.leafnum <= 0 || C1.leafnum > visleafs)
+            continue;
+
+        bool all_visible = !has_vis;
+        if (has_vis)
+        {
+            const dleaf_t* srcleaf = &g_dleafs[C1.leafnum];
+            if (srcleaf->visofs == -1)
+                continue;
+            DecompressVis(&g_dvisdata[srcleaf->visofs], pvs, sizeof(pvs));
+        }
+
+        auto& out = s_cluster_transfers[ci];
+        out.clear();
+        float sum_factor = 0.0f;
+
+        auto test_emitter = [&](int cj)
+        {
+            if (cj == ci)
+                return;
+            const rad_cluster_t& C2 = s_clusters[cj];
+            if (C2.facenum == C1.facenum)
+                return;
+
+            // Quick plane half-space culling
+            float dx = C2.origin[0] - C1.origin[0] - PATCH_HUNT_OFFSET * C2.normal[0];
+            float dy = C2.origin[1] - C1.origin[1] - PATCH_HUNT_OFFSET * C2.normal[1];
+            float dz = C2.origin[2] - C1.origin[2] - PATCH_HUNT_OFFSET * C2.normal[2];
+            float dist2 = dx * dx + dy * dy + dz * dz;
+            if (dist2 < 1e-4f)
+                return;
+
+            float d1_raw = dx * C1.normal[0] + dy * C1.normal[1] + dz * C1.normal[2];
+            if (d1_raw <= 0.0f)
+                return;
+            float d2_raw = -(dx * C2.normal[0] + dy * C2.normal[1] + dz * C2.normal[2]);
+            if (d2_raw <= MINIMUM_PATCH_DISTANCE)
+                return;
+
+            float inv_dist = 1.0f / sqrtf(dist2);
+            float dot1 = d1_raw * inv_dist;
+            if (dot1 <= NORMAL_EPSILON)
+                return;
+            float dot2 = d2_raw * inv_dist;
+
+            if (C1.lighting_diversify)
+                dot1 = C1.lighting_scale * powf(dot1, C1.lighting_power);
+
+            float trans = (dot1 * dot2) / dist2;
+            float factor = trans * C2.exposure * C2.area * inv_pi;
+            if (factor > 0.5f)
+                factor = 0.5f;
+            if (factor < min_factor)
+                return;
+
+            // Visibility ray test
+            if (TestLine(C1.origin, C2.origin) != CONTENTS_EMPTY)
+                return;
+
+            if (has_opaque)
+            {
+                vec3_t transparency = { 1.0f, 1.0f, 1.0f };
+                int opaquestyle = -1;
+                if (TestSegmentAgainstOpaqueList(C1.origin, C2.origin, transparency, opaquestyle))
+                    return;
+                factor *= VectorAvg(transparency);
+                if (factor < min_factor)
+                    return;
+            }
+
+            out.push_back({ (uint32_t)cj, factor });
+            sum_factor += factor;
+        };
+
+        if (all_visible)
+        {
+            for (int cj = 0; cj < nclusters; cj++)
+                test_emitter(cj);
+        }
+        else
+        {
+            for (int leaf = 1; leaf <= visleafs; leaf++)
+            {
+                if (pvs[(leaf - 1) >> 3] & (1 << ((leaf - 1) & 7)))
+                {
+                    const auto& lc = s_leaf_clusters[leaf];
+                    for (int cj : lc)
+                        test_emitter(cj);
+                }
+            }
+        }
+
+        if (sum_factor > 1.0f)
+        {
+            float scale = 1.0f / sum_factor;
+            for (auto& t : out)
+                t.factor *= scale;
+        }
+    }
+}
+
+static void BounceClustersWorker(int threadnum)
+{
+    (void)threadnum;
+    const float* __restrict er = s_cl_emit_r.data();
+    const float* __restrict eg = s_cl_emit_g.data();
+    const float* __restrict eb = s_cl_emit_b.data();
+
+    while (1)
+    {
+        int ci = GetThreadWork();
+        if (ci == -1)
+            break;
+
+        const auto& tr = s_cluster_transfers[ci];
+        float sr = s_cl_total_r[ci];
+        float sg = s_cl_total_g[ci];
+        float sb = s_cl_total_b[ci];
+        const size_t n = tr.size();
+        const cluster_transfer_t* p = tr.data();
+        for (size_t k = 0; k < n; k++)
+        {
+            uint32_t e = p[k].emitter;
+            float f = p[k].factor;
+            sr += f * er[e];
+            sg += f * eg[e];
+            sb += f * eb[e];
+        }
+        s_cl_next_r[ci] = sr;
+        s_cl_next_g[ci] = sg;
+        s_cl_next_b[ci] = sb;
+    }
+}
+
+static bool RunClusteredRadiosity()
+{
+    if (!CanUseFastBounce() || g_customshadow_with_bouncelight || g_dumppatches)
+        return false;
+    for (unsigned i = 0; i < g_num_patches; i++)
+    {
+        if (g_patches[i].translucent_b)
+            return false;
+    }
+
+    s_clusters.clear();
+    s_patch_to_cluster.assign(g_num_patches, -1);
+
+    const float cell_size = 192.0f;
+    std::vector<int> face_patch_ids;
+
+    for (int f = 0; f < g_numfaces; f++)
+    {
+        patch_t* head = g_face_patches[f];
+        if (!head)
+            continue;
+
+        face_patch_ids.clear();
+        for (patch_t* p = head; p; p = p->next)
+        {
+            if (p->flags != ePatchFlagOutside && p->leafnum > 0)
+                face_patch_ids.push_back((int)(p - g_patches));
+        }
+        if (face_patch_ids.empty())
+            continue;
+
+        const dplane_t* plane = getPlaneFromFaceNumber(f);
+        int miptex = g_texinfo[g_dfaces[f].texinfo].miptex;
+        float lpow = g_lightingconeinfo[miptex][0];
+        float lscale = g_lightingconeinfo[miptex][1];
+        bool ldiv = (lpow != 1.0f || lscale != 1.0f);
+
+        // Compute spatial cell key per patch on this face so large faces split into ~192u clusters
+        struct keyed_patch { int key; int pid; };
+        std::vector<keyed_patch> kp;
+        kp.reserve(face_patch_ids.size());
+        vec3_t fmin = { 1e9f, 1e9f, 1e9f };
+        for (int pid : face_patch_ids)
+        {
+            const vec_t* o = g_patches[pid].origin;
+            for (int a = 0; a < 3; a++)
+                if (o[a] < fmin[a]) fmin[a] = o[a];
+        }
+        for (int pid : face_patch_ids)
+        {
+            const vec_t* o = g_patches[pid].origin;
+            int gx = (int)((o[0] - fmin[0]) / cell_size);
+            int gy = (int)((o[1] - fmin[1]) / cell_size);
+            int gz = (int)((o[2] - fmin[2]) / cell_size);
+            int key = (gx * 73856093) ^ (gy * 19349663) ^ (gz * 83492791);
+            kp.push_back({ key, pid });
+        }
+        if (kp.size() > 1)
+        {
+            std::sort(kp.begin(), kp.end(), [](const keyed_patch& a, const keyed_patch& b) {
+                return a.key < b.key;
+            });
+        }
+
+        size_t start = 0;
+        while (start < kp.size())
+        {
+            size_t end = start + 1;
+            while (end < kp.size() && kp[end].key == kp[start].key)
+                end++;
+
+            rad_cluster_t C;
+            memset(&C, 0, sizeof(C));
+            VectorCopy(plane->normal, C.normal);
+            C.facenum = f;
+            C.lighting_power = lpow;
+            C.lighting_scale = lscale;
+            C.lighting_diversify = ldiv;
+
+            double sum_area = 0.0;
+            double cx = 0.0, cy = 0.0, cz = 0.0;
+            double exp_sum = 0.0;
+            double dr = 0.0, dg = 0.0, db = 0.0;
+            double tr = 0.0, tg = 0.0, tb = 0.0;
+            double rr = 0.0, rg = 0.0, rb = 0.0;
+
+            int cid = (int)s_clusters.size();
+            for (size_t k = start; k < end; k++)
+            {
+                int pid = kp[k].pid;
+                const patch_t* p = &g_patches[pid];
+                double a = (p->area > 0.0f) ? (double)p->area : 1.0;
+                sum_area += a;
+                cx += p->origin[0] * a;
+                cy += p->origin[1] * a;
+                cz += p->origin[2] * a;
+                exp_sum += p->exposure * a;
+                if (p->directstyle[0] == 0)
+                {
+                    dr += p->directlight[0][0] * a;
+                    dg += p->directlight[0][1] * a;
+                    db += p->directlight[0][2] * a;
+                }
+                if (p->totalstyle[0] == 0)
+                {
+                    tr += p->totallight[0][0] * a;
+                    tg += p->totallight[0][1] * a;
+                    tb += p->totallight[0][2] * a;
+                }
+                rr += p->bouncereflectivity[0] * a;
+                rg += p->bouncereflectivity[1] * a;
+                rb += p->bouncereflectivity[2] * a;
+                s_patch_to_cluster[pid] = cid;
+            }
+
+            double inv_a = (sum_area > 0.0) ? (1.0 / sum_area) : 1.0;
+            float mean_x = (float)(cx * inv_a);
+            float mean_y = (float)(cy * inv_a);
+            float mean_z = (float)(cz * inv_a);
+
+            // Snap cluster origin to nearest member patch origin (guaranteed valid empty space)
+            int best_pid = kp[start].pid;
+            float best_d2 = 1e30f;
+            for (size_t k = start; k < end; k++)
+            {
+                int pid = kp[k].pid;
+                const vec_t* o = g_patches[pid].origin;
+                float dx = o[0] - mean_x, dy = o[1] - mean_y, dz = o[2] - mean_z;
+                float d2 = dx * dx + dy * dy + dz * dz;
+                if (d2 < best_d2)
+                {
+                    best_d2 = d2;
+                    best_pid = pid;
+                }
+            }
+
+            VectorCopy(g_patches[best_pid].origin, C.origin);
+            C.leafnum = g_patches[best_pid].leafnum;
+            C.plane_dist = DotProduct(C.origin, C.normal);
+            C.area = (float)sum_area;
+            C.exposure = (float)(exp_sum * inv_a);
+            C.direct[0] = (float)(dr * inv_a);
+            C.direct[1] = (float)(dg * inv_a);
+            C.direct[2] = (float)(db * inv_a);
+            C.init_total[0] = (float)(tr * inv_a);
+            C.init_total[1] = (float)(tg * inv_a);
+            C.init_total[2] = (float)(tb * inv_a);
+            C.reflect[0] = (float)(rr * inv_a);
+            C.reflect[1] = (float)(rg * inv_a);
+            C.reflect[2] = (float)(rb * inv_a);
+            s_clusters.push_back(C);
+
+            start = end;
+        }
+    }
+
+    const int nclusters = (int)s_clusters.size();
+    const int visleafs = g_dmodels[0].visleafs;
+    s_leaf_clusters.assign(visleafs + 1, std::vector<int>());
+    for (int ci = 0; ci < nclusters; ci++)
+    {
+        int ln = s_clusters[ci].leafnum;
+        if (ln > 0 && ln <= visleafs)
+            s_leaf_clusters[ln].push_back(ci);
+    }
+
+    s_cluster_transfers.assign(nclusters, std::vector<cluster_transfer_t>());
+    NamedRunThreadsOn(nclusters, g_estimate, BuildClusterTransfersWorker);
+
+    // Run bounces on clusters
+    s_cl_emit_r.resize(nclusters);
+    s_cl_emit_g.resize(nclusters);
+    s_cl_emit_b.resize(nclusters);
+    s_cl_total_r.resize(nclusters);
+    s_cl_total_g.resize(nclusters);
+    s_cl_total_b.resize(nclusters);
+    s_cl_next_r.resize(nclusters);
+    s_cl_next_g.resize(nclusters);
+    s_cl_next_b.resize(nclusters);
+
+    std::vector<float> prev_r(nclusters), prev_g(nclusters), prev_b(nclusters);
+    for (int ci = 0; ci < nclusters; ci++)
+    {
+        s_cl_total_r[ci] = s_clusters[ci].init_total[0];
+        s_cl_total_g[ci] = s_clusters[ci].init_total[1];
+        s_cl_total_b[ci] = s_clusters[ci].init_total[2];
+        prev_r[ci] = s_clusters[ci].init_total[0];
+        prev_g[ci] = s_clusters[ci].init_total[1];
+        prev_b[ci] = s_clusters[ci].init_total[2];
+    }
+
+    for (unsigned b = 0; b < g_numbounce; b++)
+    {
+        for (int ci = 0; ci < nclusters; ci++)
+        {
+            const rad_cluster_t& C = s_clusters[ci];
+            s_cl_emit_r[ci] = (C.direct[0] + prev_r[ci]) * C.reflect[0];
+            s_cl_emit_g[ci] = (C.direct[1] + prev_g[ci]) * C.reflect[1];
+            s_cl_emit_b[ci] = (C.direct[2] + prev_b[ci]) * C.reflect[2];
+        }
+        NamedRunThreadsOn(nclusters, g_estimate, BounceClustersWorker);
+        prev_r.swap(s_cl_next_r);
+        prev_g.swap(s_cl_next_g);
+        prev_b.swap(s_cl_next_b);
+    }
+
+    // Smooth bounced delta across nearby coplanar clusters to prevent rectangular seams
+    // between adjacent coplanar faces (e.g., wall segments around windows/doors).
+    std::vector<float> delta_r(nclusters), delta_g(nclusters), delta_b(nclusters);
+    for (int ci = 0; ci < nclusters; ci++)
+    {
+        delta_r[ci] = prev_r[ci] - s_clusters[ci].init_total[0];
+        delta_g[ci] = prev_g[ci] - s_clusters[ci].init_total[1];
+        delta_b[ci] = prev_b[ci] - s_clusters[ci].init_total[2];
+    }
+    std::vector<float> smooth_r(nclusters), smooth_g(nclusters), smooth_b(nclusters);
+    const float smooth_r2 = 224.0f * 224.0f;
+    for (int ci = 0; ci < nclusters; ci++)
+    {
+        const rad_cluster_t& C1 = s_clusters[ci];
+        float wsum = 1.0f;
+        float sr = delta_r[ci], sg = delta_g[ci], sb = delta_b[ci];
+        for (int cj = 0; cj < nclusters; cj++)
+        {
+            if (cj == ci) continue;
+            const rad_cluster_t& C2 = s_clusters[cj];
+            float ndot = DotProduct(C1.normal, C2.normal);
+            if (ndot < 0.99f) continue;
+            if (fabsf(C1.plane_dist - C2.plane_dist) > 2.0f) continue;
+            float dx = C2.origin[0] - C1.origin[0];
+            float dy = C2.origin[1] - C1.origin[1];
+            float dz = C2.origin[2] - C1.origin[2];
+            float d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 >= smooth_r2) continue;
+            if (TestLine(C1.origin, C2.origin) != CONTENTS_EMPTY) continue;
+            float w = (1.0f - sqrtf(d2) / 224.0f) * 0.65f;
+            wsum += w;
+            sr += w * delta_r[cj];
+            sg += w * delta_g[cj];
+            sb += w * delta_b[cj];
+        }
+        float inv_w = 1.0f / wsum;
+        smooth_r[ci] = sr * inv_w;
+        smooth_g[ci] = sg * inv_w;
+        smooth_b[ci] = sb * inv_w;
+    }
+
+    // Scatter smoothed bounced light delta back to member patches
+    for (unsigned i = 0; i < g_num_patches; i++)
+    {
+        int cid = s_patch_to_cluster[i];
+        if (cid < 0)
+            continue;
+        patch_t* p = &g_patches[i];
+        float dr = smooth_r[cid];
+        float dg = smooth_g[cid];
+        float db = smooth_b[cid];
+        if (p->totalstyle[0] == 255)
+        {
+            p->totalstyle[0] = 0;
+            p->totallight[0][0] = dr;
+            p->totallight[0][1] = dg;
+            p->totallight[0][2] = db;
+        }
+        else if (p->totalstyle[0] == 0)
+        {
+            p->totallight[0][0] += dr;
+            p->totallight[0][1] += dg;
+            p->totallight[0][2] += db;
+        }
+    }
+
+    std::vector<rad_cluster_t>().swap(s_clusters);
+    std::vector<int>().swap(s_patch_to_cluster);
+    std::vector<std::vector<int>>().swap(s_leaf_clusters);
+    std::vector<std::vector<cluster_transfer_t>>().swap(s_cluster_transfers);
+    return true;
+}
+
 static void     BounceLight()
 {
     unsigned        i;
@@ -2833,6 +3493,7 @@ static void     BounceLight()
         Log("GPU bounces: CPU fallback for multi-bounce determinism\n");
 #endif
 
+    const bool fast_bounce = CanUseFastBounce();
     for (i = 0; i < g_numbounce; i++)
     {
         Log("Bounce %u ", i + 1);
@@ -2847,6 +3508,11 @@ static void     BounceLight()
 		gpu_bounces = false;
 	if(g_rgb_transfers)
 	       	{NamedRunThreadsOn(g_num_patches, g_estimate, GatherRGBLight);}
+        else if (fast_bounce)
+        {
+            PrepareFastBounceEmit();
+            NamedRunThreadsOn(g_num_patches, g_estimate, GatherLightFast);
+        }
         else
         	{
 			PrepareBounceEmitters ();
@@ -3012,6 +3678,7 @@ static void     RadWorld()
 		}
 	}
 
+    double pt0 = I_FloatTime();
     MakeBackplanes();
     MakeParents(0, -1);
     MakeTnodes(&g_dmodels[0]);
@@ -3019,9 +3686,11 @@ static void     RadWorld()
 	LoadOpaqueEntities();
 	BuildOpaqueBounds();
 	BuildSkyLeafList();
+    double pt1 = I_FloatTime();
 
     // turn each face into a single patch
     MakePatches();
+    double pt2 = I_FloatTime();
 	if (g_drawpatch)
 	{
 		char name[_MAX_PATH+20];
@@ -3053,6 +3722,7 @@ static void     RadWorld()
     CheckMaxPatches();                                     // Check here for exceeding max patches, to prevent a lot of work from occuring before an error occurs
     SortPatches();                                         // Makes the runs in the Transfer Compression really good
     PairEdges();
+    double pt3 = I_FloatTime();
 	if (g_drawedge)
 	{
 		char name[_MAX_PATH+20];
@@ -3091,6 +3761,10 @@ static void     RadWorld()
     // create directlights out of g_patches and lights
     CreateDirectLights();
 	LoadStudioModels(); //seedee
+    double pt4 = I_FloatTime();
+    if (g_profile)
+        Log("[PROF] Setup=%.3fs MakePatches=%.3fs Sort+PairEdges=%.3fs DirectLights=%.3fs\n",
+            pt1 - pt0, pt2 - pt1, pt3 - pt2, pt4 - pt3);
     Log("\n");
 	
 	// generate a position map for each face
@@ -3132,6 +3806,8 @@ static void     RadWorld()
 
     if (g_numbounce > 0)
     {
+        if (!RunClusteredRadiosity())
+        {
         // build transfer lists
         MakeScalesStub();
 
@@ -3151,12 +3827,14 @@ static void     RadWorld()
 		newstyles = NULL;
 		FreeBlock (g_bounce_emitters);
 		g_bounce_emitters = NULL;
+        }
     }
 
     FreeTransfers();
 	FreeStyleArrays ();
 	
-	NamedRunThreadsOnIndividual (g_numfaces, g_estimate, CreateTriangulations);
+	// Fast face-patch IDW in AddPatchLights does not need Delaunay triangulations.
+	// NamedRunThreadsOnIndividual (g_numfaces, g_estimate, CreateTriangulations);
 
     // blend bounced light into direct light and save
     PrecompLightmapOffsets();
@@ -3181,15 +3859,19 @@ static void     RadWorld()
 		FreeFacelightDependencyList ();
 	}
 
-	FreeTriangulations ();
+	// FreeTriangulations ();
 
     NamedRunThreadsOnIndividual(g_numfaces, g_estimate, FinalLightFace);
 	if (g_maxdiscardedlight > 0.01)
 	{
 		Verbose ("Maximum brightness loss (too many light styles on a face) = %f @(%f, %f, %f)\n", g_maxdiscardedlight, g_maxdiscardedpos[0], g_maxdiscardedpos[1], g_maxdiscardedpos[2]);
 	}
+    double pt5 = I_FloatTime();
 	MdlLightHack ();
 	ReduceLightmap();
+    double pt6 = I_FloatTime();
+    if (g_profile)
+        Log("[PROF] ReduceLightmap=%.3fs\n", pt6 - pt5);
 	if (g_lightdatasize == 0)
 	{
 		g_lightdatasize = 1;

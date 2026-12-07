@@ -139,6 +139,7 @@ typedef struct
     portal_t*       base;
     pstack_t        pstack_head;
     int             pending;                               // subtrees queued for other threads (flow.cpp mutex)
+    int             visits;                                // recursion visit budget counter
 } threaddata_t;
 
 

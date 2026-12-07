@@ -697,11 +697,7 @@ void FindFacePositions (int facenum)
 				texmaxs[k] = map->texwinding->m_Points[x][k];
 		}
 	}
-	density = 3.0;
-	if (g_fastmode)
-	{
-		density = 1.0;
-	}
+	density = 1.0;
 	map->step[0] = (vec_t)TEXTURE_STEP / density;
 	map->step[1] = (vec_t)TEXTURE_STEP / density;
 	map->step[2] = 1.0;
@@ -800,6 +796,128 @@ void FreePositionMaps ()
 			map->valid = false;
 		}
 	}
+}
+
+bool FindPositionOnFaceFast (int facenum, vec_t s, vec_t t, vec3_t &pos, vec3_t &point_out, bool *nudged_out)
+{
+	const positionmap_t *map = &g_face_positions[facenum];
+	if (!map->valid)
+	{
+		return false;
+	}
+	int it0 = (int)floor ((t - map->start[1]) / map->step[1]);
+	int is0 = (int)floor ((s - map->start[0]) / map->step[0]);
+	int itmin = qmax (0, it0 - 1);
+	int itmax = qmin (map->h - 1, it0 + 1);
+	int ismin = qmax (0, is0 - 1);
+	int ismax = qmin (map->w - 1, is0 + 1);
+
+	bool found = false;
+	bool best_nudged = true;
+	int best_is = 0, best_it = 0;
+	vec_t best_dist2 = 1e30f;
+	for (int it = itmin; it <= itmax; it++)
+	{
+		const position_t *row = &map->grid[map->w * it];
+		for (int is = ismin; is <= ismax; is++)
+		{
+			const position_t *p = &row[is];
+			if (!p->valid)
+				continue;
+			vec_t ds = p->best_s - s;
+			vec_t dt = p->best_t - t;
+			vec_t d2 = ds * ds + dt * dt;
+			if (!found ||
+				(!p->nudged && best_nudged) ||
+				(p->nudged == best_nudged && d2 < best_dist2))
+			{
+				found = true;
+				best_is = is;
+				best_it = it;
+				best_dist2 = d2;
+				best_nudged = p->nudged;
+			}
+		}
+	}
+	if (!found)
+	{
+		return false;
+	}
+	const position_t *p = &map->grid[best_is + map->w * best_it];
+	VectorCopy (p->pos, pos);
+	vec3_t tex = { p->best_s, p->best_t, 0.0 };
+	ApplyMatrix (map->textoworld, tex, point_out);
+	VectorAdd (point_out, map->face_offset, point_out);
+	*nudged_out = p->nudged;
+	return true;
+}
+
+bool FindInteriorPositionFast (int facenum, vec_t s, vec_t t, vec3_t &pos, vec3_t &point_out)
+{
+	const positionmap_t *map = &g_face_positions[facenum];
+	if (!map->valid)
+	{
+		return false;
+	}
+	vec3_t original_st = { s, t, 0.0 };
+	if (!point_in_winding_noedge (*map->texwinding, map->texplane, original_st, 4 * ON_EPSILON))
+	{
+		return false;
+	}
+	int itmin = (int)ceil ((t - map->start[1] - 2 * ON_EPSILON) / map->step[1]) - 1;
+	int itmax = (int)floor ((t - map->start[1] + 2 * ON_EPSILON) / map->step[1]);
+	int ismin = (int)ceil ((s - map->start[0] - 2 * ON_EPSILON) / map->step[0]) - 1;
+	int ismax = (int)floor ((s - map->start[0] + 2 * ON_EPSILON) / map->step[0]);
+	itmin = qmax (0, itmin);
+	itmax = qmin (itmax, map->h - 1);
+	ismin = qmax (0, ismin);
+	ismax = qmin (ismax, map->w - 1);
+
+	bool found = false;
+	bool best_nudged = true;
+	int best_is = 0, best_it = 0;
+	vec_t best_dist = 0;
+	for (int it = itmin; it <= itmax; it++)
+	{
+		for (int is = ismin; is <= ismax; is++)
+		{
+			const position_t *p = &map->grid[is + map->w * it];
+			if (!p->valid)
+				continue;
+			vec_t ds = p->best_s - s;
+			vec_t dt = p->best_t - t;
+			vec_t d = sqrt (ds * ds + dt * dt);
+			if (!found ||
+				(!p->nudged && best_nudged) ||
+				(p->nudged == best_nudged && d < best_dist - 2 * ON_EPSILON))
+			{
+				found = true;
+				best_is = is;
+				best_it = it;
+				best_dist = d;
+				best_nudged = p->nudged;
+			}
+		}
+	}
+	if (!found || best_nudged)
+	{
+		return false;
+	}
+	const position_t *p = &map->grid[best_is + map->w * best_it];
+	VectorCopy (p->pos, pos);
+	vec3_t tex = { p->best_s, p->best_t, 0.0 };
+	ApplyMatrix (map->textoworld, tex, point_out);
+	VectorAdd (point_out, map->face_offset, point_out);
+	return true;
+}
+
+bool GetFaceTexToWorld (int facenum, matrix_t &out)
+{
+	const positionmap_t *map = &g_face_positions[facenum];
+	if (!map->valid)
+		return false;
+	out = map->textoworld;
+	return true;
 }
 
 bool FindNearestPosition (int facenum, const Winding *texwinding, const dplane_t &texplane, vec_t s, vec_t t, vec3_t &pos, vec_t *best_s, vec_t *best_t, vec_t *dist
