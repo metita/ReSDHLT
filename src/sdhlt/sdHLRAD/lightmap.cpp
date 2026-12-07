@@ -2941,6 +2941,7 @@ static thread_local gatherlights_t t_gatherlights[GATHERLIGHTS_CACHE];
 static thread_local unsigned long long t_gatherlights_clock;
 
 static thread_local bool t_face_cull_active = false;
+static thread_local bool t_face_cull_plane_ok = false;
 static thread_local vec3_t t_face_cull_normal;
 static thread_local vec_t t_face_cull_dist;
 static thread_local vec3_t t_face_cull_mins;
@@ -2960,8 +2961,13 @@ static const std::vector<directlight_t*>& GatherLightsForPVS(const byte* const p
         if (t_face_cull_pvs_face == t_face_cull_id && t_face_cull_pvs.size() == bytes &&
             !memcmp(t_face_cull_pvs.data(), pvs, bytes))
         {
+            if (built)
+                *built = t_gatherlights_clock;
             return t_face_cull_lights;
         }
+        t_gatherlights_clock++;
+        if (built)
+            *built = t_gatherlights_clock;
         t_face_cull_pvs_face = t_face_cull_id;
         t_face_cull_pvs.assign(pvs, pvs + bytes);
         t_face_cull_lights.clear();
@@ -2975,10 +2981,13 @@ static const std::vector<directlight_t*>& GatherLightsForPVS(const byte* const p
                 {
                     if (l->type != emit_skylight)
                     {
-                        float plane_d = DotProduct(l->origin, t_face_cull_normal) - t_face_cull_dist;
-                        float margin = (l->type == emit_surface && l->patch) ? (l->patch->emitter_range + 2.0f) : 2.0f;
-                        if (plane_d < -margin)
-                            continue;
+                        if (t_face_cull_plane_ok)
+                        {
+                            float plane_d = DotProduct(l->origin, t_face_cull_normal) - t_face_cull_dist;
+                            float margin = (l->type == emit_surface && l->patch) ? (l->patch->emitter_range + 2.0f) : 2.0f;
+                            if (plane_d < -margin)
+                                continue;
+                        }
                         float dx = (l->origin[0] < t_face_cull_mins[0]) ? (t_face_cull_mins[0] - l->origin[0])
                                  : (l->origin[0] > t_face_cull_maxs[0]) ? (l->origin[0] - t_face_cull_maxs[0]) : 0.0f;
                         float dy = (l->origin[1] < t_face_cull_mins[1]) ? (t_face_cull_mins[1] - l->origin[1])
@@ -5719,8 +5728,9 @@ static bool     BuildFacelights_Begin(const int facenum, facebuild_t *fb, int pa
 		hlassume (fb->lmflags != NULL, assume_NoMemory);
 	}
 	fb->prep = NULL;
-	if (pass == LM_NORMAL && !l.translucent_b && !s_face_has_smooth[facenum])
+	if (pass == LM_NORMAL)
 	{
+		t_face_cull_plane_ok = (!l.translucent_b && !s_face_has_smooth[facenum]);
 		VectorCopy(l.facenormal, t_face_cull_normal);
 		t_face_cull_dist = l.facedist + DotProduct(g_face_offset[facenum], l.facenormal);
 		VectorFill(t_face_cull_mins, 1e9f);

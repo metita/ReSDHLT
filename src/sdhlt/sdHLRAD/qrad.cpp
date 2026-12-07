@@ -3012,6 +3012,7 @@ struct rad_cluster_t
     float lighting_scale;
     bool lighting_diversify;
     bool translucent_b;
+    float translucent_v[3];
     int leafnum;
     int facenum;
     float direct[3];
@@ -3084,8 +3085,14 @@ static void BuildClusterTransfersWorker(int threadnum)
                 return;
 
             float d1_raw = dx * C1.normal[0] + dy * C1.normal[1] + dz * C1.normal[2];
+            bool back_translucent = false;
             if (d1_raw <= 0.0f)
-                return;
+            {
+                if (!C1.translucent_b)
+                    return;
+                d1_raw = -d1_raw;
+                back_translucent = true;
+            }
             float d2_raw = -(dx * C2.normal[0] + dy * C2.normal[1] + dz * C2.normal[2]);
             if (d2_raw <= MINIMUM_PATCH_DISTANCE)
                 return;
@@ -3111,6 +3118,14 @@ static void BuildClusterTransfersWorker(int threadnum)
                 return;
 
             float fr = factor, fg = factor, fb = factor;
+            if (back_translucent)
+            {
+                fr *= C1.translucent_v[0];
+                fg *= C1.translucent_v[1];
+                fb *= C1.translucent_v[2];
+                if (qmax(fr, qmax(fg, fb)) < min_factor)
+                    return;
+            }
             if (has_opaque)
             {
                 vec3_t transparency = { 1.0f, 1.0f, 1.0f };
@@ -3208,7 +3223,7 @@ static bool RunClusteredRadiosity()
     for (unsigned i = 0; i < g_num_patches; i++)
     {
         const patch_t* p = &g_patches[i];
-        if (p->translucent_b || p->bouncestyle != -1)
+        if (p->bouncestyle != -1)
             return false;
         for (int m = 0; m < MAXLIGHTMAPS && p->directstyle[m] != 255; m++)
             style_present[p->directstyle[m]] = true;
@@ -3352,6 +3367,8 @@ static bool RunClusteredRadiosity()
 
             VectorCopy(g_patches[best_pid].origin, C.origin);
             C.leafnum = g_patches[best_pid].leafnum;
+            C.translucent_b = g_patches[best_pid].translucent_b;
+            VectorCopy(g_patches[best_pid].translucent_v, C.translucent_v);
             C.plane_dist = DotProduct(C.origin, C.normal);
             C.area = (float)sum_area;
             C.exposure = (float)(exp_sum * inv_a);
