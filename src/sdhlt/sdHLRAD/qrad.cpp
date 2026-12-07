@@ -1448,7 +1448,7 @@ static vec_t    getChop(const patch_t* const patch)
 	}
 	if (!patch->emitmode)
     {
-        rval = qmax(g_chop, (vec_t)256.0) * getScale(patch);
+        rval = qmax(g_chop, (vec_t)128.0) * getScale(patch);
     }
     else
     {
@@ -2949,7 +2949,7 @@ static void BuildClusterTransfersWorker(int threadnum)
     const int visleafs = g_dmodels[0].visleafs;
     byte pvs[(MAX_MAP_LEAFS + 7) / 8];
     const float inv_pi = 1.0f / (float)Q_PI;
-    const float min_factor = 1e-3f;
+    const float min_factor = 3e-4f;
     const bool has_opaque = (g_opaque_face_count > 0);
     const bool has_vis = (g_visdatasize > 0);
 
@@ -3009,10 +3009,9 @@ static void BuildClusterTransfersWorker(int threadnum)
                 dot1 = C1.lighting_scale * powf(dot1, C1.lighting_power);
 
             float trans = (dot1 * dot2) / dist2;
-            if (trans * C2.area > 0.8f)
-                trans = 0.8f / C2.area;
-
             float factor = trans * C2.exposure * C2.area * inv_pi;
+            if (factor > 0.5f)
+                factor = 0.5f;
             if (factor < min_factor)
                 return;
 
@@ -3108,7 +3107,7 @@ static bool RunClusteredRadiosity()
     s_clusters.clear();
     s_patch_to_cluster.assign(g_num_patches, -1);
 
-    const float cell_size = 512.0f;
+    const float cell_size = 192.0f;
     std::vector<int> face_patch_ids;
 
     for (int f = 0; f < g_numfaces; f++)
@@ -3301,16 +3300,57 @@ static bool RunClusteredRadiosity()
         prev_b.swap(s_cl_next_b);
     }
 
-    // Scatter bounced light delta back to member patches
+    // Smooth bounced delta across nearby coplanar clusters to prevent rectangular seams
+    // between adjacent coplanar faces (e.g., wall segments around windows/doors).
+    std::vector<float> delta_r(nclusters), delta_g(nclusters), delta_b(nclusters);
+    for (int ci = 0; ci < nclusters; ci++)
+    {
+        delta_r[ci] = prev_r[ci] - s_clusters[ci].init_total[0];
+        delta_g[ci] = prev_g[ci] - s_clusters[ci].init_total[1];
+        delta_b[ci] = prev_b[ci] - s_clusters[ci].init_total[2];
+    }
+    std::vector<float> smooth_r(nclusters), smooth_g(nclusters), smooth_b(nclusters);
+    const float smooth_r2 = 224.0f * 224.0f;
+    for (int ci = 0; ci < nclusters; ci++)
+    {
+        const rad_cluster_t& C1 = s_clusters[ci];
+        float wsum = 1.0f;
+        float sr = delta_r[ci], sg = delta_g[ci], sb = delta_b[ci];
+        for (int cj = 0; cj < nclusters; cj++)
+        {
+            if (cj == ci) continue;
+            const rad_cluster_t& C2 = s_clusters[cj];
+            float ndot = DotProduct(C1.normal, C2.normal);
+            if (ndot < 0.99f) continue;
+            if (fabsf(C1.plane_dist - C2.plane_dist) > 2.0f) continue;
+            float dx = C2.origin[0] - C1.origin[0];
+            float dy = C2.origin[1] - C1.origin[1];
+            float dz = C2.origin[2] - C1.origin[2];
+            float d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 >= smooth_r2) continue;
+            if (TestLine(C1.origin, C2.origin) != CONTENTS_EMPTY) continue;
+            float w = (1.0f - sqrtf(d2) / 224.0f) * 0.65f;
+            wsum += w;
+            sr += w * delta_r[cj];
+            sg += w * delta_g[cj];
+            sb += w * delta_b[cj];
+        }
+        float inv_w = 1.0f / wsum;
+        smooth_r[ci] = sr * inv_w;
+        smooth_g[ci] = sg * inv_w;
+        smooth_b[ci] = sb * inv_w;
+    }
+
+    // Scatter smoothed bounced light delta back to member patches
     for (unsigned i = 0; i < g_num_patches; i++)
     {
         int cid = s_patch_to_cluster[i];
         if (cid < 0)
             continue;
         patch_t* p = &g_patches[i];
-        float dr = prev_r[cid] - s_clusters[cid].init_total[0];
-        float dg = prev_g[cid] - s_clusters[cid].init_total[1];
-        float db = prev_b[cid] - s_clusters[cid].init_total[2];
+        float dr = smooth_r[cid];
+        float dg = smooth_g[cid];
+        float db = smooth_b[cid];
         if (p->totalstyle[0] == 255)
         {
             p->totalstyle[0] = 0;
