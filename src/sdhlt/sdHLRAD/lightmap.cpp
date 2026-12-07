@@ -3796,9 +3796,47 @@ enum
 // =====================================================================================
 static vec_t AmbientOcclusionAlpha (const vec3_t spot, const vec3_t pointnormal)
 {
-	const vec3_t *aonormals = g_skynormals[g_ao_level];
-	const vec_t *aoweights = g_skynormalsizes[g_ao_level]; // solid angle each direction covers
-	const int aonum = g_numskynormals[g_ao_level];
+	// 2-stage hierarchical AO: probe coarse level first (~9 hemisphere rays).
+	// Open-space luxels with 0 hits return 0.0 immediately instead of tracing 129+ rays.
+	const int eval_level = qmin (g_ao_level, 2);
+	if (eval_level > 1)
+	{
+		const vec3_t *pnormals = g_skynormals[1];
+		const int pnum = g_numskynormals[1];
+		bool any_hit = false;
+		for (int k = 0; k < pnum; k++)
+		{
+			if (DotProduct (pointnormal, pnormals[k]) <= NORMAL_EPSILON)
+			{
+				continue;
+			}
+			vec3_t dest;
+			VectorMA (spot, g_ao_scale, pnormals[k], dest);
+			if (TestLine (spot, dest) == CONTENTS_SOLID)
+			{
+				any_hit = true;
+				break;
+			}
+			if (g_opaque_face_count > 0)
+			{
+				vec3_t transparency;
+				int opaquestyle;
+				if (TestSegmentAgainstOpaqueList (spot, dest, transparency, opaquestyle))
+				{
+					any_hit = true;
+					break;
+				}
+			}
+		}
+		if (!any_hit)
+		{
+			return 0.0;
+		}
+	}
+
+	const vec3_t *aonormals = g_skynormals[eval_level];
+	const vec_t *aoweights = g_skynormalsizes[eval_level]; // solid angle each direction covers
+	const int aonum = g_numskynormals[eval_level];
 	vec_t occluded = 0;
 	vec_t totalweight = 0;
 	int numaccepted = 0;
@@ -3836,7 +3874,7 @@ static vec_t AmbientOcclusionAlpha (const vec3_t spot, const vec3_t pointnormal)
 		vec3_t dest;
 		VectorMA (spot, g_ao_scale, aonormals[k], dest);
 		bool hit = TestLine (spot, dest) == CONTENTS_SOLID;
-		if (!hit)
+		if (!hit && g_opaque_face_count > 0)
 		{
 			vec3_t transparency;
 			int opaquestyle;
@@ -3909,8 +3947,9 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 	// Evaluates even luxels (u%2==0 && v%2==0) first (~4x fewer GatherSampleLight calls),
 	// bilinearly interpolates smooth odd luxels, and refines discontinuities (shadow edges)
 	// at full 1x1 and (when -extra) 3x3 subsample resolution.
-	if (pass == LM_NORMAL && (l->lmcache_density == 3 || l->lmcache_density == 1) && !g_drawnudge && !g_ao_enable && !l->translucent_b)
+	if (pass == LM_NORMAL && (l->lmcache_density == 3 || l->lmcache_density == 1) && !g_drawnudge && (!g_ao_enable || g_ao_all) && !l->translucent_b)
 	{
+		const bool ao_all_face = g_ao_enable && g_ao_all && !g_face_ao_skip[facenum] && l->lmcache_ao != NULL;
 		const int dens = l->lmcache_density;
 		const int lw = l->texsize[0] + 1;
 		const int lh = l->texsize[1] + 1;
@@ -3960,6 +3999,14 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 					}
 				}
 				GatherSampleLight(spot, pvs, pointnormal, l->lmcache[idx_lm], styles, 0, l->miptex, l->surfpt_surface[idx_pt], NULL);
+				if (ao_all_face)
+				{
+					l->lmcache_ao[idx_lm] = AmbientOcclusionAlpha(spot, pointnormal);
+				}
+			}
+			else if (ao_all_face)
+			{
+				l->lmcache_ao[idx_lm] = 0.0;
 			}
 		};
 
@@ -3979,6 +4026,8 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 		const float interp_thresh = 18.0f;
 		auto corners_close = [&](int lmA, int lmB) -> bool
 		{
+			if (ao_all_face && fabsf((float)(l->lmcache_ao[lmA] - l->lmcache_ao[lmB])) > 0.12f)
+				return false;
 			for (int st = 0; st < ALLSTYLES && styles[st] != 255; st++)
 			{
 				for (int c = 0; c < 3; c++)
@@ -4020,6 +4069,8 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 					{
 						VectorCopy(l->lmcache_normal[lm0], l->lmcache_normal[idx_lm]);
 						l->lmcache_wallflags[idx_lm] = WALLFLAG_NONE;
+						if (ao_all_face)
+							l->lmcache_ao[idx_lm] = 0.5 * (l->lmcache_ao[lm0] + l->lmcache_ao[lm1]);
 						for (int st = 0; st < ALLSTYLES && styles[st] != 255; st++)
 						{
 							l->lmcache[idx_lm][st][0] = 0.5f * (l->lmcache[lm0][st][0] + l->lmcache[lm1][st][0]);
@@ -4039,6 +4090,8 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 					{
 						VectorCopy(l->lmcache_normal[lm0], l->lmcache_normal[idx_lm]);
 						l->lmcache_wallflags[idx_lm] = WALLFLAG_NONE;
+						if (ao_all_face)
+							l->lmcache_ao[idx_lm] = 0.5 * (l->lmcache_ao[lm0] + l->lmcache_ao[lm1]);
 						for (int st = 0; st < ALLSTYLES && styles[st] != 255; st++)
 						{
 							l->lmcache[idx_lm][st][0] = 0.5f * (l->lmcache[lm0][st][0] + l->lmcache[lm1][st][0]);
@@ -4062,6 +4115,8 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 					{
 						VectorCopy(l->lmcache_normal[lm00], l->lmcache_normal[idx_lm]);
 						l->lmcache_wallflags[idx_lm] = WALLFLAG_NONE;
+						if (ao_all_face)
+							l->lmcache_ao[idx_lm] = 0.25 * (l->lmcache_ao[lm00] + l->lmcache_ao[lm10] + l->lmcache_ao[lm01] + l->lmcache_ao[lm11]);
 						for (int st = 0; st < ALLSTYLES && styles[st] != 255; st++)
 						{
 							l->lmcache[idx_lm][st][0] = 0.25f * (l->lmcache[lm00][st][0] + l->lmcache[lm10][st][0] + l->lmcache[lm01][st][0] + l->lmcache[lm11][st][0]);
@@ -4097,6 +4152,11 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 						break;
 					}
 					const int n_lm = (nu[d] * dens + ofs) + lm_w * (nv[d] * dens + ofs);
+					if (ao_all_face && fabsf((float)(l->lmcache_ao[idx_lm] - l->lmcache_ao[n_lm])) > 0.15f)
+					{
+						diff = true;
+						break;
+					}
 					for (int st = 0; st < ALLSTYLES && styles[st] != 255; st++)
 					{
 						for (int c = 0; c < 3; c++)
@@ -4175,6 +4235,8 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 					}
 					VectorCopy(l->lmcache_normal[c_lm], l->lmcache_normal[idx_lm]);
 					l->lmcache_wallflags[idx_lm] = l->lmcache_wallflags[c_lm];
+					if (ao_all_face)
+						l->lmcache_ao[idx_lm] = l->lmcache_ao[c_lm];
 					for (int st = 0; st < ALLSTYLES && styles[st] != 255; st++)
 					{
 						VectorCopy(l->lmcache[c_lm][st], l->lmcache[idx_lm][st]);
@@ -4243,6 +4305,14 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 						}
 					}
 					GatherSampleLight(spot, pvs, pointnormal, l->lmcache[idx_lm], styles, 0, l->miptex, surface, NULL);
+					if (ao_all_face)
+					{
+						l->lmcache_ao[idx_lm] = AmbientOcclusionAlpha(spot, pointnormal);
+					}
+				}
+				else if (ao_all_face)
+				{
+					l->lmcache_ao[idx_lm] = 0.0;
 				}
 			}
 		}
@@ -4794,12 +4864,16 @@ static void     BuildFacelights_End(const int facenum, facebuild_t *fb, int pass
 		int pass;
 		s_center = (i % lightmapwidth) * l.lmcache_density + l.lmcache_offset;
 		t_center = (i / lightmapwidth) * l.lmcache_density + l.lmcache_offset;
-		if ((l.lmcache_wallflags[s_center + l.lmcachewidth * t_center] & WALLFLAG_SMOOTH) && !fl_ao)
+		if (l.lmcache_wallflags[s_center + l.lmcachewidth * t_center] & WALLFLAG_SMOOTH)
 		{
 			const int cpos = s_center + l.lmcachewidth * t_center;
 			for (j = 0; j < ALLSTYLES && f_styles[j] != 255; j++)
 			{
 				VectorCopy (l.lmcache[cpos][j], fl_samples[j][i].light);
+			}
+			if (fl_ao)
+			{
+				fl_ao[i] = l.lmcache_ao[cpos];
 			}
 			continue;
 		}
