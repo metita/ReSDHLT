@@ -4919,10 +4919,10 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 		}
 
 		// Step 1b: fill odd base luxels (bilinearly interpolate if coarse corners agree within interp_thresh)
-		const float interp_thresh = 18.0f;
+		const float interp_thresh = 4.0f;
 		auto corners_close = [&](int lmA, int lmB) -> bool
 		{
-			if (ao_all_face && fabsf((float)(l->lmcache_ao[lmA] - l->lmcache_ao[lmB])) > 0.12f)
+			if (ao_all_face && fabsf((float)(l->lmcache_ao[lmA] - l->lmcache_ao[lmB])) > 0.04f)
 				return false;
 			for (int st = 0; st < ALLSTYLES && styles[st] != 255; st++)
 			{
@@ -5027,7 +5027,7 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 		}
 
 		// Step 2: mark luxels with lighting/shadow/occlusion discontinuities
-		const float edge_thresh = 24.0f;
+		const float edge_thresh = 6.0f;
 		for (int v = 0; v < lh; v++)
 		{
 			for (int u = 0; u < lw; u++)
@@ -5048,7 +5048,7 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 						break;
 					}
 					const int n_lm = (nu[d] * dens + ofs) + lm_w * (nv[d] * dens + ofs);
-					if (ao_all_face && fabsf((float)(l->lmcache_ao[idx_lm] - l->lmcache_ao[n_lm])) > 0.15f)
+					if (ao_all_face && fabsf((float)(l->lmcache_ao[idx_lm] - l->lmcache_ao[n_lm])) > 0.05f)
 					{
 						diff = true;
 						break;
@@ -5071,44 +5071,8 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 			}
 		}
 
-		// Mark luxels whose entire 3x3 luxel neighborhood is smooth & unblocked
-		// so BuildFacelights_End can skip the blur loop with a 1-line copy.
-		if (!g_blurclamp_strength && !s_face_has_smooth[facenum])
-		{
-			for (int v = 0; v < lh; v++)
-			{
-				for (int u = 0; u < lw; u++)
-				{
-					const int idx_pt = u + lw * v;
-					if (needs_extra[idx_pt] || l->surfpt_lightoutside[idx_pt])
-						continue;
-					bool all_smooth = true;
-					for (int dv = -1; dv <= 1 && all_smooth; dv++)
-					{
-						int nv = v + dv;
-						if (nv < 0 || nv >= lh) continue;
-						for (int du = -1; du <= 1; du++)
-						{
-							int nu = u + du;
-							if (nu < 0 || nu >= lw) continue;
-							int n_pt = nu + lw * nv;
-							if (needs_extra[n_pt] || l->surfpt_lightoutside[n_pt])
-							{
-								all_smooth = false;
-								break;
-							}
-						}
-					}
-					if (all_smooth)
-					{
-						const int c_lm = (u * dens + ofs) + lm_w * (v * dens + ofs);
-						l->lmcache_wallflags[c_lm] |= WALLFLAG_SMOOTH;
-					}
-				}
-			}
-		}
-
 		// Step 3: fill remaining lmcache samples (sparse refine on edge luxels, copy smooth ones)
+		// Always populate all subsamples so BuildFacelights_End applies full g_blur smoothing.
 		for (int iy = 0; iy < lm_h; iy++)
 		{
 			const float tf = (iy - ofs) / (float)dens;
@@ -5125,10 +5089,6 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 				if (!needs_extra[ns + lw * nt])
 				{
 					const int c_lm = (ns * dens + ofs) + lm_w * (nt * dens + ofs);
-					if (l->lmcache_wallflags[c_lm] & WALLFLAG_SMOOTH)
-					{
-						continue;
-					}
 					VectorCopy(l->lmcache_normal[c_lm], l->lmcache_normal[idx_lm]);
 					l->lmcache_wallflags[idx_lm] = l->lmcache_wallflags[c_lm];
 					if (ao_all_face)
@@ -5920,19 +5880,6 @@ static void     BuildFacelights_End(const int facenum, facebuild_t *fb, int pass
 		int pass;
 		s_center = (i % lightmapwidth) * l.lmcache_density + l.lmcache_offset;
 		t_center = (i / lightmapwidth) * l.lmcache_density + l.lmcache_offset;
-		if (l.lmcache_wallflags[s_center + l.lmcachewidth * t_center] & WALLFLAG_SMOOTH)
-		{
-			const int cpos = s_center + l.lmcachewidth * t_center;
-			for (j = 0; j < ALLSTYLES && f_styles[j] != 255; j++)
-			{
-				VectorCopy (l.lmcache[cpos][j], fl_samples[j][i].light);
-			}
-			if (fl_ao)
-			{
-				fl_ao[i] = l.lmcache_ao[cpos];
-			}
-			continue;
-		}
 		sizehalf = 0.5 * g_blur * l.lmcache_density;
 		subsamples = 0.0;
 		VectorCopy (l.lmcache_normal[s_center + l.lmcachewidth * t_center], centernormal);
