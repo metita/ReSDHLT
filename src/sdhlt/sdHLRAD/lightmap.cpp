@@ -1435,15 +1435,16 @@ static light_flag_t SetSampleFromST(vec_t* const point,
 
 	// Fast path: resolve directly from g_face_positions[facenum] grid with zero
 	// heap allocations (avoids CreateSampleFrag's malloc/new Winding/Clip churn).
+	// Fast path ONLY for strictly interior points (never intercepts face edges/neighbors)
+	if (lightmode == 0)
 	{
 		vec3_t fast_pos, fast_pt;
-		bool fast_nudged = false;
-		if (FindPositionOnFaceFast (facenum, original_s, original_t, fast_pos, fast_pt, &fast_nudged))
+		if (FindInteriorPositionFast (facenum, original_s, original_t, fast_pos, fast_pt))
 		{
 			VectorCopy (fast_pt, point);
 			VectorCopy (fast_pos, position);
 			*surface = facenum;
-			*nudged = fast_nudged;
+			*nudged = false;
 			return LightNormal;
 		}
 	}

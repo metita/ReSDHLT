@@ -697,7 +697,11 @@ void FindFacePositions (int facenum)
 				texmaxs[k] = map->texwinding->m_Points[x][k];
 		}
 	}
-	density = 1.0;
+	density = 3.0;
+	if (g_fastmode)
+	{
+		density = 1.0;
+	}
 	map->step[0] = (vec_t)TEXTURE_STEP / density;
 	map->step[1] = (vec_t)TEXTURE_STEP / density;
 	map->step[2] = 1.0;
