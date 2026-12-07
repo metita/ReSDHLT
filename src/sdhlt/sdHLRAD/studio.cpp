@@ -837,20 +837,21 @@ model_t *LoadStudioModel( const char *modelname, const vec3_t origin, const vec3
 
 		// merge header
 		newhdr = (studiohdr_t *)m->extradata;
+		const int reloc = phdr->length - (int)sizeof( studiohdr_t );
 
 		newhdr->numskinfamilies = thdr->numskinfamilies;
 		newhdr->numtextures = thdr->numtextures;
 		newhdr->numskinref = thdr->numskinref;
-		newhdr->textureindex = phdr->length;
-		newhdr->skinindex = newhdr->textureindex + ( newhdr->numtextures * sizeof( mstudiotexture_t ));
-		newhdr->texturedataindex = newhdr->skinindex + (newhdr->numskinfamilies * newhdr->numskinref * sizeof( short ));
-		newhdr->length = phdr->length + thdr->length - sizeof( studiohdr_t );
+		newhdr->textureindex = thdr->textureindex + reloc;
+		newhdr->skinindex = thdr->skinindex + reloc;
+		newhdr->texturedataindex = thdr->texturedataindex + reloc;
+		newhdr->length = phdr->length + thdr->length - (int)sizeof( studiohdr_t );
 
 		// and finally merge datapointers for textures
+		mstudiotexture_t *ptexture = (mstudiotexture_t *)(((byte *)newhdr) + newhdr->textureindex);
 		for( int i = 0; i < newhdr->numtextures; i++ )
 		{
-			mstudiotexture_t *ptexture = (mstudiotexture_t *)(((byte *)newhdr) + newhdr->textureindex);
-			ptexture[i].index += ( phdr->length - sizeof( studiohdr_t ));
+			ptexture[i].index += reloc;
 		}
 
 		free( moddata );

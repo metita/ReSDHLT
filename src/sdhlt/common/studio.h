@@ -161,7 +161,7 @@ typedef struct
 	int		numattachments;	// queryable attachable points
 	int		attachmentindex;
 
-#if defined (HLCSG) || defined (HLBSP) || defined (HLVIS) || defined (HLRAD) 
+#if defined (HLCSG) || defined (HLBSP) || defined (HLVIS) || defined (HLRAD) || defined (SDHLCSG) || defined (SDHLBSP) || defined (SDHLVIS) || defined (SDHLRAD) || defined (SDRIPENT)
 	int		soundtable;
 	int		soundindex;
 #else
@@ -174,6 +174,9 @@ typedef struct
 	int		numtransitions;	// animation node to animation node transition graph
 	int		transitionindex;
 } studiohdr_t;
+#if defined(__cplusplus) && (defined(SDHLCSG) || defined(SDHLBSP) || defined(SDHLVIS) || defined(SDHLRAD) || defined(SDRIPENT))
+static_assert(sizeof(studiohdr_t) == 244, "studiohdr_t must match 244-byte GoldSrc on-disk header");
+#endif
 
 // header for demand loaded sequence group data
 typedef struct 

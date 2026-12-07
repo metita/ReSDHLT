@@ -4,6 +4,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.25.13] - 2026-12-07
+
+### Fixed
+- **RAD (`sdHLRAD` 64-bit external `*T.mdl` studio model crash):** fixed a
+  long-standing 64-bit struct-layout bug in `common/studio.h` where
+  `studiohdr_t` checked `#if defined(HLRAD)` instead of `SDHLRAD`, causing
+  `sizeof(studiohdr_t)` to be `256` bytes instead of the on-disk `244` bytes.
+  Whenever a map loaded any GoldSrc model with an external `*T.mdl` texture
+  file (such as Half-Life's `uplant1.mdl`, `uplant2.mdl`, `uplant3.mdl`,
+  `barney.mdl`, `scientist.mdl`, etc.) with `-studioshadowall`, merging the
+  `*T.mdl` shifted `mstudiotexture_t` by 12 bytes and caused an immediate
+  Access Violation (`0xC0000005`) in `BuildFacelights` on both CPU and GPU.
+  - Added `static_assert(sizeof(studiohdr_t) == 244)` to prevent regressions.
+  - Relocated `textureindex`, `skinindex`, and `texturedataindex` directly from
+    the `*T.mdl` header in `LoadStudioModel`.
+  - Replaced 32-bit `long` pointer cast in `STRUCT_FROM_LINK` (`meshtrace.h`)
+    with `offsetof`.
+
 ## [0.25.12] - 2026-12-07
 
 ### Fixed
