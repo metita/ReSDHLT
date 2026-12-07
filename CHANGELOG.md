@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.25.3] - 2026-12-07
+
+### Changed
+- **RAD (`sdHLRAD`):** enabled exact per-face AABB distance light culling on
+  Phong-smoothed (`-smooth`) and translucent faces (skipping only the normal
+  half-space test on those faces), accelerating `BuildFacelights` on high-light
+  maps with bit-identical lighting.
+- **RAD (`sdHLRAD`):** added `translucent_b` / `translucent_v` back-face
+  transmission support to `RunClusteredRadiosity` so maps with translucent
+  surfaces stay on the fast clustered radiosity path.
+
 ## [0.25.2] - 2026-12-07
 
 ### Fixed
