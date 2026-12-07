@@ -4,6 +4,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.25.11] - 2026-12-07
+
+### Changed
+- **RAD (`sdHLRAD` 100% lossless CPU speedups):**
+  - Added exact BSP sphere classification (`FindTnodeForSphere` +
+    `TestLineFromNode`) in `AmbientOcclusionAlpha`: samples whose `g_ao_scale`
+    sphere lies strictly inside a single non-solid BSP leaf (with no nearby
+    opaque/studio geometry) return `0.0` immediately without tracing AO rays,
+    and all other AO rays start from the lowest enclosing BSP node instead of
+    world root `0`.
+  - Built a flat binary CPU BVH over opaque brush entities in
+    `BuildOpaqueBounds` (`TestOpaqueBVH` + `OpaqueSphereNearAny`), replacing
+    the linear per-ray scan over all opaque models in
+    `TestSegmentAgainstOpaqueListFull` and fixing `AmbientOcclusionAlpha` so
+    opaque brush tests only run for samples actually within `g_ao_scale` of an
+    opaque model.
+  - Verified **1.86× speedup** (`27.18s → 14.59s`) with **100% bit-identical
+    lightmaps** (`0` byte differences across `1,239,555` bytes) on `fh1.bsp`
+    (`-extra -aoall -softsky 1`).
+
 ## [0.25.10] - 2026-12-07
 
 ### Fixed

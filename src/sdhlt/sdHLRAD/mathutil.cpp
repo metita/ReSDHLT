@@ -312,40 +312,11 @@ bool            TestSegmentAgainstOpaqueListFull(const vec_t* p1, const vec_t* p
 					)
 	{
     PROF_CALL(PROF_TESTSEGMENTOPAQUE);
-		int x;
 		VectorFill (scaleout, 1.0);
 		opaquestyleout = -1;
 
-		// One box test stands in for the whole list when the ray goes nowhere
-		// near the opaque entities, which is the common case.
-		bool near_opaque = g_opaque_bounds_valid;
-		for (int k = 0; near_opaque && k < 3; k++)
+		if (g_opaque_bounds_valid && TestOpaqueBVH (p1, p2, scaleout, opaquestyleout))
 		{
-			if (qmin (p1[k], p2[k]) > g_opaque_bounds_maxs[k] + ON_EPSILON ||
-				qmax (p1[k], p2[k]) < g_opaque_bounds_mins[k] - ON_EPSILON)
-			{
-				near_opaque = false;
-			}
-		}
-
-	    for (x = 0; near_opaque && x < g_opaque_face_count; x++)
-		{
-			if (!TestLineOpaque (g_opaque_face_list[x].modelnum, g_opaque_face_list[x].origin, p1, p2))
-			{
-				continue;
-			}
-			if (g_opaque_face_list[x].transparency)
-			{
-				VectorMultiply (scaleout, g_opaque_face_list[x].transparency_scale, scaleout);
-				continue;
-			}
-			if (g_opaque_face_list[x].style != -1 && (opaquestyleout == -1 || g_opaque_face_list[x].style == opaquestyleout))
-			{
-				opaquestyleout = g_opaque_face_list[x].style;
-				continue;
-			}
-			VectorFill (scaleout, 0.0);
-			opaquestyleout = -1;
 			return true;
 		}
 		if (TestSegmentAgainstStudioList(p1, p2)) //seedee

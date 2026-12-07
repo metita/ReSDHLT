@@ -564,6 +564,10 @@ extern void		FreeFacelightDependencyList ();
 extern int      TestLine(const vec3_t start, const vec3_t stop
 						 , vec_t *skyhitout = NULL
 						 );
+extern int      FindTnodeForSphere(const vec3_t center, vec_t radius);
+extern int      TestLineFromNode(int start_node, const vec3_t start, const vec3_t stop
+						 , vec_t *skyhitout = NULL
+						 );
 extern bool     TestBeamClear(const double (*a)[3], int na, const double (*b)[3], int nb, int budget);
 extern void     BuildFacePatchBoxes();
 extern void     FreeFacePatchBoxes();
@@ -596,6 +600,8 @@ extern vec3_t g_opaque_bounds_mins;
 extern vec3_t g_opaque_bounds_maxs;
 extern bool   g_opaque_bounds_valid;
 extern void   BuildOpaqueBounds ();
+extern bool   TestOpaqueBVH (const vec_t* p1, const vec_t* p2, vec3_t &scaleout, int &opaquestyleout);
+extern bool   OpaqueSphereNearAny (const vec3_t center, vec_t radius);
 extern void   BuildSkyLeafList ();
 #endif
 extern void		CreateOpaqueNodes();

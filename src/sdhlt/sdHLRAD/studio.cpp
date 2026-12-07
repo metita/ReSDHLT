@@ -583,21 +583,9 @@ bool StudioSphereNearAny( const vec3_t center, vec_t radius )
 			}
 		}
 	}
-	if( g_opaque_face_count > 0 )
+	if( OpaqueSphereNearAny( center, radius ))
 	{
-		for( unsigned oi = 0; oi < g_opaque_face_count; oi++ )
-		{
-			const opaqueList_t &op = g_opaque_face_list[oi];
-			if( op.modelnum < 0 || op.modelnum >= g_nummodels )
-				continue;
-			const dmodel_t &dm = g_dmodels[op.modelnum];
-			if( center[0] + radius >= dm.mins[0] + op.origin[0] - 1.0 && center[0] - radius <= dm.maxs[0] + op.origin[0] + 1.0
-				&& center[1] + radius >= dm.mins[1] + op.origin[1] - 1.0 && center[1] - radius <= dm.maxs[1] + op.origin[1] + 1.0
-				&& center[2] + radius >= dm.mins[2] + op.origin[2] - 1.0 && center[2] - radius <= dm.maxs[2] + op.origin[2] + 1.0 )
-			{
-				return true;
-			}
-		}
+		return true;
 	}
 	return false;
 }

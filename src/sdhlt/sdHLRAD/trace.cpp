@@ -1,3 +1,5 @@
+#include <vector>
+#include <algorithm>
 #include "cmdlib.h"
 #include "mathlib.h"
 #include "bspfile.h"
@@ -465,6 +467,67 @@ int             TestLine(const vec3_t start, const vec3_t stop
     PROF_CALL(PROF_TESTLINE);
 	int linecontent = 0;
     return TestLine_r(0, start, stop
+		, linecontent
+		, skyhit
+		);
+}
+
+// =====================================================================================
+//  FindTnodeForSphere
+//      Exact BSP sphere classification: walks from root node 0 as long as the
+//      sphere B(center, radius + ON_EPSILON) lies strictly on one side of the
+//      splitting plane. Returns either:
+//        - a negative leaf contents value (every segment inside the sphere stays
+//          strictly inside this single leaf), or
+//        - the lowest internal tnode index whose subtree contains the entire sphere.
+// =====================================================================================
+int             FindTnodeForSphere(const vec3_t center, vec_t radius)
+{
+    int             node = 0;
+    const vec_t     r = radius + ON_EPSILON;
+
+    while (node >= 0)
+    {
+        const tnode_t*  tnode = &tnodes[node];
+        vec_t           d;
+        switch (tnode->type)
+        {
+        case plane_x:
+            d = center[0] - tnode->dist;
+            break;
+        case plane_y:
+            d = center[1] - tnode->dist;
+            break;
+        case plane_z:
+            d = center[2] - tnode->dist;
+            break;
+        default:
+            d = (center[0] * tnode->normal[0] + center[1] * tnode->normal[1] + center[2] * tnode->normal[2]) - tnode->dist;
+            break;
+        }
+        if (d > r)
+        {
+            node = tnode->children[0];
+        }
+        else if (d < -r)
+        {
+            node = tnode->children[1];
+        }
+        else
+        {
+            return node;
+        }
+    }
+    return node;
+}
+
+int             TestLineFromNode(int start_node, const vec3_t start, const vec3_t stop
+						 , vec_t *skyhit
+						 )
+{
+    PROF_CALL(PROF_TESTLINE);
+	int linecontent = 0;
+    return TestLine_r(start_node, start, stop
 		, linecontent
 		, skyhit
 		);
@@ -1265,31 +1328,296 @@ int TestLineOpaque_r (int nodenum, const vec3_t start, const vec3_t stop)
 	}
 }
 
-// Union of every opaque entity's bounds, in world space. A ray that misses this
-// box cannot hit any of them, which turns the per-ray scan over the opaque list
-// into one box test on the maps that have many of them.
+// Union of every opaque entity's bounds, in world space, plus a flat binary BVH
+// so per-ray opaque checks run in O(log N) instead of scanning all opaque models.
 vec3_t g_opaque_bounds_mins;
 vec3_t g_opaque_bounds_maxs;
 bool   g_opaque_bounds_valid = false;
+
+struct opaque_bvh_item_t
+{
+	vec3_t   mins;
+	vec3_t   maxs;
+	vec3_t   centroid;
+	unsigned index;
+};
+
+struct opaque_bvh_node_t
+{
+	vec3_t mins;
+	vec3_t maxs;
+	int    left;  // >= 0: child node index; < 0: leaf
+	int    right; // when leaf: first item index in s_opaque_bvh_indices
+	int    count; // when leaf: item count; 0 for internal
+};
+
+static std::vector<opaque_bvh_node_t> s_opaque_bvh_nodes;
+static std::vector<unsigned>          s_opaque_bvh_indices;
+
+static int BuildOpaqueBVH_r (std::vector<opaque_bvh_item_t> &items, int start, int end)
+{
+	const int node_idx = (int)s_opaque_bvh_nodes.size ();
+	s_opaque_bvh_nodes.push_back (opaque_bvh_node_t());
+
+	vec3_t bmins = {  99999999.0,  99999999.0,  99999999.0 };
+	vec3_t bmaxs = { -99999999.0, -99999999.0, -99999999.0 };
+	vec3_t cmins = {  99999999.0,  99999999.0,  99999999.0 };
+	vec3_t cmaxs = { -99999999.0, -99999999.0, -99999999.0 };
+
+	for (int i = start; i < end; i++)
+	{
+		for (int k = 0; k < 3; k++)
+		{
+			if (items[i].mins[k] < bmins[k]) bmins[k] = items[i].mins[k];
+			if (items[i].maxs[k] > bmaxs[k]) bmaxs[k] = items[i].maxs[k];
+			if (items[i].centroid[k] < cmins[k]) cmins[k] = items[i].centroid[k];
+			if (items[i].centroid[k] > cmaxs[k]) cmaxs[k] = items[i].centroid[k];
+		}
+	}
+
+	const int count = end - start;
+	int axis = 0;
+	vec_t best_ext = cmaxs[0] - cmins[0];
+	for (int k = 1; k < 3; k++)
+	{
+		const vec_t ext = cmaxs[k] - cmins[k];
+		if (ext > best_ext)
+		{
+			best_ext = ext;
+			axis = k;
+		}
+	}
+
+	if (count <= 2 || best_ext <= 1e-4)
+	{
+		opaque_bvh_node_t &n = s_opaque_bvh_nodes[node_idx];
+		VectorCopy (bmins, n.mins);
+		VectorCopy (bmaxs, n.maxs);
+		n.left = -1;
+		n.right = (int)s_opaque_bvh_indices.size ();
+		n.count = count;
+		for (int i = start; i < end; i++)
+		{
+			s_opaque_bvh_indices.push_back (items[i].index);
+		}
+		return node_idx;
+	}
+
+	const vec_t mid_val = (vec_t)0.5 * (cmins[axis] + cmaxs[axis]);
+	int mid = start;
+	for (int i = start; i < end; i++)
+	{
+		if (items[i].centroid[axis] < mid_val)
+		{
+			std::swap (items[i], items[mid]);
+			mid++;
+		}
+	}
+	if (mid == start || mid == end)
+	{
+		mid = start + (count >> 1);
+	}
+
+	const int left_idx  = BuildOpaqueBVH_r (items, start, mid);
+	const int right_idx = BuildOpaqueBVH_r (items, mid, end);
+
+	opaque_bvh_node_t &n = s_opaque_bvh_nodes[node_idx];
+	VectorCopy (bmins, n.mins);
+	VectorCopy (bmaxs, n.maxs);
+	n.left = left_idx;
+	n.right = right_idx;
+	n.count = 0;
+	return node_idx;
+}
+
+static inline bool SegmentIntersectsAABB (const vec_t* p1, const vec_t* p2, const vec3_t mins, const vec3_t maxs)
+{
+	vec_t tmin = 0.0;
+	vec_t tmax = 1.0;
+	for (int k = 0; k < 3; k++)
+	{
+		const vec_t d = p2[k] - p1[k];
+		if (fabs (d) < 1e-12)
+		{
+			if (p1[k] < mins[k] || p1[k] > maxs[k])
+			{
+				return false;
+			}
+		}
+		else
+		{
+			const vec_t inv = (vec_t)1.0 / d;
+			vec_t t0 = (mins[k] - p1[k]) * inv;
+			vec_t t1 = (maxs[k] - p1[k]) * inv;
+			if (t0 > t1)
+			{
+				const vec_t tmp = t0;
+				t0 = t1;
+				t1 = tmp;
+			}
+			if (t0 > tmin) tmin = t0;
+			if (t1 < tmax) tmax = t1;
+			if (tmin > tmax)
+			{
+				return false;
+			}
+		}
+	}
+	return true;
+}
 
 void BuildOpaqueBounds ()
 {
 	g_opaque_bounds_valid = false;
 	VectorFill (g_opaque_bounds_mins,  99999999.0);
 	VectorFill (g_opaque_bounds_maxs, -99999999.0);
+	s_opaque_bvh_nodes.clear ();
+	s_opaque_bvh_indices.clear ();
+
+	if (g_opaque_face_count == 0)
+	{
+		return;
+	}
+
+	std::vector<opaque_bvh_item_t> items;
+	items.reserve (g_opaque_face_count);
 
 	for (unsigned x = 0; x < g_opaque_face_count; x++)
 	{
 		const opaquemodel_t *m = &opaquemodels[g_opaque_face_list[x].modelnum];
+		opaque_bvh_item_t it;
+		it.index = x;
 		for (int k = 0; k < 3; k++)
 		{
-			vec_t lo = m->mins[k] + g_opaque_face_list[x].origin[k];
-			vec_t hi = m->maxs[k] + g_opaque_face_list[x].origin[k];
+			const vec_t lo = m->mins[k] + g_opaque_face_list[x].origin[k];
+			const vec_t hi = m->maxs[k] + g_opaque_face_list[x].origin[k];
 			if (lo < g_opaque_bounds_mins[k]) g_opaque_bounds_mins[k] = lo;
 			if (hi > g_opaque_bounds_maxs[k]) g_opaque_bounds_maxs[k] = hi;
+			it.mins[k] = lo - ON_EPSILON;
+			it.maxs[k] = hi + ON_EPSILON;
+			it.centroid[k] = (vec_t)0.5 * (lo + hi);
 		}
+		items.push_back (it);
 		g_opaque_bounds_valid = true;
 	}
+
+	s_opaque_bvh_nodes.reserve (items.size () * 2);
+	s_opaque_bvh_indices.reserve (items.size ());
+	BuildOpaqueBVH_r (items, 0, (int)items.size ());
+}
+
+bool TestOpaqueBVH (const vec_t* p1, const vec_t* p2, vec3_t &scaleout, int &opaquestyleout)
+{
+	if (s_opaque_bvh_nodes.empty ())
+	{
+		return false;
+	}
+	if (!SegmentIntersectsAABB (p1, p2, s_opaque_bvh_nodes[0].mins, s_opaque_bvh_nodes[0].maxs))
+	{
+		return false;
+	}
+
+	int stack[64];
+	int sp = 0;
+	stack[sp++] = 0;
+
+	while (sp > 0)
+	{
+		const opaque_bvh_node_t &n = s_opaque_bvh_nodes[stack[--sp]];
+		if (n.left < 0)
+		{
+			const int end = n.right + n.count;
+			for (int i = n.right; i < end; i++)
+			{
+				const unsigned x = s_opaque_bvh_indices[i];
+				if (!TestLineOpaque (g_opaque_face_list[x].modelnum, g_opaque_face_list[x].origin, p1, p2))
+				{
+					continue;
+				}
+				if (g_opaque_face_list[x].transparency)
+				{
+					VectorMultiply (scaleout, g_opaque_face_list[x].transparency_scale, scaleout);
+					continue;
+				}
+				if (g_opaque_face_list[x].style != -1 && (opaquestyleout == -1 || g_opaque_face_list[x].style == opaquestyleout))
+				{
+					opaquestyleout = g_opaque_face_list[x].style;
+					continue;
+				}
+				VectorFill (scaleout, 0.0);
+				opaquestyleout = -1;
+				return true;
+			}
+		}
+		else
+		{
+			const int l = n.left;
+			const int r = n.right;
+			if (SegmentIntersectsAABB (p1, p2, s_opaque_bvh_nodes[r].mins, s_opaque_bvh_nodes[r].maxs))
+			{
+				stack[sp++] = r;
+			}
+			if (SegmentIntersectsAABB (p1, p2, s_opaque_bvh_nodes[l].mins, s_opaque_bvh_nodes[l].maxs))
+			{
+				stack[sp++] = l;
+			}
+		}
+	}
+	return false;
+}
+
+bool OpaqueSphereNearAny (const vec3_t center, vec_t radius)
+{
+	if (s_opaque_bvh_nodes.empty ())
+	{
+		return false;
+	}
+	const vec_t r = radius + (vec_t)1.0;
+	auto hits_box = [&](const vec3_t mins, const vec3_t maxs) -> bool
+	{
+		return center[0] + r >= mins[0] && center[0] - r <= maxs[0]
+			&& center[1] + r >= mins[1] && center[1] - r <= maxs[1]
+			&& center[2] + r >= mins[2] && center[2] - r <= maxs[2];
+	};
+	if (!hits_box (s_opaque_bvh_nodes[0].mins, s_opaque_bvh_nodes[0].maxs))
+	{
+		return false;
+	}
+	int stack[64];
+	int sp = 0;
+	stack[sp++] = 0;
+	while (sp > 0)
+	{
+		const opaque_bvh_node_t &n = s_opaque_bvh_nodes[stack[--sp]];
+		if (n.left < 0)
+		{
+			const int end = n.right + n.count;
+			for (int i = n.right; i < end; i++)
+			{
+				const unsigned x = s_opaque_bvh_indices[i];
+				const opaquemodel_t *m = &opaquemodels[g_opaque_face_list[x].modelnum];
+				const vec_t *org = g_opaque_face_list[x].origin;
+				if (center[0] + r >= m->mins[0] + org[0] && center[0] - r <= m->maxs[0] + org[0]
+					&& center[1] + r >= m->mins[1] + org[1] && center[1] - r <= m->maxs[1] + org[1]
+					&& center[2] + r >= m->mins[2] + org[2] && center[2] - r <= m->maxs[2] + org[2])
+				{
+					return true;
+				}
+			}
+		}
+		else
+		{
+			if (hits_box (s_opaque_bvh_nodes[n.right].mins, s_opaque_bvh_nodes[n.right].maxs))
+			{
+				stack[sp++] = n.right;
+			}
+			if (hits_box (s_opaque_bvh_nodes[n.left].mins, s_opaque_bvh_nodes[n.left].maxs))
+			{
+				stack[sp++] = n.left;
+			}
+		}
+	}
+	return false;
 }
 
 int TestLineOpaque (int modelnum, const vec3_t modelorigin, const vec3_t start, const vec3_t stop)

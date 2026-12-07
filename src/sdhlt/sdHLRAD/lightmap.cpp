@@ -4568,6 +4568,19 @@ static void FillAdaptiveInterpolated (lightinfo_t *l, const unsigned char *lmfla
 // =====================================================================================
 static vec_t AmbientOcclusionAlpha (const vec3_t spot, const vec3_t pointnormal)
 {
+	// Exact BSP sphere classification + opaque/studio AABB check:
+	// - If the entire g_ao_scale sphere lies strictly inside a single non-solid
+	//   BSP leaf and no opaque brush/studio model is within g_ao_scale, every AO
+	//   ray is mathematically guaranteed to miss -> return 0.0 immediately.
+	// - Otherwise start every world AO ray from ao_root (lowest enclosing tnode)
+	//   instead of world root 0.
+	const bool check_opaque = StudioSphereNearAny (spot, g_ao_scale);
+	const int ao_root = FindTnodeForSphere (spot, g_ao_scale);
+	if (ao_root < 0 && ao_root != CONTENTS_SOLID && !check_opaque)
+	{
+		return 0.0;
+	}
+
 	const vec3_t *aonormals = g_skynormals[g_ao_level];
 	const vec_t *aoweights = g_skynormalsizes[g_ao_level]; // solid angle each direction covers
 	const int aonum = g_numskynormals[g_ao_level];
@@ -4591,7 +4604,6 @@ static vec_t AmbientOcclusionAlpha (const vec3_t spot, const vec3_t pointnormal)
 	}
 	const vec_t saturlimit = totalweight * (1.0 - AO_SATURATION_EPSILON);
 	const vec_t minweight = g_ao_minweight * totalweight / qmax (numaccepted, 1); // relative to the mean ray weight
-	const bool check_opaque = (g_opaque_face_count != 0) || StudioSphereNearAny (spot, g_ao_scale);
 	for (int k = 0; k < aonum; k++)
 	{
 		vec_t d = DotProduct (pointnormal, aonormals[k]);
@@ -4606,7 +4618,7 @@ static vec_t AmbientOcclusionAlpha (const vec3_t spot, const vec3_t pointnormal)
 		}
 		vec3_t dest;
 		VectorMA (spot, g_ao_scale, aonormals[k], dest);
-		bool hit = TestLine (spot, dest) == CONTENTS_SOLID;
+		bool hit = (ao_root < 0) ? (ao_root == CONTENTS_SOLID) : (TestLineFromNode (ao_root, spot, dest) == CONTENTS_SOLID);
 		if (!hit && check_opaque)
 		{
 			vec3_t transparency;
