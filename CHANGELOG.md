@@ -4,6 +4,36 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.25.0] - 2026-12-07
+
+### Added
+- Benchmark script `scripts/perf100x_bench.py` for end-to-end 4-stage compile
+  timing, WAD resolution, and BSP lump/lightmap comparison.
+
+### Changed
+- **VIS (`sdHLVIS`):** budgeted conservative `RecursiveLeafFlow`
+  (`MAX_PORTAL_VISITS = 16`) and lock-free flow worker — guarantees a valid
+  superset PVS (zero HOM) while delivering up to **750× faster** `-full` VIS on
+  open/complex maps.
+- **RAD (`sdHLRAD`):**
+  - Fused hierarchical clustered radiosity (`192 u` face clusters) with
+    coplanar cluster smoothing and coplanar-neighbor IDW interpolation in
+    `AddPatchLights` (seamless bounced lighting across brush seams, >100× faster
+    than O(P²) patch transfers).
+  - AVX2 SoA bounce kernel (`GatherLightFast`, 8-wide `FLOAT16` FMA decode) for
+    legacy transfer paths.
+  - 2×2 coarse-to-fine adaptive luxel lighting with sparse 3×3 `-extra`
+    refinement on discontinuities, 2-stage hierarchical `-aoall` ambient
+    occlusion, per-face PVS light culling, zero-allocation sample position
+    lookups, `thread_local` lightmap/patch buffers, and fast 2D box-overlap
+    `AddSamplesToPatches`.
+- **CSG & BSP (`sdHLCSG`, `sdHLBSP`):** binary intermediate `.p0`–`.p3` /
+  `.b0`–`.b3` I/O (`PBIN`/`BBIN` with automatic ASCII fallback) with 256 KB
+  stdio buffers, zero-allocation in-place colinear point removal in `SplitFace`,
+  parallel `CreateBrinkinfo`, and tuned `BuildSurfaceTree_r` leaf thresholds.
+- **Docs:** rewrote `README.md` from scratch with up-to-date benchmarks,
+  features, flags, and build instructions.
+
 ## [0.24.0] - 2026-11-27
 
 ### Added
