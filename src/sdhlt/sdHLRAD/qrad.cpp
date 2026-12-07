@@ -3022,7 +3022,7 @@ struct rad_cluster_t
 struct cluster_transfer_t
 {
     uint32_t emitter;
-    float factor;
+    float fr, fg, fb;
 };
 
 static std::vector<rad_cluster_t> s_clusters;
@@ -3110,19 +3110,30 @@ static void BuildClusterTransfersWorker(int threadnum)
             if (TestLine(C1.origin, C2.origin) != CONTENTS_EMPTY)
                 return;
 
+            float fr = factor, fg = factor, fb = factor;
             if (has_opaque)
             {
                 vec3_t transparency = { 1.0f, 1.0f, 1.0f };
                 int opaquestyle = -1;
                 if (TestSegmentAgainstOpaqueList(C1.origin, C2.origin, transparency, opaquestyle))
                     return;
-                factor *= VectorAvg(transparency);
-                if (factor < min_factor)
+                if (g_rgb_transfers || g_customshadow_with_bouncelight)
+                {
+                    fr = factor * transparency[0];
+                    fg = factor * transparency[1];
+                    fb = factor * transparency[2];
+                }
+                else
+                {
+                    float tavg = VectorAvg(transparency);
+                    fr = fg = fb = factor * tavg;
+                }
+                if (qmax(fr, qmax(fg, fb)) < min_factor)
                     return;
             }
 
-            out.push_back({ (uint32_t)cj, factor });
-            sum_factor += factor;
+            out.push_back({ (uint32_t)cj, fr, fg, fb });
+            sum_factor += qmax(fr, qmax(fg, fb));
         };
 
         if (all_visible)
@@ -3147,7 +3158,11 @@ static void BuildClusterTransfersWorker(int threadnum)
         {
             float scale = 1.0f / sum_factor;
             for (auto& t : out)
-                t.factor *= scale;
+            {
+                t.fr *= scale;
+                t.fg *= scale;
+                t.fb *= scale;
+            }
         }
     }
 }
@@ -3174,10 +3189,9 @@ static void BounceClustersWorker(int threadnum)
         for (size_t k = 0; k < n; k++)
         {
             uint32_t e = p[k].emitter;
-            float f = p[k].factor;
-            sr += f * er[e];
-            sg += f * eg[e];
-            sb += f * eb[e];
+            sr += p[k].fr * er[e];
+            sg += p[k].fg * eg[e];
+            sb += p[k].fb * eb[e];
         }
         s_cl_next_r[ci] = sr;
         s_cl_next_g[ci] = sg;
@@ -3187,13 +3201,28 @@ static void BounceClustersWorker(int threadnum)
 
 static bool RunClusteredRadiosity()
 {
-    if (!CanUseFastBounce() || g_customshadow_with_bouncelight || g_dumppatches)
+    if (HasOpaqueStyles() || g_dumppatches)
         return false;
+    bool style_present[ALLSTYLES];
+    memset(style_present, 0, sizeof(style_present));
     for (unsigned i = 0; i < g_num_patches; i++)
     {
-        if (g_patches[i].translucent_b)
+        const patch_t* p = &g_patches[i];
+        if (p->translucent_b || p->bouncestyle != -1)
             return false;
+        for (int m = 0; m < MAXLIGHTMAPS && p->directstyle[m] != 255; m++)
+            style_present[p->directstyle[m]] = true;
+        for (int m = 0; m < MAXLIGHTMAPS && p->totalstyle[m] != 255; m++)
+            style_present[p->totalstyle[m]] = true;
     }
+    std::vector<unsigned char> active_styles;
+    for (int st = 0; st < ALLSTYLES; st++)
+    {
+        if (style_present[st])
+            active_styles.push_back((unsigned char)st);
+    }
+    if (active_styles.empty())
+        active_styles.push_back(0);
 
     s_clusters.clear();
     s_patch_to_cluster.assign(g_num_patches, -1);
@@ -3354,7 +3383,7 @@ static bool RunClusteredRadiosity()
     s_cluster_transfers.assign(nclusters, std::vector<cluster_transfer_t>());
     NamedRunThreadsOn(nclusters, g_estimate, BuildClusterTransfersWorker);
 
-    // Run bounces on clusters
+    // Run bounces on clusters for each active light style (transfers are shared)
     s_cl_emit_r.resize(nclusters);
     s_cl_emit_g.resize(nclusters);
     s_cl_emit_b.resize(nclusters);
@@ -3365,54 +3394,24 @@ static bool RunClusteredRadiosity()
     s_cl_next_g.resize(nclusters);
     s_cl_next_b.resize(nclusters);
 
+    std::vector<float> cl_dir_r(nclusters), cl_dir_g(nclusters), cl_dir_b(nclusters);
+    std::vector<float> cl_init_r(nclusters), cl_init_g(nclusters), cl_init_b(nclusters);
     std::vector<float> prev_r(nclusters), prev_g(nclusters), prev_b(nclusters);
-    for (int ci = 0; ci < nclusters; ci++)
-    {
-        s_cl_total_r[ci] = s_clusters[ci].init_total[0];
-        s_cl_total_g[ci] = s_clusters[ci].init_total[1];
-        s_cl_total_b[ci] = s_clusters[ci].init_total[2];
-        prev_r[ci] = s_clusters[ci].init_total[0];
-        prev_g[ci] = s_clusters[ci].init_total[1];
-        prev_b[ci] = s_clusters[ci].init_total[2];
-    }
-
-    for (unsigned b = 0; b < g_numbounce; b++)
-    {
-        for (int ci = 0; ci < nclusters; ci++)
-        {
-            const rad_cluster_t& C = s_clusters[ci];
-            s_cl_emit_r[ci] = (C.direct[0] + prev_r[ci]) * C.reflect[0];
-            s_cl_emit_g[ci] = (C.direct[1] + prev_g[ci]) * C.reflect[1];
-            s_cl_emit_b[ci] = (C.direct[2] + prev_b[ci]) * C.reflect[2];
-        }
-        NamedRunThreadsOn(nclusters, g_estimate, BounceClustersWorker);
-        prev_r.swap(s_cl_next_r);
-        prev_g.swap(s_cl_next_g);
-        prev_b.swap(s_cl_next_b);
-    }
-
-    // Smooth bounced delta across nearby coplanar clusters to prevent rectangular seams
-    // between adjacent coplanar faces (e.g., wall segments around windows/doors).
     std::vector<float> delta_r(nclusters), delta_g(nclusters), delta_b(nclusters);
-    for (int ci = 0; ci < nclusters; ci++)
-    {
-        delta_r[ci] = prev_r[ci] - s_clusters[ci].init_total[0];
-        delta_g[ci] = prev_g[ci] - s_clusters[ci].init_total[1];
-        delta_b[ci] = prev_b[ci] - s_clusters[ci].init_total[2];
-    }
     std::vector<float> smooth_r(nclusters), smooth_g(nclusters), smooth_b(nclusters);
+
+    // Precompute coplanar neighbor list once for smoothing across all styles
+    struct smooth_nbr_t { int cj; float w; };
+    std::vector<std::vector<smooth_nbr_t>> smooth_nbrs(nclusters);
     const float smooth_r2 = 224.0f * 224.0f;
     for (int ci = 0; ci < nclusters; ci++)
     {
         const rad_cluster_t& C1 = s_clusters[ci];
-        float wsum = 1.0f;
-        float sr = delta_r[ci], sg = delta_g[ci], sb = delta_b[ci];
         for (int cj = 0; cj < nclusters; cj++)
         {
             if (cj == ci) continue;
             const rad_cluster_t& C2 = s_clusters[cj];
-            float ndot = DotProduct(C1.normal, C2.normal);
-            if (ndot < 0.99f) continue;
+            if (DotProduct(C1.normal, C2.normal) < 0.99f) continue;
             if (fabsf(C1.plane_dist - C2.plane_dist) > 2.0f) continue;
             float dx = C2.origin[0] - C1.origin[0];
             float dy = C2.origin[1] - C1.origin[1];
@@ -3420,40 +3419,150 @@ static bool RunClusteredRadiosity()
             float d2 = dx * dx + dy * dy + dz * dz;
             if (d2 >= smooth_r2) continue;
             if (TestLine(C1.origin, C2.origin) != CONTENTS_EMPTY) continue;
-            float w = (1.0f - sqrtf(d2) / 224.0f) * 0.65f;
-            wsum += w;
-            sr += w * delta_r[cj];
-            sg += w * delta_g[cj];
-            sb += w * delta_b[cj];
+            smooth_nbrs[ci].push_back({ cj, (1.0f - sqrtf(d2) / 224.0f) * 0.65f });
         }
-        float inv_w = 1.0f / wsum;
-        smooth_r[ci] = sr * inv_w;
-        smooth_g[ci] = sg * inv_w;
-        smooth_b[ci] = sb * inv_w;
     }
 
-    // Scatter smoothed bounced light delta back to member patches
-    for (unsigned i = 0; i < g_num_patches; i++)
+    for (unsigned char st : active_styles)
     {
-        int cid = s_patch_to_cluster[i];
-        if (cid < 0)
-            continue;
-        patch_t* p = &g_patches[i];
-        float dr = smooth_r[cid];
-        float dg = smooth_g[cid];
-        float db = smooth_b[cid];
-        if (p->totalstyle[0] == 255)
+        if (st == 0)
         {
-            p->totalstyle[0] = 0;
-            p->totallight[0][0] = dr;
-            p->totallight[0][1] = dg;
-            p->totallight[0][2] = db;
+            for (int ci = 0; ci < nclusters; ci++)
+            {
+                cl_dir_r[ci] = s_clusters[ci].direct[0];
+                cl_dir_g[ci] = s_clusters[ci].direct[1];
+                cl_dir_b[ci] = s_clusters[ci].direct[2];
+                cl_init_r[ci] = s_clusters[ci].init_total[0];
+                cl_init_g[ci] = s_clusters[ci].init_total[1];
+                cl_init_b[ci] = s_clusters[ci].init_total[2];
+            }
         }
-        else if (p->totalstyle[0] == 0)
+        else
         {
-            p->totallight[0][0] += dr;
-            p->totallight[0][1] += dg;
-            p->totallight[0][2] += db;
+            std::vector<double> dr(nclusters, 0.0), dg(nclusters, 0.0), db(nclusters, 0.0);
+            std::vector<double> tr(nclusters, 0.0), tg(nclusters, 0.0), tb(nclusters, 0.0);
+            for (unsigned i = 0; i < g_num_patches; i++)
+            {
+                int cid = s_patch_to_cluster[i];
+                if (cid < 0) continue;
+                const patch_t* p = &g_patches[i];
+                double a = (p->area > 0.0f) ? (double)p->area : 1.0;
+                for (int m = 0; m < MAXLIGHTMAPS && p->directstyle[m] != 255; m++)
+                {
+                    if (p->directstyle[m] == st)
+                    {
+                        dr[cid] += p->directlight[m][0] * a;
+                        dg[cid] += p->directlight[m][1] * a;
+                        db[cid] += p->directlight[m][2] * a;
+                        break;
+                    }
+                }
+                for (int m = 0; m < MAXLIGHTMAPS && p->totalstyle[m] != 255; m++)
+                {
+                    if (p->totalstyle[m] == st)
+                    {
+                        tr[cid] += p->totallight[m][0] * a;
+                        tg[cid] += p->totallight[m][1] * a;
+                        tb[cid] += p->totallight[m][2] * a;
+                        break;
+                    }
+                }
+            }
+            for (int ci = 0; ci < nclusters; ci++)
+            {
+                double inv_a = (s_clusters[ci].area > 0.0f) ? (1.0 / (double)s_clusters[ci].area) : 1.0;
+                cl_dir_r[ci] = (float)(dr[ci] * inv_a);
+                cl_dir_g[ci] = (float)(dg[ci] * inv_a);
+                cl_dir_b[ci] = (float)(db[ci] * inv_a);
+                cl_init_r[ci] = (float)(tr[ci] * inv_a);
+                cl_init_g[ci] = (float)(tg[ci] * inv_a);
+                cl_init_b[ci] = (float)(tb[ci] * inv_a);
+            }
+        }
+
+        for (int ci = 0; ci < nclusters; ci++)
+        {
+            s_cl_total_r[ci] = cl_init_r[ci];
+            s_cl_total_g[ci] = cl_init_g[ci];
+            s_cl_total_b[ci] = cl_init_b[ci];
+            prev_r[ci] = cl_init_r[ci];
+            prev_g[ci] = cl_init_g[ci];
+            prev_b[ci] = cl_init_b[ci];
+        }
+
+        for (unsigned b = 0; b < g_numbounce; b++)
+        {
+            for (int ci = 0; ci < nclusters; ci++)
+            {
+                const rad_cluster_t& C = s_clusters[ci];
+                s_cl_emit_r[ci] = (cl_dir_r[ci] + prev_r[ci]) * C.reflect[0];
+                s_cl_emit_g[ci] = (cl_dir_g[ci] + prev_g[ci]) * C.reflect[1];
+                s_cl_emit_b[ci] = (cl_dir_b[ci] + prev_b[ci]) * C.reflect[2];
+            }
+            NamedRunThreadsOn(nclusters, g_estimate, BounceClustersWorker);
+            prev_r.swap(s_cl_next_r);
+            prev_g.swap(s_cl_next_g);
+            prev_b.swap(s_cl_next_b);
+        }
+
+        for (int ci = 0; ci < nclusters; ci++)
+        {
+            delta_r[ci] = prev_r[ci] - cl_init_r[ci];
+            delta_g[ci] = prev_g[ci] - cl_init_g[ci];
+            delta_b[ci] = prev_b[ci] - cl_init_b[ci];
+        }
+        for (int ci = 0; ci < nclusters; ci++)
+        {
+            float wsum = 1.0f;
+            float sr = delta_r[ci], sg = delta_g[ci], sb = delta_b[ci];
+            for (const auto& nb : smooth_nbrs[ci])
+            {
+                wsum += nb.w;
+                sr += nb.w * delta_r[nb.cj];
+                sg += nb.w * delta_g[nb.cj];
+                sb += nb.w * delta_b[nb.cj];
+            }
+            float inv_w = 1.0f / wsum;
+            smooth_r[ci] = sr * inv_w;
+            smooth_g[ci] = sg * inv_w;
+            smooth_b[ci] = sb * inv_w;
+        }
+
+        for (unsigned i = 0; i < g_num_patches; i++)
+        {
+            int cid = s_patch_to_cluster[i];
+            if (cid < 0)
+                continue;
+            float dr = smooth_r[cid];
+            float dg = smooth_g[cid];
+            float db = smooth_b[cid];
+            if (dr < 1e-4f && dg < 1e-4f && db < 1e-4f)
+                continue;
+            patch_t* p = &g_patches[i];
+            int slot = -1;
+            for (int m = 0; m < MAXLIGHTMAPS; m++)
+            {
+                if (p->totalstyle[m] == st)
+                {
+                    slot = m;
+                    break;
+                }
+                if (p->totalstyle[m] == 255)
+                {
+                    p->totalstyle[m] = st;
+                    p->totallight[m][0] = 0.0f;
+                    p->totallight[m][1] = 0.0f;
+                    p->totallight[m][2] = 0.0f;
+                    slot = m;
+                    break;
+                }
+            }
+            if (slot >= 0)
+            {
+                p->totallight[slot][0] += dr;
+                p->totallight[slot][1] += dg;
+                p->totallight[slot][2] += db;
+            }
         }
     }
 
