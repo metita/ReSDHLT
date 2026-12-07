@@ -325,6 +325,15 @@ static int      GetVertex(const vec3_t in, const int planenum)
 //  GetEdge
 //      Don't allow four way edges
 // =====================================================================================
+static const int EDGE_HASH_SIZE = 65536;
+static int edge_hash_head[EDGE_HASH_SIZE];
+static int edge_hash_next[MAX_MAP_EDGES];
+
+static inline unsigned int EdgeHashKey(int a, int b)
+{
+    return (((unsigned int)a * 2654435761u) ^ ((unsigned int)b * 2246822519u)) & (EDGE_HASH_SIZE - 1);
+}
+
 int             GetEdge(const vec3_t p1, const vec3_t p2, face_t* f)
 {
     int             v1;
@@ -336,26 +345,37 @@ int             GetEdge(const vec3_t p1, const vec3_t p2, face_t* f)
 
     v1 = GetVertex(p1, f->planenum);
     v2 = GetVertex(p2, f->planenum);
-    for (i = firstmodeledge; i < g_numedges; i++)
+
+    // Search open edges with (v[0] == v2 && v[1] == v1), preserving lowest-index match
+    const unsigned int rev_h = EdgeHashKey(v2, v1);
+    int best_i = -1;
+    for (i = edge_hash_head[rev_h]; i != -1; i = edge_hash_next[i])
     {
         edge = &g_dedges[i];
         if (v1 == edge->v[1] && v2 == edge->v[0] && !edgefaces[i][1] && edgefaces[i][0]->contents == f->contents
-			&& edgefaces[i][0]->planenum != (f->planenum ^ 1)
-			&& edgefaces[i][0]->contents == f->contents
-			)
+            && edgefaces[i][0]->planenum != (f->planenum ^ 1))
         {
-            edgefaces[i][1] = f;
-            return -i;
+            if (best_i == -1 || i < best_i)
+                best_i = i;
         }
+    }
+    if (best_i != -1)
+    {
+        edgefaces[best_i][1] = f;
+        return -best_i;
     }
 
     // emit an edge
     hlassume(g_numedges < MAX_MAP_EDGES, assume_MAX_MAP_EDGES);
+    i = g_numedges;
     edge = &g_dedges[g_numedges];
     g_numedges++;
     edge->v[0] = v1;
     edge->v[1] = v2;
     edgefaces[i][0] = f;
+    const unsigned int fwd_h = EdgeHashKey(v1, v2);
+    edge_hash_next[i] = edge_hash_head[fwd_h];
+    edge_hash_head[fwd_h] = i;
 
     return i;
 }
@@ -366,6 +386,7 @@ int             GetEdge(const vec3_t p1, const vec3_t p2, face_t* f)
 void            MakeFaceEdges()
 {
     InitHash();
+    memset(edge_hash_head, -1, sizeof(edge_hash_head));
     firstmodeledge = g_numedges;
     firstmodelface = g_numfaces;
 }

@@ -479,12 +479,13 @@ void            WriteFace(const int hull, const bface_t* const f
             o->csgfaces++;
             o->areas.push_back(std::make_pair(f->texinfo, w->getArea()));
         }
-        AppendF(s, "%i %i %i %i %u\n", detaillevel, f->planenum, f->texinfo, f->contents, w->m_NumPoints);
+        int32_t hdr[5] = { detaillevel, f->planenum, f->texinfo, f->contents, (int32_t)w->m_NumPoints };
+        s.append((const char*)hdr, sizeof(hdr));
         for (i = 0; i < w->m_NumPoints; i++)
         {
-            AppendF(s, "%5.8f %5.8f %5.8f\n", w->m_Points[i][0], w->m_Points[i][1], w->m_Points[i][2]);
+            double pt[3] = { (double)w->m_Points[i][0], (double)w->m_Points[i][1], (double)w->m_Points[i][2] };
+            s.append((const char*)pt, sizeof(pt));
         }
-        s += "\n";
         return;
     }
 
@@ -501,18 +502,16 @@ void            WriteFace(const int hull, const bface_t* const f
         AccumulateTextureArea(f->texinfo, w->getArea());
     }
 
-    // plane summary
-	fprintf (out[hull], "%i %i %i %i %u\n", detaillevel, f->planenum, f->texinfo, f->contents, w->m_NumPoints);
-
-    // for each of the points on the face
-    for (i = 0; i < w->m_NumPoints; i++)
+    // plane summary (binary PBIN)
     {
-        // write the co-ords
-        fprintf(out[hull], "%5.8f %5.8f %5.8f\n", w->m_Points[i][0], w->m_Points[i][1], w->m_Points[i][2]);
+        int32_t hdr[5] = { detaillevel, f->planenum, f->texinfo, f->contents, (int32_t)w->m_NumPoints };
+        fwrite(hdr, sizeof(hdr), 1, out[hull]);
+        for (i = 0; i < w->m_NumPoints; i++)
+        {
+            double pt[3] = { (double)w->m_Points[i][0], (double)w->m_Points[i][1], (double)w->m_Points[i][2] };
+            fwrite(pt, sizeof(pt), 1, out[hull]);
+        }
     }
-
-    // put in an extra line break
-    fprintf(out[hull], "\n");
 	if (g_viewsurface)
 	{
 		static bool side = false;
@@ -544,31 +543,41 @@ void WriteDetailBrush (int hull, const bface_t *faces)
 	if (t_brushoutput)
 	{
 		std::string &s = t_brushoutput->detail[hull];
-		s += "0\n";
+		int32_t binfo = 0;
+		s.append((const char*)&binfo, sizeof(binfo));
 		for (const bface_t *f = faces; f; f = f->next)
 		{
 			Winding *w = f->w;
-			AppendF (s, "%i %u\n", f->planenum, w->m_NumPoints);
+			int32_t shdr[2] = { f->planenum, (int32_t)w->m_NumPoints };
+			s.append((const char*)shdr, sizeof(shdr));
 			for (int i = 0; i < (int)w->m_NumPoints; i++)
 			{
-				AppendF (s, "%5.8f %5.8f %5.8f\n", w->m_Points[i][0], w->m_Points[i][1], w->m_Points[i][2]);
+				double pt[3] = { (double)w->m_Points[i][0], (double)w->m_Points[i][1], (double)w->m_Points[i][2] };
+				s.append((const char*)pt, sizeof(pt));
 			}
 		}
-		s += "-1 -1\n";
+		int32_t send[2] = { -1, -1 };
+		s.append((const char*)send, sizeof(send));
 		return;
 	}
 	ThreadLock ();
-	fprintf (out_detailbrush[hull], "0\n");
-	for (const bface_t *f = faces; f; f = f->next)
 	{
-		Winding *w = f->w;
-		fprintf (out_detailbrush[hull], "%i %u\n", f->planenum, w->m_NumPoints);
-		for (int i = 0; i < (int)w->m_NumPoints; i++)
+		int32_t binfo = 0;
+		fwrite(&binfo, sizeof(binfo), 1, out_detailbrush[hull]);
+		for (const bface_t *f = faces; f; f = f->next)
 		{
-			fprintf (out_detailbrush[hull], "%5.8f %5.8f %5.8f\n", w->m_Points[i][0], w->m_Points[i][1], w->m_Points[i][2]);
+			Winding *w = f->w;
+			int32_t shdr[2] = { f->planenum, (int32_t)w->m_NumPoints };
+			fwrite(shdr, sizeof(shdr), 1, out_detailbrush[hull]);
+			for (int i = 0; i < (int)w->m_NumPoints; i++)
+			{
+				double pt[3] = { (double)w->m_Points[i][0], (double)w->m_Points[i][1], (double)w->m_Points[i][2] };
+				fwrite(pt, sizeof(pt), 1, out_detailbrush[hull]);
+			}
 		}
+		int32_t send[2] = { -1, -1 };
+		fwrite(send, sizeof(send), 1, out_detailbrush[hull]);
 	}
-	fprintf (out_detailbrush[hull], "-1 -1\n");
 	ThreadUnlock ();
 }
 
@@ -1745,8 +1754,12 @@ static void     ProcessModels()
         // write end of model marker
         for (j = 0; j < NUM_HULLS; j++)
         {
-			fprintf (out[j], "-1 -1 -1 -1 -1\n");
-			fprintf (out_detailbrush[j], "-1\n");
+			{
+				int32_t end_p[5] = { -1, -1, -1, -1, -1 };
+				int32_t end_b = -1;
+				fwrite(end_p, sizeof(end_p), 1, out[j]);
+				fwrite(&end_b, sizeof(end_b), 1, out_detailbrush[j]);
+			}
         }
     }
 }
@@ -2620,14 +2633,18 @@ int             main(const int argc_input, char** argv_input)
 
         safe_snprintf(hull_name, _MAX_PATH, "%s.p%i", g_Mapname, i);
 
-        out[i] = fopen(hull_name, "w");
+        out[i] = fopen(hull_name, "wb");
 
         if (!out[i]) 
 			Error("Couldn't open %s", hull_name);
+        setvbuf(out[i], NULL, _IOFBF, 262144);
+        fwrite("PBIN", 1, 4, out[i]);
 		safe_snprintf(hull_name, _MAX_PATH, "%s.b%i", g_Mapname, i);
-		out_detailbrush[i] = fopen(hull_name, "w");
+		out_detailbrush[i] = fopen(hull_name, "wb");
 		if (!out_detailbrush[i])
 			Error("Couldn't open %s", hull_name);
+        setvbuf(out_detailbrush[i], NULL, _IOFBF, 262144);
+        fwrite("BBIN", 1, 4, out_detailbrush[i]);
 		if (g_viewsurface)
 		{
 			safe_snprintf (hull_name, _MAX_PATH, "%s_surface%i.pts", g_Mapname, i);

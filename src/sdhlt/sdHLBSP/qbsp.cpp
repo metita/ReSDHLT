@@ -44,6 +44,8 @@ vec3_t          g_hull_size[NUM_HULLS][2] =
 };
 static FILE*    polyfiles[NUM_HULLS];
 static FILE*    brushfiles[NUM_HULLS];
+static bool     polyfiles_bin[NUM_HULLS];
+static bool     brushfiles_bin[NUM_HULLS];
 int             g_hullnum = 0;
 
 static face_t*  validfaces[MAX_INTERNAL_MAP_PLANES];
@@ -388,43 +390,38 @@ static void     SplitFaceTmp(face_t* in, const dplane_t* const split, face_t** f
     {
         Error("SplitFace: numpoints > MAXEDGES");
     }
+	auto removeColinearInPlace = [](vec3_t* pts, int& numpts) {
+		vec3_t v1, v2;
+		for (int k = 0; k < numpts; k++)
+		{
+			const vec_t* pa = pts[(k + numpts - 1) % numpts];
+			const vec_t* pb = pts[k];
+			const vec_t* pc = pts[(k + 1) % numpts];
+			VectorSubtract(pb, pa, v1);
+			VectorSubtract(pc, pb, v2);
+			const vec_t d12 = DotProduct(v1, v2);
+			const vec_t d11 = DotProduct(v1, v1);
+			const vec_t d22 = DotProduct(v2, v2);
+			if (d12 * d12 >= d11 * d22 - ON_EPSILON * ON_EPSILON * (d11 + d22 + ON_EPSILON * ON_EPSILON))
+			{
+				numpts--;
+				for (int m = k; m < numpts; m++)
+				{
+					VectorCopy(pts[m + 1], pts[m]);
+				}
+				k = -1;
+			}
+		}
+	};
+	removeColinearInPlace(newf->pts, newf->numpoints);
+	if (newf->numpoints == 0)
 	{
-		Winding *wd = new Winding (newf->numpoints);
-		int x;
-		for (x = 0; x < newf->numpoints; x++)
-		{
-			VectorCopy (newf->pts[x], wd->m_Points[x]);
-		}
-		wd->RemoveColinearPoints ();
-		newf->numpoints = wd->m_NumPoints;
-		for (x = 0; x < newf->numpoints; x++)
-		{
-			VectorCopy (wd->m_Points[x], newf->pts[x]);
-		}
-		delete wd;
-		if (newf->numpoints == 0)
-		{
-			*back = NULL;
-		}
+		*back = NULL;
 	}
+	removeColinearInPlace(new2->pts, new2->numpoints);
+	if (new2->numpoints == 0)
 	{
-		Winding *wd = new Winding (new2->numpoints);
-		int x;
-		for (x = 0; x < new2->numpoints; x++)
-		{
-			VectorCopy (new2->pts[x], wd->m_Points[x]);
-		}
-		wd->RemoveColinearPoints ();
-		new2->numpoints = wd->m_NumPoints;
-		for (x = 0; x < new2->numpoints; x++)
-		{
-			VectorCopy (wd->m_Points[x], new2->pts[x]);
-		}
-		delete wd;
-		if (new2->numpoints == 0)
-		{
-			*front = NULL;
-		}
+		*front = NULL;
 	}
 }
 
@@ -969,25 +966,45 @@ static surfchain_t* ReadSurfs(FILE* file)
     int             line = 0;
 	double			inaccuracy, inaccuracy_count = 0.0, inaccuracy_total = 0.0, inaccuracy_max = 0.0;
 
+    bool is_bin = false;
+    for (int h = 0; h < NUM_HULLS; h++)
+        if (file == polyfiles[h]) is_bin = polyfiles_bin[h];
+
     // read in the polygons
     while (1)
     {
 		if (file == polyfiles[2] && g_nohull2)
 			break;
         line++;
-        r = fscanf(file, "%i %i %i %i %i\n", &detaillevel, &planenum, &texinfo, &contents, &numpoints);
-        if (r == 0 || r == -1)
+        if (is_bin)
         {
-            return NULL;
+            int32_t hdr[5];
+            if (fread(hdr, sizeof(hdr), 1, file) != 1)
+                return NULL;
+            detaillevel = hdr[0];
+            planenum = hdr[1];
+            texinfo = hdr[2];
+            contents = hdr[3];
+            numpoints = hdr[4];
+            if (planenum == -1)
+                break;
         }
-        if (planenum == -1)                                // end of model
+        else
         {
-			Developer (DEVELOPER_LEVEL_MEGASPAM, "inaccuracy: average %.8f max %.8f\n", inaccuracy_total / inaccuracy_count, inaccuracy_max);
-            break;
-        }
-		if (r != 5)
-        {
-            Error("ReadSurfs (line %i): scanf failure", line);
+            r = fscanf(file, "%i %i %i %i %i\n", &detaillevel, &planenum, &texinfo, &contents, &numpoints);
+            if (r == 0 || r == -1)
+            {
+                return NULL;
+            }
+            if (planenum == -1)                                // end of model
+            {
+                Developer (DEVELOPER_LEVEL_MEGASPAM, "inaccuracy: average %.8f max %.8f\n", inaccuracy_total / inaccuracy_count, inaccuracy_max);
+                break;
+            }
+            if (r != 5)
+            {
+                Error("ReadSurfs (line %i): scanf failure", line);
+            }
         }
         if (numpoints > MAXPOINTS)
         {
@@ -1009,18 +1026,23 @@ static surfchain_t* ReadSurfs(FILE* file)
         if (!strcasecmp(GetTextureByNumber(texinfo), "skip"))
         {
             Verbose("ReadSurfs (line %i): skipping a surface", line);
-
-            for (i = 0; i < numpoints; i++)
+            if (is_bin)
             {
-                line++;
-                //Verbose("skipping line %d", line);
-                r = fscanf(file, "%lf %lf %lf\n", &v[0], &v[1], &v[2]);
-                if (r != 3)
-                {
-                    Error("::ReadSurfs (face_skip), fscanf of points failed at line %i", line);
-                }
+                fseek(file, numpoints * 3 * (long)sizeof(double), SEEK_CUR);
             }
-            fscanf(file, "\n");
+            else
+            {
+                for (i = 0; i < numpoints; i++)
+                {
+                    line++;
+                    r = fscanf(file, "%lf %lf %lf\n", &v[0], &v[1], &v[2]);
+                    if (r != 3)
+                    {
+                        Error("::ReadSurfs (face_skip), fscanf of points failed at line %i", line);
+                    }
+                }
+                fscanf(file, "\n");
+            }
             continue;
         }
 
@@ -1035,25 +1057,38 @@ static surfchain_t* ReadSurfs(FILE* file)
 
         SetFaceType(f);
 
-        for (i = 0; i < f->numpoints; i++)
+        if (is_bin)
         {
-            line++;
-            r = fscanf(file, "%lf %lf %lf\n", &v[0], &v[1], &v[2]);
-            if (r != 3)
+            double pts_buf[MAXPOINTS][3];
+            if (fread(pts_buf, sizeof(double) * 3, f->numpoints, file) != (size_t)f->numpoints)
+                Error("::ReadSurfs (bin), fread of points failed");
+            for (i = 0; i < f->numpoints; i++)
             {
-                Error("::ReadSurfs (face_normal), fscanf of points failed at line %i", line);
+                VectorCopy(pts_buf[i], f->pts[i]);
             }
-            VectorCopy(v, f->pts[i]);
-			 if (DEVELOPER_LEVEL_MEGASPAM <= g_developer)
-			 {
-				const dplane_t *plane = &g_dplanes[f->planenum];
-				inaccuracy = fabs (DotProduct (f->pts[i], plane->normal) - plane->dist);
-				inaccuracy_count++;
-				inaccuracy_total += inaccuracy;
-				inaccuracy_max = qmax (inaccuracy, inaccuracy_max);
-			}
         }
-        fscanf(file, "\n");
+        else
+        {
+            for (i = 0; i < f->numpoints; i++)
+            {
+                line++;
+                r = fscanf(file, "%lf %lf %lf\n", &v[0], &v[1], &v[2]);
+                if (r != 3)
+                {
+                    Error("::ReadSurfs (face_normal), fscanf of points failed at line %i", line);
+                }
+                VectorCopy(v, f->pts[i]);
+                 if (DEVELOPER_LEVEL_MEGASPAM <= g_developer)
+                 {
+                    const dplane_t *plane = &g_dplanes[f->planenum];
+                    inaccuracy = fabs (DotProduct (f->pts[i], plane->normal) - plane->dist);
+                    inaccuracy_count++;
+                    inaccuracy_total += inaccuracy;
+                    inaccuracy_max = qmax (inaccuracy, inaccuracy_max);
+                }
+            }
+            fscanf(file, "\n");
+        }
     }
 
     return SurflistFromValidFaces();
@@ -1061,22 +1096,35 @@ static surfchain_t* ReadSurfs(FILE* file)
 static brush_t *ReadBrushes (FILE *file)
 {
 	brush_t *brushes = NULL;
+	bool is_bin = false;
+	for (int h = 0; h < NUM_HULLS; h++)
+		if (file == brushfiles[h]) is_bin = brushfiles_bin[h];
 	while (1)
 	{
 		if (file == brushfiles[2] && g_nohull2)
 			break;
 		int r;
 		int brushinfo;
-		r = fscanf (file, "%i\n", &brushinfo);
-		if (r == 0 || r == -1)
+		if (is_bin)
 		{
-			if (brushes == NULL)
-			{
-				Error ("ReadBrushes: no more models");
-			}
-			else
-			{
+			int32_t bi;
+			if (fread(&bi, sizeof(bi), 1, file) != 1)
 				Error ("ReadBrushes: file end");
+			brushinfo = bi;
+		}
+		else
+		{
+			r = fscanf (file, "%i\n", &brushinfo);
+			if (r == 0 || r == -1)
+			{
+				if (brushes == NULL)
+				{
+					Error ("ReadBrushes: no more models");
+				}
+				else
+				{
+					Error ("ReadBrushes: file end");
+				}
 			}
 		}
 		if (brushinfo == -1)
@@ -1093,10 +1141,21 @@ static brush_t *ReadBrushes (FILE *file)
 		{
 			int planenum;
 			int numpoints;
-			r = fscanf (file, "%i %u\n", &planenum, &numpoints);
-			if (r != 2)
+			if (is_bin)
 			{
-				Error ("ReadBrushes: get side failed");
+				int32_t shdr[2];
+				if (fread(shdr, sizeof(shdr), 1, file) != 1)
+					Error ("ReadBrushes: get side failed");
+				planenum = shdr[0];
+				numpoints = shdr[1];
+			}
+			else
+			{
+				r = fscanf (file, "%i %u\n", &planenum, &numpoints);
+				if (r != 2)
+				{
+					Error ("ReadBrushes: get side failed");
+				}
 			}
 			if (planenum == -1)
 			{
@@ -1107,15 +1166,28 @@ static brush_t *ReadBrushes (FILE *file)
 			s->plane = g_dplanes[planenum ^ 1];
 			s->w = new Winding (numpoints);
 			int x;
-			for (x = 0; x < numpoints; x++)
+			if (is_bin)
 			{
-				double v[3];
-				r = fscanf (file, "%lf %lf %lf\n", &v[0], &v[1], &v[2]);
-				if (r != 3)
+				for (x = 0; x < numpoints; x++)
 				{
-					Error ("ReadBrushes: get point failed");
+					double v[3];
+					if (fread(v, sizeof(v), 1, file) != 1)
+						Error ("ReadBrushes: get point failed");
+					VectorCopy (v, s->w->m_Points[numpoints - 1 - x]);
 				}
-				VectorCopy (v, s->w->m_Points[numpoints - 1 - x]);
+			}
+			else
+			{
+				for (x = 0; x < numpoints; x++)
+				{
+					double v[3];
+					r = fscanf (file, "%lf %lf %lf\n", &v[0], &v[1], &v[2]);
+					if (r != 3)
+					{
+						Error ("ReadBrushes: get point failed");
+					}
+					VectorCopy (v, s->w->m_Points[numpoints - 1 - x]);
+				}
 			}
 			s->next = NULL;
 			*psn = s;
@@ -1512,14 +1584,36 @@ static void     ProcessFile(const char* const filename)
     {
                    //mapname.p[0-3]
 		sprintf(name, "%s.p%i", filename, i);
-        polyfiles[i] = fopen(name, "r");
+        polyfiles[i] = fopen(name, "rb");
 
         if (!polyfiles[i])
             Error("Can't open %s", name);
+        setvbuf(polyfiles[i], NULL, _IOFBF, 262144);
+        {
+            char magic[4] = {0};
+            if (fread(magic, 1, 4, polyfiles[i]) == 4 && memcmp(magic, "PBIN", 4) == 0)
+                polyfiles_bin[i] = true;
+            else
+            {
+                polyfiles_bin[i] = false;
+                fseek(polyfiles[i], 0, SEEK_SET);
+            }
+        }
 		sprintf(name, "%s.b%i", filename, i);
-		brushfiles[i] = fopen(name, "r");
+		brushfiles[i] = fopen(name, "rb");
 		if (!brushfiles[i])
 			Error("Can't open %s", name);
+        setvbuf(brushfiles[i], NULL, _IOFBF, 262144);
+        {
+            char magic[4] = {0};
+            if (fread(magic, 1, 4, brushfiles[i]) == 4 && memcmp(magic, "BBIN", 4) == 0)
+                brushfiles_bin[i] = true;
+            else
+            {
+                brushfiles_bin[i] = false;
+                fseek(brushfiles[i], 0, SEEK_SET);
+            }
+        }
     }
 	{
 		FILE			*f;
