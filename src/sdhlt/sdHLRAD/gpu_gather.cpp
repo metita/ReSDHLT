@@ -1174,7 +1174,7 @@ bool GpuBuildFacelights ()
 
     // The device works on one chunk while the CPU collects the next and then
     // finishes the previous, so neither side waits on the other for long.
-    const bool use_adaptive = (g_extraadapt > 0.0f && g_extra && !g_ao_enable && !g_drawnudge);
+    const bool use_adaptive = (g_extraadapt > 0.0f && g_extra && (!g_ao_enable || g_ao_all) && !g_drawnudge);
     if (use_adaptive)
     {
         while (base < g_numfaces)
@@ -1202,6 +1202,8 @@ bool GpuBuildFacelights ()
                 g_data->face_first[f] = (int)cur->items.size ();
                 cur->items.insert (cur->items.end (),
                                    g_data->face_items[f].begin (), g_data->face_items[f].end ());
+                cur->item_miptex.insert (cur->item_miptex.end (),
+                                         g_data->face_miptex[f].begin (), g_data->face_miptex[f].end ());
                 if (cur->live[i])
                 {
                     cur->bytes += RadGpuFaceStateBytes (&cur->state[(size_t)i * statesize]);
@@ -1230,6 +1232,12 @@ bool GpuBuildFacelights ()
             double t2 = I_FloatTime ();
             ResolveNearPairs (*cur);
             t_near += I_FloatTime () - t2;
+            double ts1 = I_FloatTime ();
+            totalstudio += ResolveStudioItems (*cur);
+            t_studio += I_FloatTime () - ts1;
+            double tao1 = I_FloatTime ();
+            ComputeChunkAO (*cur, ao_gpu_active);
+            t_ao += I_FloatTime () - tao1;
 
             // Pass 2: apply base results, compute refine mask, collect ONLY edge/penumbra points
             g_data->pvs_rows.clear ();
@@ -1244,12 +1252,16 @@ bool GpuBuildFacelights ()
             g_apply_chunk = NULL;
 
             cur->items.clear ();
+            cur->item_miptex.clear ();
+            cur->ao_alphas.clear ();
             for (int i = 0; i < cur->count; i++)
             {
                 const int f = cur->base + i;
                 g_data->face_first[f] = (int)cur->items.size ();
                 cur->items.insert (cur->items.end (),
                                    g_data->face_items[f].begin (), g_data->face_items[f].end ());
+                cur->item_miptex.insert (cur->item_miptex.end (),
+                                         g_data->face_miptex[f].begin (), g_data->face_miptex[f].end ());
             }
             cur->results.resize (cur->items.size ());
             cur->pvs_rows.swap (g_data->pvs_rows);
@@ -1264,6 +1276,12 @@ bool GpuBuildFacelights ()
             double t4 = I_FloatTime ();
             ResolveNearPairs (*cur);
             t_near += I_FloatTime () - t4;
+            double ts2 = I_FloatTime ();
+            totalstudio += ResolveStudioItems (*cur);
+            t_studio += I_FloatTime () - ts2;
+            double tao2 = I_FloatTime ();
+            ComputeChunkAO (*cur, ao_gpu_active);
+            t_ao += I_FloatTime () - tao2;
 
             // Pass 3: apply refined results and finish faces
             g_active_chunk = cur.get ();
@@ -1278,6 +1296,7 @@ bool GpuBuildFacelights ()
             for (int i = 0; i < cur->count; i++)
             {
                 std::vector< rad::gpu::work_item_gpu > ().swap (g_data->face_items[cur->base + i]);
+                std::vector< int > ().swap (g_data->face_miptex[cur->base + i]);
             }
         }
         g_active_chunk = NULL;

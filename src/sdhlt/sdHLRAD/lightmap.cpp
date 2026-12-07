@@ -4412,6 +4412,7 @@ static void BuildAdaptiveRefineMask (const lightinfo_t *l, unsigned char *lmflag
 	const int nu = l->texsize[0];
 	const int nv = l->texsize[1];
 	const float thresh = g_extraadapt;
+	const bool check_ao = (g_ao_enable && g_ao_all && l->lmcache_ao != NULL);
 
 	for (int i = 0; i < w * h; i++)
 	{
@@ -4429,25 +4430,29 @@ static void BuildAdaptiveRefineMask (const lightinfo_t *l, unsigned char *lmflag
 			if (!hot && u < nu)
 			{
 				const int r = (v * d + off) * w + ((u + 1) * d + off);
-				if (!AdaptiveSamplesClose (l->lmcache[c], l->lmcache[r], styles, thresh))
+				if (!AdaptiveSamplesClose (l->lmcache[c], l->lmcache[r], styles, thresh)
+					|| (check_ao && fabs (l->lmcache_ao[c] - l->lmcache_ao[r]) > 0.05))
 					hot = true;
 			}
 			if (!hot && u > 0)
 			{
 				const int lf = (v * d + off) * w + ((u - 1) * d + off);
-				if (!AdaptiveSamplesClose (l->lmcache[c], l->lmcache[lf], styles, thresh))
+				if (!AdaptiveSamplesClose (l->lmcache[c], l->lmcache[lf], styles, thresh)
+					|| (check_ao && fabs (l->lmcache_ao[c] - l->lmcache_ao[lf]) > 0.05))
 					hot = true;
 			}
 			if (!hot && v < nv)
 			{
 				const int dn = ((v + 1) * d + off) * w + (u * d + off);
-				if (!AdaptiveSamplesClose (l->lmcache[c], l->lmcache[dn], styles, thresh))
+				if (!AdaptiveSamplesClose (l->lmcache[c], l->lmcache[dn], styles, thresh)
+					|| (check_ao && fabs (l->lmcache_ao[c] - l->lmcache_ao[dn]) > 0.05))
 					hot = true;
 			}
 			if (!hot && v > 0)
 			{
 				const int up = ((v - 1) * d + off) * w + (u * d + off);
-				if (!AdaptiveSamplesClose (l->lmcache[c], l->lmcache[up], styles, thresh))
+				if (!AdaptiveSamplesClose (l->lmcache[c], l->lmcache[up], styles, thresh)
+					|| (check_ao && fabs (l->lmcache_ao[c] - l->lmcache_ao[up]) > 0.05))
 					hot = true;
 			}
 			base_hot[(size_t)v * (nu + 1) + u] = hot ? 1 : 0;
@@ -4575,6 +4580,13 @@ static void FillAdaptiveInterpolated (lightinfo_t *l, const unsigned char *lmfla
 						+ w11 * l->lmcache[c11][s][c];
 				}
 			}
+			if (g_ao_enable && g_ao_all && l->lmcache_ao != NULL)
+			{
+				l->lmcache_ao[idx] = w00 * l->lmcache_ao[c00]
+					+ w10 * l->lmcache_ao[c10]
+					+ w01 * l->lmcache_ao[c01]
+					+ w11 * l->lmcache_ao[c11];
+			}
 		}
 	}
 }
@@ -4591,6 +4603,7 @@ static vec_t AmbientOcclusionAlpha (const vec3_t spot, const vec3_t pointnormal)
 	// 2-stage hierarchical AO: probe coarse level first (~9 hemisphere rays).
 	// Open-space luxels with 0 hits return 0.0 immediately instead of tracing 129+ rays.
 	const int eval_level = qmin (g_ao_level, 2);
+	const bool check_opaque = (g_opaque_face_count != 0) || StudioSphereNearAny (spot, g_ao_scale);
 	if (eval_level > 1)
 	{
 		const vec3_t *pnormals = g_skynormals[1];
@@ -4609,7 +4622,7 @@ static vec_t AmbientOcclusionAlpha (const vec3_t spot, const vec3_t pointnormal)
 				any_hit = true;
 				break;
 			}
-			if (g_opaque_face_count > 0)
+			if (check_opaque)
 			{
 				vec3_t transparency;
 				int opaquestyle;
@@ -4632,26 +4645,10 @@ static vec_t AmbientOcclusionAlpha (const vec3_t spot, const vec3_t pointnormal)
 	vec_t occluded = 0;
 	vec_t totalweight = 0;
 	int numaccepted = 0;
+	int acc_k[66];
+	vec_t acc_w[66];
 
-	// cosine weights first, so the low-weight skip and the saturation early-out
-	// know the real denominator
-	for (int k = 0; k < aonum; k++)
-	{
-		vec_t d = DotProduct (pointnormal, aonormals[k]);
-		if (d <= NORMAL_EPSILON)
-		{
-			continue;
-		}
-		totalweight += d * aoweights[k];
-		numaccepted++;
-	}
-	if (totalweight <= 0.0)
-	{
-		return 0.0;
-	}
-	const vec_t saturlimit = totalweight * (1.0 - AO_SATURATION_EPSILON);
-	const vec_t minweight = g_ao_minweight * totalweight / qmax (numaccepted, 1); // relative to the mean ray weight
-	const bool check_opaque = (g_opaque_face_count != 0) || StudioSphereNearAny (spot, g_ao_scale);
+	// Single-pass dot/weight collection on stack (aonum <= 66 for eval_level <= 2).
 	for (int k = 0; k < aonum; k++)
 	{
 		vec_t d = DotProduct (pointnormal, aonormals[k]);
@@ -4660,10 +4657,25 @@ static vec_t AmbientOcclusionAlpha (const vec3_t spot, const vec3_t pointnormal)
 			continue;
 		}
 		vec_t w = d * aoweights[k];
+		totalweight += w;
+		acc_k[numaccepted] = k;
+		acc_w[numaccepted] = w;
+		numaccepted++;
+	}
+	if (totalweight <= 0.0)
+	{
+		return 0.0;
+	}
+	const vec_t saturlimit = totalweight * (1.0 - AO_SATURATION_EPSILON);
+	const vec_t minweight = g_ao_minweight * totalweight / qmax (numaccepted, 1); // relative to the mean ray weight
+	for (int ai = 0; ai < numaccepted; ai++)
+	{
+		const vec_t w = acc_w[ai];
 		if (w < minweight)
 		{
 			continue;
 		}
+		const int k = acc_k[ai];
 		vec3_t dest;
 		VectorMA (spot, g_ao_scale, aonormals[k], dest);
 		bool hit = TestLine (spot, dest) == CONTENTS_SOLID;
@@ -4896,7 +4908,7 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 	byte pvs2[(MAX_MAP_LEAFS + 7) / 8];
 	int lastoffset2 = -2;
 	const int numpoints = l->lmcachewidth * l->lmcacheheight;
-	const bool adapt_eligible = (g_extraadapt > 0.0f && l->lmcache_density == 3 && !l->translucent_b && !g_ao_enable && !g_drawnudge);
+	const bool adapt_eligible = (g_extraadapt > 0.0f && l->lmcache_density == 3 && !l->translucent_b && (!g_ao_enable || g_ao_all) && !g_drawnudge);
 
 	facenum = l->surfnum;
 	// 2x2 coarse-to-fine adaptive lighting (+ sparse -extra refinement when density==3):
@@ -5246,7 +5258,7 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 	{
 		prep.resize (numpoints);
 	}
-	const bool cpu_adapt = (pass == LM_NORMAL && adapt_eligible);
+	const bool cpu_adapt = (pass == LM_NORMAL && g_extraadapt > 0.0f && adapt_eligible);
 	std::vector<unsigned char> cpu_adapt_flags;
 	if (cpu_adapt)
 	{
@@ -5410,6 +5422,7 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 	{
 		if (adapt_eligible && prep_store && *prep_store)
 		{
+			const bool apply_ao_all = (g_ao_enable && g_ao_all && !g_face_ao_skip[facenum] && l->lmcache_ao != NULL);
 			for (i = 0; i < numpoints; i++)
 			{
 				if (!IsAdaptiveBasePoint (l, i))
@@ -5417,6 +5430,18 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 				if ((lmflags[i] & 1) == 0)
 				{
 					GpuGatherApply (l->lmcache[i], styles);
+					if (apply_ao_all)
+					{
+						vec_t gpu_alpha = 0;
+						if (GpuGatherApplyAO (&gpu_alpha))
+						{
+							l->lmcache_ao[i] = gpu_alpha;
+						}
+					}
+				}
+				else if (apply_ao_all)
+				{
+					l->lmcache_ao[i] = 0;
 				}
 			}
 			BuildAdaptiveRefineMask (l, lmflags, styles);
@@ -5464,11 +5489,20 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 	{
 		if (adapt_eligible)
 		{
+			const bool apply_ao_all = (g_ao_enable && g_ao_all && !g_face_ao_skip[facenum] && l->lmcache_ao != NULL);
 			for (i = 0; i < numpoints; i++)
 			{
 				if (!(lmflags[i] & 8) || (lmflags[i] & 1))
 					continue;
 				GpuGatherApply (l->lmcache[i], styles);
+				if (apply_ao_all)
+				{
+					vec_t gpu_alpha = 0;
+					if (GpuGatherApplyAO (&gpu_alpha))
+					{
+						l->lmcache_ao[i] = gpu_alpha;
+					}
+				}
 			}
 		}
 		return;
@@ -6574,7 +6608,7 @@ void            RadGpuFaceEnd(int facenum, void *state)
 {
 	facebuild_t *fb = (facebuild_t *)state;
 	GpuGatherBeginFace (facenum);
-	const bool adaptive = (g_extraadapt > 0.0f && g_extra && !g_ao_enable && !g_drawnudge);
+	const bool adaptive = (g_extraadapt > 0.0f && g_extra && (!g_ao_enable || g_ao_all) && !g_drawnudge);
 	BuildFacelights_End (facenum, fb, adaptive? LM_APPLY_ADAPT_FINAL: LM_APPLY);
 }
 
