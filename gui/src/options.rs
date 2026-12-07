@@ -319,7 +319,7 @@ impl Default for Options {
             subdivide: 240,
             maxnodesize: 1024,
             leakonly: false,
-            lmoptimize: false,
+            lmoptimize: true,
             gridsubdivide: false,
             allleaks: false,
             notjunc: false,
@@ -360,12 +360,12 @@ impl Default for Options {
             ao: AoMode::Off,
             ao_scale: DEFAULT_AO_SCALE,
             ao_gain: DEFAULT_AO_GAIN,
-            ao_level: DEFAULT_AO_LEVEL,
+            ao_level: 2,
             ao_minweight: DEFAULT_AO_MINWEIGHT,
             ao_opacity: DEFAULT_AO_OPACITY,
             ao_color: [0, 0, 0],
             pcf: 1,
-            blurclamp: 0.0,
+            blurclamp: 1.0,
             rad_extra: String::new(),
 
             ui_scale: 1.0,
@@ -399,14 +399,14 @@ impl Preset {
                  juzgues el mapa con esto.",
             ),
             Preset::Recommended => tr(
-                "El que conviene usar casi siempre. Calidad completa con las mejoras \
-                 medidas de este fork ya aplicadas. Es también el default al abrir.",
+                "El mejor equilibrio entre calidad y velocidad. VIS completo, -extra, \
+                 -gpuauto (CPU/GPU automático), -lmoptimize y -blurclamp 1 sin sangrado \
+                 de luz. Es también el default al abrir.",
             ),
             Preset::Release => tr(
-                "Para la versión que publicas. Igual que Recomendado pero con el \
-                 muestreo de cielo al máximo (-skylevel 7). Cuesta ~1.65x más tiempo \
-                 en RAD por una diferencia que no se ve: solo tiene sentido si \
-                 necesitas reproducir exactamente la salida de SDHLT original.",
+                "Para la versión final que publicas. Suma oclusión ambiental en toda la \
+                 luz (-aoall -aolevel 2), sombras automáticas en modelos (-studioshadowall) \
+                 y -gridsubdivide.",
             ),
         }
     }
@@ -448,16 +448,23 @@ impl Preset {
 
         match self {
             Preset::Draft => {
+                o.lmoptimize = false;
+                o.gridsubdivide = false;
                 o.vis_quality = VisQuality::Fast;
                 o.extra_sampling = false;
                 o.rad_fast = true;
                 o.bounce = 1;
                 o.skylevel = 4;
+                o.ao = AoMode::Off;
+                o.blurclamp = 0.0;
                 o.chart = false;
             }
             Preset::Recommended => { /* defaults already are this */ }
             Preset::Release => {
-                o.skylevel = 7;
+                o.gridsubdivide = true;
+                o.ao = AoMode::All;
+                o.ao_level = 2;
+                o.studioshadowall = true;
             }
         }
     }
