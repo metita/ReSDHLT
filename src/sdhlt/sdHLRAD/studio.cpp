@@ -779,17 +779,28 @@ model_t *LoadStudioModel( const char *modelname, const vec3_t origin, const vec3
 
 	// the name, not the full path: it has to fit name[64]
 	model_t *m = &models[num_models];
+	memset( m, 0, sizeof( *m ));
 	safe_strncpy(m->name, modelname, sizeof(m->name));
 	FlipSlashes(m->name);
-	LoadFile(path, (char**)&m->extradata);
+	const int filelen = LoadFile(path, (char**)&m->extradata);
 
 	studiohdr_t *phdr = (studiohdr_t *)m->extradata;
+	if( !phdr || filelen < (int)sizeof( studiohdr_t ) || phdr->id != 0x54534449 || phdr->version != 10 || phdr->length < (int)sizeof( studiohdr_t ) || phdr->length > filelen )
+	{
+		Warning( "LoadStudioModel: invalid studio model %s, it casts no shadow", modelname );
+		if( m->extradata )
+		{
+			Free( m->extradata );
+			m->extradata = NULL;
+		}
+		return NULL;
+	}
 
 	// well the textures place in separate file (very stupid case)
 	if( phdr->numtextures == 0 )
 	{
 		char texpath[_MAX_PATH];
-		byte *texdata, *moddata;
+		byte *texdata = NULL, *moddata;
 		studiohdr_t *thdr, *newhdr;
 
 		// <name>T.mdl, next to the model
@@ -797,11 +808,27 @@ model_t *LoadStudioModel( const char *modelname, const vec3_t origin, const vec3
 		StripExtension(texpath);
 		safe_strncat(texpath, "T.mdl", sizeof(texpath));
 
-		LoadFile(texpath, (char**)&texdata);
+		if( !q_exists( texpath ))
+		{
+			Warning( "LoadStudioModel: missing external texture model %s for %s, it casts no shadow", texpath, modelname );
+			Free( m->extradata );
+			m->extradata = NULL;
+			return NULL;
+		}
+
+		const int texlen = LoadFile(texpath, (char**)&texdata);
 		moddata = (byte *)m->extradata;
 		phdr = (studiohdr_t *)moddata;
-
 		thdr = (studiohdr_t *)texdata;
+
+		if( !thdr || texlen < (int)sizeof( studiohdr_t ) || thdr->length < (int)sizeof( studiohdr_t ) || thdr->length > texlen || thdr->numtextures <= 0 )
+		{
+			Warning( "LoadStudioModel: invalid external texture model %s for %s, it casts no shadow", texpath, modelname );
+			Free( moddata );
+			if( texdata ) Free( texdata );
+			m->extradata = NULL;
+			return NULL;
+		}
 
 		// merge textures with main model buffer
 		m->extradata = malloc( phdr->length + thdr->length - sizeof( studiohdr_t ));	// we don't need two headers
@@ -824,24 +851,10 @@ model_t *LoadStudioModel( const char *modelname, const vec3_t origin, const vec3
 		{
 			mstudiotexture_t *ptexture = (mstudiotexture_t *)(((byte *)newhdr) + newhdr->textureindex);
 			ptexture[i].index += ( phdr->length - sizeof( studiohdr_t ));
-//			printf( "Texture %i [%s]\n", i, ptexture[i].name );
-			// now we can replace offsets with real pointers
-//			ptexture[i].pixels = (byte *)newhdr + ptexture[i].index;
 		}
 
 		free( moddata );
 		free( texdata );
-	}
-	else
-	{
-#if 0
-		for( int i = 0; i < phdr->numtextures; i++ )
-		{
-			mstudiotexture_t *ptexture = (mstudiotexture_t *)(((byte *)phdr) + phdr->textureindex);
-			// now we can replace offsets with real pointers
-			ptexture[i].pixels = (byte *)phdr + ptexture[i].index;
-		}
-#endif
 	}
 
 	VectorCopy( origin, m->origin );
@@ -853,7 +866,14 @@ model_t *LoadStudioModel( const char *modelname, const vec3_t origin, const vec3
 	m->body = body;
 	m->skin = skin;
 
-	m->mesh.StudioConstructMesh( m );
+	if( !m->mesh.StudioConstructMesh( m ))
+	{
+		Warning( "LoadStudioModel: couldn't build shadow mesh for %s, it casts no shadow", modelname );
+		m->mesh.FreeMesh();
+		Free( m->extradata );
+		memset( m, 0, sizeof( *m ));
+		return NULL;
+	}
 
 	num_models++;
 	return m;

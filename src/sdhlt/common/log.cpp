@@ -278,7 +278,10 @@ void            Safe_WriteLog(const char* const message)
     while (1)
     {
         if (!*c)
+        {
+            fflush(CompileLog);
             return; // end of string
+        }
 
         if (*c == '\n')
             fputc('\r', CompileLog);

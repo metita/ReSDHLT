@@ -13,6 +13,7 @@ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 GNU General Public License for more details.
 */
 
+#include <vector>
 #include "qrad.h"
 #include "meshdesc.h"
 #include "stringlib.h"
@@ -490,7 +491,9 @@ bool CMeshDesc :: StudioConstructMesh( model_t *pModel )
 	int i;
 	studiohdr_t *phdr = (studiohdr_t *)pModel->extradata;
 
-	if( !phdr || phdr->numbones < 1 )
+	if( !phdr || phdr->numbones < 1 || phdr->numbones > MAXSTUDIOBONES
+		|| phdr->numseq < 1 || phdr->numbodyparts < 1
+		|| phdr->numtextures < 1 || phdr->numskinref < 1 )
 	{
 		Developer( DEVELOPER_LEVEL_ERROR, "StudioConstructMesh: bad model header\n" );
 		return false;
@@ -536,46 +539,69 @@ bool CMeshDesc :: StudioConstructMesh( model_t *pModel )
 		// initialize bonematrix
 		QuaternionMatrix( q[i], pos[i], bonematrix );
 
-		if( pbone[i].parent == -1 ) 
+		if( pbone[i].parent == -1 || pbone[i].parent < 0 || pbone[i].parent >= i )
 			ConcatTransforms( transform, bonematrix, bonetransform[i] );
 		else ConcatTransforms( bonetransform[pbone[i].parent], bonematrix, bonetransform[i] );
 	}
 
 	// through all bodies to determine max vertices count
+	const int safe_body = (pModel->body >= 0) ? pModel->body : 0;
 	for( i = 0; i < phdr->numbodyparts; i++ )
 	{
 		mstudiobodyparts_t *pbodypart = (mstudiobodyparts_t *)((byte *)phdr + phdr->bodypartindex) + i;
+		if( pbodypart->base <= 0 || pbodypart->nummodels <= 0 )
+			continue;
 
-		int index = pModel->body / pbodypart->base;
+		int index = safe_body / pbodypart->base;
 		index = index % pbodypart->nummodels;
 
 		mstudiomodel_t *psubmodel = (mstudiomodel_t *)((byte *)phdr + pbodypart->modelindex) + index;
 		totalVertSize += psubmodel->numverts;
 	}
 
-	vec3_t *verts = (vec3_t *)malloc( sizeof( vec3_t ) * totalVertSize * 8 ); // allocate temporary vertices array
-	float *coords = (float *)malloc( sizeof( float ) * totalVertSize * 16 ); // allocate temporary texcoords array
-	mstudiotexture_t **textures = (mstudiotexture_t **)malloc( sizeof( mstudiotexture_t* ) * totalVertSize * 8 ); // lame way...
-	unsigned int *indices = (unsigned int *)malloc( sizeof( int ) * totalVertSize * 24 );
-	int numVerts = 0, numElems = 0, numTris = 0;
+	if( totalVertSize <= 0 )
+	{
+		Developer( DEVELOPER_LEVEL_ERROR, "StudioConstructMesh: empty model %s\n", pModel->name );
+		return false;
+	}
+
+	struct vec3_wrap_t { vec3_t v; };
+	std::vector<vec3_wrap_t> verts_vec;
+	std::vector<float> coords_vec;
+	std::vector<mstudiotexture_t *> textures_vec;
+	std::vector<unsigned int> indices_vec;
+	verts_vec.reserve( (size_t)totalVertSize * 4 );
+	coords_vec.reserve( (size_t)totalVertSize * 8 );
+	textures_vec.reserve( (size_t)totalVertSize * 4 );
+	indices_vec.reserve( (size_t)totalVertSize * 12 );
+	int numTris = 0;
 	mvert_t triangle[3];
 
 	for( int k = 0; k < phdr->numbodyparts; k++ )
 	{
 		mstudiobodyparts_t *pbodypart = (mstudiobodyparts_t *)((byte *)phdr + phdr->bodypartindex) + k;
+		if( pbodypart->base <= 0 || pbodypart->nummodels <= 0 )
+			continue;
 
-		int index = pModel->body / pbodypart->base;
+		int index = safe_body / pbodypart->base;
 		index = index % pbodypart->nummodels;
 		int m_skinnum = qmin( qmax( 0, pModel->skin ), MAXSTUDIOSKINS );
 
 		mstudiomodel_t *psubmodel = (mstudiomodel_t *)((byte *)phdr + pbodypart->modelindex) + index;
+		if( psubmodel->numverts <= 0 || psubmodel->nummesh <= 0 )
+			continue;
 		vec3_t *pstudioverts = (vec3_t *)((byte *)phdr + psubmodel->vertindex);
 		vec3_t *m_verts = (vec3_t *)malloc( sizeof( vec3_t ) * psubmodel->numverts );
 		byte *pvertbone = ((byte *)phdr + psubmodel->vertinfoindex);
 
 		// setup all the vertices
 		for( i = 0; i < psubmodel->numverts; i++ )
-			VectorTransform( pstudioverts[i], bonetransform[pvertbone[i]], m_verts[i] );
+		{
+			int boneidx = pvertbone[i];
+			if( boneidx < 0 || boneidx >= phdr->numbones )
+				boneidx = 0;
+			VectorTransform( pstudioverts[i], bonetransform[boneidx], m_verts[i] );
+		}
 
 		mstudiotexture_t *ptexture = (mstudiotexture_t *)((byte *)phdr + phdr->textureindex);
 		short *pskinref = (short *)((byte *)phdr + phdr->skinindex);
@@ -586,9 +612,11 @@ bool CMeshDesc :: StudioConstructMesh( model_t *pModel )
 		{
 			mstudiomesh_t *pmesh = (mstudiomesh_t *)((byte *)phdr + psubmodel->meshindex) + j;
 			short *ptricmds = (short *)((byte *)phdr + pmesh->triindex);
-			int flags = ptexture[pskinref[pmesh->skinref]].flags;
-			float s = 1.0f / (float)ptexture[pskinref[pmesh->skinref]].width;
-			float t = 1.0f / (float)ptexture[pskinref[pmesh->skinref]].height;
+			const int sref = (pmesh->skinref >= 0 && pmesh->skinref < phdr->numskinref) ? pmesh->skinref : 0;
+			const int texidx = (pskinref[sref] >= 0 && pskinref[sref] < phdr->numtextures) ? pskinref[sref] : 0;
+			int flags = ptexture[texidx].flags;
+			float s = (ptexture[texidx].width > 0) ? (1.0f / (float)ptexture[texidx].width) : 0.0f;
+			float t = (ptexture[texidx].height > 0) ? (1.0f / (float)ptexture[texidx].height) : 0.0f;
 
 			while( i = *( ptricmds++ ))
 			{
@@ -602,14 +630,20 @@ bool CMeshDesc :: StudioConstructMesh( model_t *pModel )
 				}
 				else tri_strip = true;
 
+				if( i < 3 )
+				{
+					ptricmds += i * 4;
+					continue;
+				}
 				numTris += (i - 2);
 
 				for( ; i > 0; i--, ptricmds += 4 )
 				{
+					const unsigned int curVert = (unsigned int)verts_vec.size();
 					// build in indices
 					if( vertexState++ < 3 )
 					{
-						indices[numElems++] = numVerts;
+						indices_vec.push_back( curVert );
 					}
 					else if( tri_strip )
 					{
@@ -617,51 +651,65 @@ bool CMeshDesc :: StudioConstructMesh( model_t *pModel )
 						if( vertexState & 1 )
 						{
 							// draw triangle [n-2 n-1 n]
-							indices[numElems++] = numVerts - 2;
-							indices[numElems++] = numVerts - 1;
-							indices[numElems++] = numVerts;
+							indices_vec.push_back( curVert - 2 );
+							indices_vec.push_back( curVert - 1 );
+							indices_vec.push_back( curVert );
 						}
 						else
 						{
 							// draw triangle [n-1 n-2 n]
-							indices[numElems++] = numVerts - 1;
-							indices[numElems++] = numVerts - 2;
-							indices[numElems++] = numVerts;
+							indices_vec.push_back( curVert - 1 );
+							indices_vec.push_back( curVert - 2 );
+							indices_vec.push_back( curVert );
 						}
 					}
 					else
 					{
 						// draw triangle fan [0 n-1 n]
-						indices[numElems++] = numVerts - ( vertexState - 1 );
-						indices[numElems++] = numVerts - 1;
-						indices[numElems++] = numVerts;
+						indices_vec.push_back( curVert - ( vertexState - 1 ));
+						indices_vec.push_back( curVert - 1 );
+						indices_vec.push_back( curVert );
 					}
 
-					VectorCopy( m_verts[ptricmds[0]], verts[numVerts] );
-					textures[numVerts] = &ptexture[pskinref[pmesh->skinref]];
+					const int vidx = (ptricmds[0] >= 0 && ptricmds[0] < psubmodel->numverts) ? ptricmds[0] : 0;
+					vec3_wrap_t vw;
+					VectorCopy( m_verts[vidx], vw.v );
+					verts_vec.push_back( vw );
+					textures_vec.push_back( &ptexture[texidx] );
 					if( flags & STUDIO_NF_CHROME )
 					{
 						// probably always equal 64 (see studiomdl.c for details)
-						coords[numVerts*2+0] = s;
-						coords[numVerts*2+1] = t;
+						coords_vec.push_back( s );
+						coords_vec.push_back( t );
 					}
 					else if( flags & STUDIO_NF_UV_COORDS )
 					{
-						coords[numVerts*2+0] = HalfToFloat( ptricmds[2] );
-						coords[numVerts*2+1] = HalfToFloat( ptricmds[3] );
+						coords_vec.push_back( HalfToFloat( ptricmds[2] ));
+						coords_vec.push_back( HalfToFloat( ptricmds[3] ));
 					}
 					else
 					{
-						coords[numVerts*2+0] = ptricmds[2] * s;
-						coords[numVerts*2+1] = ptricmds[3] * t;
+						coords_vec.push_back( ptricmds[2] * s );
+						coords_vec.push_back( ptricmds[3] * t );
 					}
-					numVerts++;
 				}
 			}
 		}
 
 		free( m_verts ); // don't keep this because different submodels may have difference count of vertices
 	}
+
+	const int numVerts = (int)verts_vec.size();
+	const int numElems = (int)indices_vec.size();
+	if( numTris <= 0 || numElems < 3 )
+	{
+		Developer( DEVELOPER_LEVEL_ERROR, "StudioConstructMesh: no triangles in %s\n", pModel->name );
+		return false;
+	}
+	vec3_t *verts = (vec3_t *)verts_vec.data();
+	float *coords = coords_vec.data();
+	mstudiotexture_t **textures = textures_vec.data();
+	unsigned int *indices = indices_vec.data();
 
 	if( numTris != ( numElems / 3 ))
 		Developer( DEVELOPER_LEVEL_ERROR, "StudioConstructMesh: mismatch triangle count (%i should be %i)\n", (numElems / 3), numTris );
@@ -764,11 +812,6 @@ bool CMeshDesc :: StudioConstructMesh( model_t *pModel )
 			AddMeshTrinagle( triangle, textures[indices[i]] );
 		}
 	}
-
-	free( verts );
-	free( coords );
-	free( indices );
-	free( textures );
 
 	if( !FinishMeshBuild( ))
 	{

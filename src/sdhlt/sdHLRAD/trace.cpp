@@ -1403,20 +1403,12 @@ static int BuildOpaqueBVH_r (std::vector<opaque_bvh_item_t> &items, int start, i
 		return node_idx;
 	}
 
-	const vec_t mid_val = (vec_t)0.5 * (cmins[axis] + cmaxs[axis]);
-	int mid = start;
-	for (int i = start; i < end; i++)
-	{
-		if (items[i].centroid[axis] < mid_val)
+	const int mid = start + (count >> 1);
+	std::nth_element (items.begin () + start, items.begin () + mid, items.begin () + end,
+		[axis](const opaque_bvh_item_t &a, const opaque_bvh_item_t &b)
 		{
-			std::swap (items[i], items[mid]);
-			mid++;
-		}
-	}
-	if (mid == start || mid == end)
-	{
-		mid = start + (count >> 1);
-	}
+			return a.centroid[axis] < b.centroid[axis];
+		});
 
 	const int left_idx  = BuildOpaqueBVH_r (items, start, mid);
 	const int right_idx = BuildOpaqueBVH_r (items, mid, end);

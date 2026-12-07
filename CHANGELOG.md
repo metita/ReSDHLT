@@ -4,6 +4,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.25.12] - 2026-12-07
+
+### Fixed
+- **RAD (`sdHLRAD` `-studioshadowall` crashes):** hardened `LoadStudioModel`
+  (`studio.cpp`) and `CMeshDesc::StudioConstructMesh` (`meshdesc.cpp`) against
+  corrupt/unusual `.mdl` files:
+  - Replaced fixed-size `malloc(totalVertSize * 8)` / `* 24` buffers with
+    dynamically grown `std::vector`s to eliminate heap buffer overflows on
+    models with heavy UV seams or triangle strips.
+  - Checked `q_exists(texpath)` and header bounds before loading external
+    `<name>T.mdl` texture models (warning and skipping the model instead of
+    aborting/crashing).
+  - Validated `IDST` header magic, version `10`, `numbones <= MAXSTUDIOBONES`,
+    `numseq`, `numbodyparts`, `numtextures`, `base > 0`, `body >= 0`, bone
+    parents, skin/texture/vertex indices, and cleaned up failed models instead
+    of incrementing `num_models`.
+- **RAD (`sdHLRAD` opaque BVH):** switched `BuildOpaqueBVH_r` to balanced
+  median splits (`std::nth_element`) so tree depth is guaranteed `<= ceil(log2(N))`
+  and traversal stack can never overflow.
+- **Logging (Windows):** `Safe_WriteLog` now calls `fflush(CompileLog)` after
+  each log write (matching Linux) so `.log` files never lose the last 4 KB if a
+  tool terminates abnormally.
+
 ## [0.25.11] - 2026-12-07
 
 ### Changed
