@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.25.6] - 2026-12-07
+
+### Added
+- **RAD (`sdHLRAD` GPU):** native GPU raytracing support for opaque brush
+  entities (`zhlt_lightflags 2`, `func_wall`/`func_detail`/`func_door`,
+  including `{` alpha-tested grates/fences) via the existing GPU BVH, plus
+  per-sample CPU fallback for tinted transparent glass (`zhlt_customshadow`)
+  and switchable-style opaque entities. Maps with opaque brush entities now run
+  on GPU instead of falling back to CPU with the opaque-entity warning.
+
 ## [0.25.5] - 2026-12-07
 
 ### Changed
