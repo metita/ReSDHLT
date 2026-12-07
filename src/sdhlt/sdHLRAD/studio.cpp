@@ -785,7 +785,7 @@ model_t *LoadStudioModel( const char *modelname, const vec3_t origin, const vec3
 	const int filelen = LoadFile(path, (char**)&m->extradata);
 
 	studiohdr_t *phdr = (studiohdr_t *)m->extradata;
-	if( !phdr || filelen < (int)sizeof( studiohdr_t ) || phdr->id != 0x54534449 || phdr->version != 10 || phdr->length < (int)sizeof( studiohdr_t ) || phdr->length > filelen )
+	if( !phdr || filelen < (int)sizeof( studiohdr_t ) || phdr->ident != 0x54534449 || phdr->version != 10 || phdr->length < (int)sizeof( studiohdr_t ) || phdr->length > filelen )
 	{
 		Warning( "LoadStudioModel: invalid studio model %s, it casts no shadow", modelname );
 		if( m->extradata )
