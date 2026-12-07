@@ -2988,6 +2988,16 @@ static const std::vector<directlight_t*>& GatherLightsForPVS(const byte* const p
                             if (plane_d < -margin)
                                 continue;
                         }
+                        if (l->type == emit_surface || (l->type == emit_spotlight && l->stopdot2 >= 0.0f))
+                        {
+                            float max_front = (l->normal[0] >= 0.0f ? t_face_cull_maxs[0] : t_face_cull_mins[0]) * l->normal[0]
+                                            + (l->normal[1] >= 0.0f ? t_face_cull_maxs[1] : t_face_cull_mins[1]) * l->normal[1]
+                                            + (l->normal[2] >= 0.0f ? t_face_cull_maxs[2] : t_face_cull_mins[2]) * l->normal[2]
+                                            - DotProduct(l->origin, l->normal);
+                            float min_front = (l->type == emit_surface) ? (float)MINIMUM_PATCH_DISTANCE : 0.0f;
+                            if (max_front <= min_front)
+                                continue;
+                        }
                         float dx = (l->origin[0] < t_face_cull_mins[0]) ? (t_face_cull_mins[0] - l->origin[0])
                                  : (l->origin[0] > t_face_cull_maxs[0]) ? (l->origin[0] - t_face_cull_maxs[0]) : 0.0f;
                         float dy = (l->origin[1] < t_face_cull_mins[1]) ? (t_face_cull_mins[1] - l->origin[1])
@@ -2995,12 +3005,25 @@ static const std::vector<directlight_t*>& GatherLightsForPVS(const byte* const p
                         float dz = (l->origin[2] < t_face_cull_mins[2]) ? (t_face_cull_mins[2] - l->origin[2])
                                  : (l->origin[2] > t_face_cull_maxs[2]) ? (l->origin[2] - t_face_cull_maxs[2]) : 0.0f;
                         float min_d2 = dx * dx + dy * dy + dz * dz;
-                        if (min_d2 > 1.0f && l->type != emit_surface)
+                        if (min_d2 > 1.0f)
                         {
-                            float max_i = VectorMaximum(l->intensity);
-                            float fade = (l->fade > 0.0f) ? l->fade : 1.0f;
-                            if (max_i / (fade * min_d2) < eff_skip * 0.5f)
-                                continue;
+                            if (l->type == emit_surface)
+                            {
+                                float er = l->patch_emitter_range * 2.0f;
+                                if (min_d2 > er * er)
+                                {
+                                    float max_i = VectorMaximum(l->intensity);
+                                    if (max_i / ((float)Q_PI * min_d2) < eff_skip * 0.5f)
+                                        continue;
+                                }
+                            }
+                            else
+                            {
+                                float max_i = VectorMaximum(l->intensity);
+                                float fade = (l->fade > 0.0f) ? l->fade : 1.0f;
+                                if (max_i / (fade * min_d2) < eff_skip * 0.5f)
+                                    continue;
+                            }
                         }
                     }
                     t_face_cull_lights.push_back(l);
