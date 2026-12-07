@@ -1268,146 +1268,56 @@ static void BakeTurbTexels (int facenum, const texinfo_t *tex, const radtexture_
 	}
 }
 
-void EmbedLightmapInTextures ()
+typedef struct
 {
-	if (!g_lightdatasize)
+	int facenum;
+	int originaltexinfonum;
+	int period;
+	int resolution;
+	char texname[16];
+	miptex_t *miptex;
+	int miptexsize;
+} embed_job_t;
+
+static embed_job_t *s_embed_jobs = NULL;
+static int s_embed_job_count = 0;
+
+static void EmbedLightmapFaceWorker (int jobidx)
+{
+	embed_job_t *job = &s_embed_jobs[jobidx];
+	const int i = job->facenum;
+	const dface_t *f = &g_dfaces[i];
+	entity_t *ent = g_face_entity[i];
+	const int originaltexinfonum = job->originaltexinfonum;
+	const texinfo_t *originaltexinfo = &g_texinfo[originaltexinfonum];
+	const char *texname = job->texname;
+	radtexture_t *tex = &g_textures[originaltexinfo->miptex];
+	const int resolution = job->resolution;
+	const int period = job->period;
+	int j, k, miplevel;
+
+	bool poweroftwo = DEFAULT_EMBEDLIGHTMAP_POWEROFTWO;
+	if (*ValueForKey (ent, "zhlt_embedlightmappoweroftwo"))
 	{
-		// hlrad hasn't run
-		return;
+		poweroftwo = IntForKey (ent, "zhlt_embedlightmappoweroftwo") != 0;
 	}
-	if (!g_texdatasize)
-	{
-		// texdata hasn't been initialized
-		return;
-	}
-	if (g_notextures)
-	{
-		// hlrad didn't load the wad files
-		return;
-	}
+	vec_t denominator = DEFAULT_EMBEDLIGHTMAP_DENOMINATOR;
+	vec_t gamma = DEFAULT_EMBEDLIGHTMAP_GAMMA;
 
-	int i, j, k;
-	int miplevel;
-	int count = 0;
-	int count_bytes = 0;
-	bool warnedname = false;
-	int shared = 0;
-	int shared_bytes = 0;
-	bool logged = false;
+	// calculate texture size and allocate memory for all miplevels
 
-	// The period multiple of each texinfo's water, the largest its faces need.
-	const int numtexinfo = g_numtexinfo;
-	int *turbperiod = (int *)calloc (qmax (numtexinfo, 1), sizeof (int));
-	hlassume (turbperiod != NULL, assume_NoMemory);
-	for (i = 0; i < g_numfaces; i++)
-	{
-		const dface_t *f = &g_dfaces[i];
-		entity_t *ent = g_face_entity[i];
-		char texname[16];
-		if (f->lightofs == -1 || f->texinfo < 0 || f->texinfo >= numtexinfo || ent == &g_entities[0]
-			|| !IntForKey (ent, "zhlt_embedlightmap")
-			|| !GetValidTextureName (g_texinfo[f->texinfo].miptex, texname)
-			|| !IsTurbTextureName (texname))
-		{
-			continue;
-		}
-		vec_t mins[2], maxs[2];
-		TurbFaceRange (i, &g_texinfo[f->texinfo], mins, maxs);
-		const int n = TurbPeriodMultiple (qmax (maxs[0] - mins[0], maxs[1] - mins[1]), EmbedLightmapResolution (ent));
-		turbperiod[f->texinfo] = qmax (turbperiod[f->texinfo], n);
-	}
+	int texturesize[2];
+	float (*texture)[5]; // red, green, blue and alpha channel; the last one is number of samples
+	byte (*texturemips[MIPLEVELS])[4]; // red, green, blue and alpha channel
+	int s, t;
+	int texmins[2];
+	int texmaxs[2];
+	int texsize[2]; // texturesize = (texsize + 1) * TEXTURE_STEP
+	int side[2];
 
-	for (i = 0; i < g_numfaces; i++)
-	{
-		dface_t *f = &g_dfaces[i];
-
-		if (f->lightofs == -1) // some faces don't have lightmap
-		{
-			continue;
-		}
-		if (f->texinfo < 0 || f->texinfo >= g_numtexinfo)
-		{
-			continue;
-		}
-		
-		entity_t *ent = g_face_entity[i];
-		int originaltexinfonum = f->texinfo;
-		texinfo_t *originaltexinfo = &g_texinfo[originaltexinfonum];
-		char texname[16];
-		if (!GetValidTextureName (originaltexinfo->miptex, texname))
-		{
-			continue;
-		}
-		radtexture_t *tex = &g_textures[originaltexinfo->miptex];
-
-		if (ent == &g_entities[0]) // world
-		{
-			continue;
-		}
-		if (!strncmp (texname, "sky", 3)
-			|| originaltexinfo->flags & TEX_SPECIAL) // skip special surfaces
-		{
-			continue;
-		}
-		if (!IntForKey (ent, "zhlt_embedlightmap"))
-		{
-			continue;
-		}
-		{
-			// A name the baked texture cannot carry over. Baking it would cost
-			// the surface something the mapper asked for, so the face keeps its
-			// original texture instead: it loses the baked lighting, which is
-			// the smaller loss and the visible one.
-			char prefixtest[8];
-			if (BakedTexturePrefix (texname, prefixtest) < 0)
-			{
-				if (!warnedname)
-				{
-					Warning ("zhlt_embedlightmap: '%s' is both a conveyor and a masked texture, and the baked name has no room for '{scroll'. Those faces keep their original texture and get no embedded lightmap.", texname);
-					warnedname = true;
-				}
-				continue;
-			}
-		}
-
-		if (!logged)
-		{
-			Log ("\n");
-			Log ("Embed Lightmap : ");
-			Developer (DEVELOPER_LEVEL_MESSAGE, "\n");
-			logged = true;
-		}
-
-		bool poweroftwo = DEFAULT_EMBEDLIGHTMAP_POWEROFTWO;
-		if (*ValueForKey (ent, "zhlt_embedlightmappoweroftwo"))
-		{
-			poweroftwo = IntForKey (ent, "zhlt_embedlightmappoweroftwo") != 0;
-		}
-		vec_t denominator = DEFAULT_EMBEDLIGHTMAP_DENOMINATOR;
-		vec_t gamma = DEFAULT_EMBEDLIGHTMAP_GAMMA;
-		const int resolution = EmbedLightmapResolution (ent);
-		// Texture units the baked water texture repeats over, 0 for anything else.
-		const int period = IsTurbTextureName (texname)? TURB_TEXTURE_PERIOD * qmax (turbperiod[originaltexinfonum], 1): 0;
-
-		// calculate texture size and allocate memory for all miplevels
-
-		int texturesize[2];
-		float (*texture)[5]; // red, green, blue and alpha channel; the last one is number of samples
-		byte (*texturemips[MIPLEVELS])[4]; // red, green, blue and alpha channel
-		int s, t;
-		int texmins[2];
-		int texmaxs[2];
-		int texsize[2]; // texturesize = (texsize + 1) * TEXTURE_STEP
-		int side[2];
-
-		GetFaceExtents (i, texmins, texmaxs);
-		texsize[0] = texmaxs[0] - texmins[0];
-		texsize[1] = texmaxs[1] - texmins[1];
-		if (texsize[0] < 0 || texsize[1] < 0 || texsize[0] > MAX_SURFACE_EXTENT || texsize[1] > MAX_SURFACE_EXTENT)
-		{
-			Warning ("skipped a face with bad surface extents @ (%4.3f %4.3f %4.3f)", g_face_centroids[i][0], g_face_centroids[i][1], g_face_centroids[i][2]);
-			continue;
-		}
+	GetFaceExtents (i, texmins, texmaxs);
+	texsize[0] = texmaxs[0] - texmins[0];
+	texsize[1] = texmaxs[1] - texmins[1];
 
 		for (k = 0; k < 2; k++)
 		{
@@ -1672,37 +1582,7 @@ void EmbedLightmapInTextures ()
 			free (samplepoints);
 		}
 
-		// emit a texinfo
-
-		hlassume (g_numtexinfo < MAX_MAP_TEXINFO, assume_MAX_MAP_TEXINFO);
-		f->texinfo = g_numtexinfo;
-		texinfo_t *info = &g_texinfo[g_numtexinfo];
-		g_numtexinfo++;
-
-		*info = g_texinfo[originaltexinfonum];
-		if (period)
-		{
-			// One repeat of the water texture now spans the whole period. The
-			// shift only places the lightmap, which the engine never builds for
-			// water, but it is scaled along so the surface extents stay in step.
-			for (k = 0; k < 2; k++)
-			{
-				VectorScale (info->vecs[k], (vec_t)TURB_TEXTURE_PERIOD / period, info->vecs[k]);
-				info->vecs[k][3] = info->vecs[k][3] * TURB_TEXTURE_PERIOD / period;
-			}
-		}
-		else if (resolution != 1)
-		{
-			// apply a scale and a shift over the original vectors
-			for (k = 0; k < 2; k++)
-			{
-				VectorScale (info->vecs[k], 1.0 / resolution, info->vecs[k]);
-				info->vecs[k][3] = info->vecs[k][3] / resolution + 0.5;
-			}
-		}
-		info->miptex = NewTextures_GetCurrentMiptexIndex ();
-
-		// emit a texture
+		// emit a texture (parallel worker builds miptex; texinfo/dedupe is emitted sequentially)
 
 		int miptexsize;
 		
@@ -1759,14 +1639,182 @@ void EmbedLightmapInTextures ()
 			Error ("EmbedLightmapInTextures: internal error");
 		}
 
+		job->miptex = miptex;
+		job->miptexsize = miptexsize;
+
+		CQ_FreeSearchTree (palettetree);
+
+		free (texture);
+		for (miplevel = 0; miplevel < MIPLEVELS; miplevel++)
+		{
+			free (texturemips[miplevel]);
+		}
+}
+
+void EmbedLightmapInTextures ()
+{
+	if (!g_lightdatasize)
+	{
+		// hlrad hasn't run
+		return;
+	}
+	if (!g_texdatasize)
+	{
+		// texdata hasn't been initialized
+		return;
+	}
+	if (g_notextures)
+	{
+		// hlrad didn't load the wad files
+		return;
+	}
+
+	int i, k;
+	int count = 0;
+	int count_bytes = 0;
+	bool warnedname = false;
+	int shared = 0;
+	int shared_bytes = 0;
+	bool logged = false;
+
+	// The period multiple of each texinfo's water, the largest its faces need.
+	const int numtexinfo = g_numtexinfo;
+	int *turbperiod = (int *)calloc (qmax (numtexinfo, 1), sizeof (int));
+	hlassume (turbperiod != NULL, assume_NoMemory);
+	for (i = 0; i < g_numfaces; i++)
+	{
+		const dface_t *f = &g_dfaces[i];
+		entity_t *ent = g_face_entity[i];
+		char texname[16];
+		if (f->lightofs == -1 || f->texinfo < 0 || f->texinfo >= numtexinfo || ent == &g_entities[0]
+			|| !IntForKey (ent, "zhlt_embedlightmap")
+			|| !GetValidTextureName (g_texinfo[f->texinfo].miptex, texname)
+			|| !IsTurbTextureName (texname))
+		{
+			continue;
+		}
+		vec_t mins[2], maxs[2];
+		TurbFaceRange (i, &g_texinfo[f->texinfo], mins, maxs);
+		const int n = TurbPeriodMultiple (qmax (maxs[0] - mins[0], maxs[1] - mins[1]), EmbedLightmapResolution (ent));
+		turbperiod[f->texinfo] = qmax (turbperiod[f->texinfo], n);
+	}
+
+	s_embed_jobs = (embed_job_t *)calloc (qmax (g_numfaces, 1), sizeof (embed_job_t));
+	hlassume (s_embed_jobs != NULL, assume_NoMemory);
+	s_embed_job_count = 0;
+
+	for (i = 0; i < g_numfaces; i++)
+	{
+		dface_t *f = &g_dfaces[i];
+		if (f->lightofs == -1 || f->texinfo < 0 || f->texinfo >= numtexinfo)
+			continue;
+
+		entity_t *ent = g_face_entity[i];
+		int originaltexinfonum = f->texinfo;
+		texinfo_t *originaltexinfo = &g_texinfo[originaltexinfonum];
+		char texname[16];
+		if (!GetValidTextureName (originaltexinfo->miptex, texname))
+			continue;
+
+		if (ent == &g_entities[0])
+			continue;
+		if (!strncmp (texname, "sky", 3) || (originaltexinfo->flags & TEX_SPECIAL))
+			continue;
+		if (!IntForKey (ent, "zhlt_embedlightmap"))
+			continue;
+
+		{
+			char prefixtest[8];
+			if (BakedTexturePrefix (texname, prefixtest) < 0)
+			{
+				if (!warnedname)
+				{
+					Warning ("zhlt_embedlightmap: '%s' is both a conveyor and a masked texture, and the baked name has no room for '{scroll'. Those faces keep their original texture and get no embedded lightmap.", texname);
+					warnedname = true;
+				}
+				continue;
+			}
+		}
+
+		if (!logged)
+		{
+			Log ("\n");
+			Log ("Embed Lightmap : ");
+			Developer (DEVELOPER_LEVEL_MESSAGE, "\n");
+			logged = true;
+		}
+
+		int texmins[2], texmaxs[2];
+		GetFaceExtents (i, texmins, texmaxs);
+		int tx0 = texmaxs[0] - texmins[0];
+		int tx1 = texmaxs[1] - texmins[1];
+		if (tx0 < 0 || tx1 < 0 || tx0 > MAX_SURFACE_EXTENT || tx1 > MAX_SURFACE_EXTENT)
+		{
+			Warning ("skipped a face with bad surface extents @ (%4.3f %4.3f %4.3f)", g_face_centroids[i][0], g_face_centroids[i][1], g_face_centroids[i][2]);
+			continue;
+		}
+
+		embed_job_t *job = &s_embed_jobs[s_embed_job_count++];
+		job->facenum = i;
+		job->originaltexinfonum = originaltexinfonum;
+		job->resolution = EmbedLightmapResolution (ent);
+		job->period = IsTurbTextureName (texname)? TURB_TEXTURE_PERIOD * qmax (turbperiod[originaltexinfonum], 1): 0;
+		memcpy (job->texname, texname, sizeof (job->texname));
+		job->miptex = NULL;
+		job->miptexsize = 0;
+	}
+
+	if (s_embed_job_count > 0)
+	{
+		RunThreadsOnIndividual (s_embed_job_count, false, EmbedLightmapFaceWorker);
+	}
+
+	char table[62];
+	for (k = 0; k < 62; k++)
+	{
+		table[k] = k >= 36? 'a' + (k - 36): k >= 10? 'A' + (k - 10): '0' + k; // same order as the ASCII table
+	}
+
+	for (int jobidx = 0; jobidx < s_embed_job_count; jobidx++)
+	{
+		embed_job_t *job = &s_embed_jobs[jobidx];
+		i = job->facenum;
+		dface_t *f = &g_dfaces[i];
+		const int originaltexinfonum = job->originaltexinfonum;
+		const int period = job->period;
+		const int resolution = job->resolution;
+		const char *texname = job->texname;
+		miptex_t *miptex = job->miptex;
+		const int miptexsize = job->miptexsize;
+
+		// emit a texinfo
+		hlassume (g_numtexinfo < MAX_MAP_TEXINFO, assume_MAX_MAP_TEXINFO);
+		f->texinfo = g_numtexinfo;
+		texinfo_t *info = &g_texinfo[g_numtexinfo];
+		g_numtexinfo++;
+
+		*info = g_texinfo[originaltexinfonum];
+		if (period)
+		{
+			for (k = 0; k < 2; k++)
+			{
+				VectorScale (info->vecs[k], (vec_t)TURB_TEXTURE_PERIOD / period, info->vecs[k]);
+				info->vecs[k][3] = info->vecs[k][3] * TURB_TEXTURE_PERIOD / period;
+			}
+		}
+		else if (resolution != 1)
+		{
+			for (k = 0; k < 2; k++)
+			{
+				VectorScale (info->vecs[k], 1.0 / resolution, info->vecs[k]);
+				info->vecs[k][3] = info->vecs[k][3] / resolution + 0.5;
+			}
+		}
+		info->miptex = NewTextures_GetCurrentMiptexIndex ();
+
 		if (originaltexinfonum < 0 || originaltexinfonum > 99999)
 		{
 			Error ("EmbedLightmapInTextures: internal error: texinfo out of range");
-		}
-		char table[62];
-		for (int k = 0; k < 62; k++)
-		{
-			table[k] = k >= 36? 'a' + (k - 36): k >= 10? 'A' + (k - 10): '0' + k; // same order as the ASCII table
 		}
 
 		char prefix[8];
@@ -1777,10 +1825,7 @@ void EmbedLightmapInTextures ()
 
 		if (prefixlen == 1)
 		{
-			// The layout every released version has written: one character of
-			// prefix, "_rad", the texinfo in five decimal digits, three
-			// characters of content hash and two of counter.
-			miptex->name[5] = '0' + (originaltexinfonum / 10000) % 10; // store the original texinfo
+			miptex->name[5] = '0' + (originaltexinfonum / 10000) % 10;
 			miptex->name[6] = '0' + (originaltexinfonum / 1000) % 10;
 			miptex->name[7] = '0' + (originaltexinfonum / 100) % 10;
 			miptex->name[8] = '0' + (originaltexinfonum / 10) % 10;
@@ -1794,14 +1839,6 @@ void EmbedLightmapInTextures ()
 		}
 		else
 		{
-			// "scroll" eats six of the fifteen characters, so the texinfo goes
-			// in base 62 (three characters hold 199,888, well past the 99,999
-			// ceiling above) and the counter alone provides uniqueness - it is
-			// a counter, so it cannot collide the way a hash could.
-			//
-			// The first texinfo character is always a letter. That is what lets
-			// the readers tell the two layouts apart: a digit after "_rad"
-			// means the classic one, a letter means this one.
 			const int p = prefixlen + 4;
 			miptex->name[p + 0] = table[(originaltexinfonum / 62 / 62) % 52 + 10];
 			miptex->name[p + 1] = table[(originaltexinfonum / 62) % 62];
@@ -1826,15 +1863,10 @@ void EmbedLightmapInTextures ()
 		Developer (DEVELOPER_LEVEL_MESSAGE, "Created texture '%s' for face (texture %s) at (%4.3f %4.3f %4.3f)\n", miptex->name, texname, g_face_centroids[i][0], g_face_centroids[i][1], g_face_centroids[i][2]);
 
 		free (miptex);
-
-		CQ_FreeSearchTree (palettetree);
-		
-		free (texture);
-		for (miplevel = 0; miplevel < MIPLEVELS; miplevel++)
-		{
-			free (texturemips[miplevel]);
-		}
 	}
+	free (s_embed_jobs);
+	s_embed_jobs = NULL;
+	s_embed_job_count = 0;
 	free (turbperiod);
 	NewTextures_Write (); // update texdata now
 
