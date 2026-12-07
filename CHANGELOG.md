@@ -4,6 +4,33 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.25.10] - 2026-12-07
+
+### Fixed
+- **RAD (`sdHLRAD` lighting correctness):** removed five lossy approximations
+  introduced in `v0.25.x` that caused severe lightmap banding, light leaks, and
+  missing shadows on complex maps (reported on `fh1.bsp`):
+  - Removed the 2×2 coarse-to-fine lightmap fast path in `CalcLightmap` (which
+    caused striped/checkerboard luxel artifacts, stale `lmcache` style bleed,
+    and skipped nudged-sample handling).
+  - Removed the coarse `probe_level = 2` sky shortcut in `GatherSampleLight`
+    (which silently downgraded `-skylevel 4..6` on partially occluded surfaces,
+    dropped skylight through narrow openings, and skipped studio-model shadows).
+  - Removed the 9-ray coarse AO probe and `qmin(g_ao_level, 2)` clamp in
+    `AmbientOcclusionAlpha` (which silently downgraded `-aolevel 3+` and missed
+    narrow occluders).
+  - Removed the unconditional `RunClusteredRadiosity` bypass and fast IDW
+    `AddPatchLights` bypass, restoring exact patch-to-patch radiosity,
+    Delaunay patch triangulation (`CreateTriangulations`), and exact winding
+    clipping in `AddSamplesToPatches`.
+  - Removed `t_face_cull` plane/bbox light culling and the forced default
+    `0.02` lightskip cutoff when `-lightskip` is `0`, and fixed direct-light
+    studio shadow testing when a map has studio models without opaque brush
+    entities (`g_opaque_face_count > 0 || num_models > 0`).
+  - Retains all lossless speedups (analytical Lambert `CalcSightArea`, 2D
+    half-space `FindFacePositions`, fast `BounceLight`, native GPU opaque brush
+    raytracing, and opt-in `-extraadapt`).
+
 ## [0.25.9] - 2026-12-07
 
 ### Changed
