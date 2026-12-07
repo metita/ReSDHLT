@@ -2964,7 +2964,7 @@ static const std::vector<directlight_t*>& GatherLightsForPVS(const byte* const p
         t_face_cull_pvs_face = t_face_cull_id;
         t_face_cull_pvs.assign(pvs, pvs + bytes);
         t_face_cull_lights.clear();
-        const float eff_skip = (g_lightskip > 0.0f) ? g_lightskip : 0.02f;
+        const float eff_skip = (g_lightskip > 0.0f) ? g_lightskip : 0.001f;
         for (int i = 0; i < 1 + visleafs; i++)
         {
             directlight_t* l = directlights[i];
@@ -4843,7 +4843,7 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 	// Evaluates even luxels (u%2==0 && v%2==0) first (~4x fewer GatherSampleLight calls),
 	// bilinearly interpolates smooth odd luxels, and refines discontinuities (shadow edges)
 	// at full 1x1 and (when -extra) 3x3 subsample resolution.
-	if (pass == LM_NORMAL && (l->lmcache_density == 3 || l->lmcache_density == 1) && !g_drawnudge && (!g_ao_enable || g_ao_all) && !l->translucent_b)
+	if (pass == LM_NORMAL && (l->lmcache_density == 3 || l->lmcache_density == 1) && !g_drawnudge && (!g_ao_enable || g_ao_all) && !l->translucent_b && !s_face_has_smooth[facenum])
 	{
 		const bool ao_all_face = g_ao_enable && g_ao_all && !g_face_ao_skip[facenum] && l->lmcache_ao != NULL;
 		const int dens = l->lmcache_density;
@@ -7252,6 +7252,8 @@ void AddPatchLights (int facenum)
 		}
 
 		// Include patches from nearby coplanar faces (same plane & side within 256u of face bbox)
+		// and, for Phong-smoothed faces (-smooth), also faces connected via smooth edges (1-2 hops)
+		// so curved surfaces (cylinders, arches, terrain) blend bounced light seamlessly.
 		if (np > 0)
 		{
 			const float pad = 256.0f;
@@ -7260,6 +7262,69 @@ void AddPatchLights (int facenum)
 			const unsigned short my_plane = f->planenum;
 			const short my_side = f->side;
 			const entity_t *my_ent = g_face_entity[facenum];
+
+			int smooth_faces[64];
+			int num_smooth_faces = 0;
+			auto add_smooth_face = [&](int fidx)
+			{
+				if (fidx == facenum || num_smooth_faces >= 64)
+					return;
+				for (int q = 0; q < num_smooth_faces; q++)
+					if (smooth_faces[q] == fidx)
+						return;
+				smooth_faces[num_smooth_faces++] = fidx;
+			};
+			if (s_face_has_smooth[facenum])
+			{
+				for (int ej = 0; ej < f->numedges; ej++)
+				{
+					const edgeshare_t *es = &g_edgeshare[abs(g_dsurfedges[f->firstedge + ej])];
+					if (!es->smooth)
+						continue;
+					for (int side = 0; side < 2; side++)
+					{
+						if (es->faces[side])
+						{
+							int nf = (int)(es->faces[side] - g_dfaces);
+							add_smooth_face(nf);
+						}
+					}
+				}
+				// 2nd hop along smooth edges for broader curvature blending
+				const int hop1_count = num_smooth_faces;
+				for (int h = 0; h < hop1_count; h++)
+				{
+					const dface_t *df1 = &g_dfaces[smooth_faces[h]];
+					for (int ej = 0; ej < df1->numedges; ej++)
+					{
+						const edgeshare_t *es = &g_edgeshare[abs(g_dsurfedges[df1->firstedge + ej])];
+						if (!es->smooth)
+							continue;
+						for (int side = 0; side < 2; side++)
+						{
+							if (es->faces[side])
+							{
+								int nf = (int)(es->faces[side] - g_dfaces);
+								add_smooth_face(nf);
+							}
+						}
+					}
+				}
+				for (int h = 0; h < num_smooth_faces; h++)
+				{
+					int f2 = smooth_faces[h];
+					const dface_t *df2 = &g_dfaces[f2];
+					if (df2->planenum == my_plane && df2->side == my_side && g_face_entity[f2] == my_ent)
+						continue; // will be added in coplanar pass below
+					for (patch_t *p = g_face_patches[f2]; p; p = p->next)
+					{
+						if (p->flags == ePatchFlagOutside)
+							continue;
+						append_patch(p);
+					}
+				}
+			}
+
 			for (int f2 = 0; f2 < g_numfaces; f2++)
 			{
 				if (f2 == facenum)
