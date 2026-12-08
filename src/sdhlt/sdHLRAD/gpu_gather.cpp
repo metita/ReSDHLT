@@ -896,7 +896,9 @@ namespace
     // GPU Ambient Occlusion (-aoall): evaluates AO for all step-0 samples in a
     // chunk not near a studio model AABB via ao.comp, falling back to CPU for
     // samples near studio models or that overflow the d32 stack.
-    const size_t AO_BATCH_SAMPLES = 65536;
+    // Keep AO dispatches small (16k samples = ~2M rays at aolevel 3) so older GPUs
+    // (AMD Polaris / GTX 750 Ti) stay well below Windows' 2-second TDR limit.
+    const size_t AO_BATCH_SAMPLES = 16384;
     gpu_chunk *g_ao_chunk = NULL;
     std::vector< uint32_t > g_ao_cpu_items;
 
@@ -911,7 +913,7 @@ namespace
         c.ao_alphas[k] = (float)RadGpuComputeAO_CPU (pos, normal);
     }
 
-    void ComputeChunkAO (gpu_chunk &c, bool ao_gpu_active)
+    void ComputeChunkAO (gpu_chunk &c, bool &ao_gpu_active)
     {
         if (!g_ao_enable || !g_ao_all || c.items.empty ())
         {
@@ -975,10 +977,14 @@ namespace
                 }
                 else
                 {
-                    for (size_t i = 0; i < n; i++)
+                    Warning ("GPU AO dispatch failed (%s); falling back to CPU for remaining AO\n",
+                             rad::gpu::last_error ().c_str ());
+                    ao_gpu_active = false;
+                    for (size_t i = base; i < gpu_indices.size (); i++)
                     {
-                        g_ao_cpu_items.push_back (gpu_indices[base + i]);
+                        g_ao_cpu_items.push_back (gpu_indices[i]);
                     }
+                    break;
                 }
             }
         }

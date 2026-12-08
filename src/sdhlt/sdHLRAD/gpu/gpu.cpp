@@ -155,6 +155,10 @@ namespace rad
             device_state g;
             std::mutex g_mutex;
 
+            // Finite fence wait (15 s) so a wedged/TDR GPU driver (e.g. AMD Polaris)
+            // never hangs sdHLRAD indefinitely and instead falls back to CPU cleanly.
+            constexpr uint64_t GPU_FENCE_TIMEOUT_NS = 15ull * 1000000000ull;
+
             bool env_flag(const char *name)
             {
                 const char *v = std::getenv(name);
@@ -611,7 +615,7 @@ namespace rad
                     g.error = std::string(what) + ": vkQueueSubmit failed";
                     return false;
                 }
-                if (g.fn.WaitForFences(g.device, 1, &g.fence, VK_TRUE, ~0ull) != VK_SUCCESS)
+                if (g.fn.WaitForFences(g.device, 1, &g.fence, VK_TRUE, GPU_FENCE_TIMEOUT_NS) != VK_SUCCESS)
                 {
                     g.error = std::string(what) + ": vkWaitForFences failed (device lost?)";
                     return false;
@@ -1001,7 +1005,7 @@ namespace rad
                 destroy_all();
                 return false;
             }
-            VkResult wait = g.fn.WaitForFences(g.device, 1, &g.fence, VK_TRUE, ~0ull);
+            VkResult wait = g.fn.WaitForFences(g.device, 1, &g.fence, VK_TRUE, GPU_FENCE_TIMEOUT_NS);
             if (wait != VK_SUCCESS)
             {
                 g.error = "trace_batch: vkWaitForFences failed (device lost?)";
@@ -1163,7 +1167,7 @@ namespace rad
             submit.commandBufferCount = 1;
             submit.pCommandBuffers = &g.command_buffer;
             if (g.fn.QueueSubmit(g.queue, 1, &submit, g.fence) != VK_SUCCESS
-                || g.fn.WaitForFences(g.device, 1, &g.fence, VK_TRUE, ~0ull) != VK_SUCCESS)
+                || g.fn.WaitForFences(g.device, 1, &g.fence, VK_TRUE, GPU_FENCE_TIMEOUT_NS) != VK_SUCCESS)
             {
                 g.error = "trace_run: submit or wait failed";
                 return false;
@@ -1274,7 +1278,7 @@ namespace rad
                 for (formfactor_session::slot &slot : ffsess.slots)
                 {
                     if (slot.submitted && slot.fence)
-                        g.fn.WaitForFences(g.device, 1, &slot.fence, VK_TRUE, ~0ull);
+                        g.fn.WaitForFences(g.device, 1, &slot.fence, VK_TRUE, GPU_FENCE_TIMEOUT_NS);
                     slot.pair_buf.destroy();
                     slot.result_buf.destroy();
                     slot.readback_buf.destroy();
@@ -1549,7 +1553,7 @@ namespace rad
                 g.error = "gather_batch: vkQueueSubmit failed";
                 return false;
             }
-            if (g.fn.WaitForFences(g.device, 1, &g.fence, VK_TRUE, ~0ull) != VK_SUCCESS)
+            if (g.fn.WaitForFences(g.device, 1, &g.fence, VK_TRUE, GPU_FENCE_TIMEOUT_NS) != VK_SUCCESS)
             {
                 g.error = "gather_batch: vkWaitForFences failed (device lost?)";
                 return false;
@@ -1611,7 +1615,7 @@ namespace rad
 
                     g.fn.ResetFences(g.device, 1, &g.fence);
                     if (g.fn.QueueSubmit(g.queue, 1, &submit, g.fence) != VK_SUCCESS
-                        || g.fn.WaitForFences(g.device, 1, &g.fence, VK_TRUE, ~0ull) != VK_SUCCESS)
+                        || g.fn.WaitForFences(g.device, 1, &g.fence, VK_TRUE, GPU_FENCE_TIMEOUT_NS) != VK_SUCCESS)
                     {
                         g.error = "gather_batch: fallback dispatch failed";
                         return false;
@@ -1879,7 +1883,7 @@ namespace rad
                 g.error = "formfactor_collect: slot is not in flight";
                 return false;
             }
-            if (g.fn.WaitForFences(g.device, 1, &slot.fence, VK_TRUE, ~0ull) != VK_SUCCESS)
+            if (g.fn.WaitForFences(g.device, 1, &slot.fence, VK_TRUE, GPU_FENCE_TIMEOUT_NS) != VK_SUCCESS)
             {
                 g.error = "formfactor_collect: vkWaitForFences failed (device lost?)";
                 return false;
@@ -2048,7 +2052,7 @@ namespace rad
             submit.commandBufferCount = 1;
             submit.pCommandBuffers = &g.command_buffer;
             if (g.fn.QueueSubmit(g.queue, 1, &submit, g.fence) != VK_SUCCESS
-                || g.fn.WaitForFences(g.device, 1, &g.fence, VK_TRUE, ~0ull) != VK_SUCCESS)
+                || g.fn.WaitForFences(g.device, 1, &g.fence, VK_TRUE, GPU_FENCE_TIMEOUT_NS) != VK_SUCCESS)
             {
                 g.error = "bounce_batch: Vulkan dispatch failed (device lost?)";
                 destroy_buffers();
@@ -2247,7 +2251,7 @@ namespace rad
             submit.commandBufferCount = 1;
             submit.pCommandBuffers = &g.command_buffer;
             if (g.fn.QueueSubmit(g.queue, 1, &submit, g.fence) != VK_SUCCESS
-                || g.fn.WaitForFences(g.device, 1, &g.fence, VK_TRUE, ~0ull) != VK_SUCCESS)
+                || g.fn.WaitForFences(g.device, 1, &g.fence, VK_TRUE, GPU_FENCE_TIMEOUT_NS) != VK_SUCCESS)
             {
                 g.error = "ao_run: submit or wait failed";
                 return false;

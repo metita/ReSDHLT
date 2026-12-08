@@ -4,6 +4,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.25.14] - 2026-12-07
+
+### Fixed
+- **RAD (`sdHLRAD` GPU hang / AMD RX 580 TDR):**
+  - Replaced infinite `~0ull` timeouts on all `vkWaitForFences` calls in
+    `gpu.cpp` with a 15-second finite timeout (`GPU_FENCE_TIMEOUT_NS`), so a
+    wedged GPU driver or Windows TDR can never freeze `sdHLRAD` indefinitely
+    and instead cleanly falls back to CPU.
+  - Reduced `AO_BATCH_SAMPLES` from `65536` to `16384` in `gpu_gather.cpp`
+    (4× smaller GPU AO dispatches, keeping older GPUs like Radeon RX 580 and
+    GTX 750 Ti well under Windows' 2-second TDR limit at `-aolevel 3`), and
+    disabled GPU AO immediately after any failed AO dispatch instead of
+    retrying remaining batches.
+
 ## [0.25.13] - 2026-12-07
 
 ### Fixed
