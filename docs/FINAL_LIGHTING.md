@@ -54,9 +54,17 @@ Use -profile for per-batch AO costs. Wall times for GPU dispatch, AO and CPU wor
 
 ## Musicbox measurements
 
-RAD internal elapsed times on a Ryzen 5 5600G with a GTX 1060 3 GB, four workers, fixed extra sampling, global AO and incremental transfer and light caches. Single runs under variable load. PCF 2, AO 3 and 12 bounces without adaptive shadows took 54.26 s cold and 24.05 s warm in 0.27.0-beta.1. With the additional face cache in 1.0.0 these took 39.03 s and 2.56 s. The three BSPs (previous cold, new cold and new warm) shared SHA-256 58bbb811d1252225745ad860cff06d52b4e00dd51b59f343c4b8258865acce37.
+Internal RAD times in seconds on a Ryzen 5 5600G with a GTX 1060 3 GB, AVX2, PCF 2, AO level 3, six shadow models, fixed extra sampling, global AO, 12 bounces and adaptive shadows off. One run per setting under variable load. Earlier compiles used the same options without -facecache.
 
-With PCF 1, AO 4 and 8 bounces, editing one lamp reused 4,959 of 10,413 faces in 11.91 s. A repeat took 2.13 s. Performance varies with scene and hardware.
+| Version | Workers | Cold | Unchanged |
+| --- | ---: | ---: | ---: |
+| 0.27.0-beta.1 | 4 | 54.26 | 24.05 |
+| 1.0.0 | 4 | 23.21 | 2.52 |
+| 1.0.0 | 12 | 16.56 | 2.32 |
+
+The 1.0.0 Vulkan path merged 1,962,376 identical direct queries out of 2,901,023 samples. AO and direct dispatch run on the same device worker while CPU threads process other faces. The sparse pass groups transfer pairs by complexity and restores the emitter order before compression.
+
+BSP SHA-256 was 58bbb811d1252225745ad860cff06d52b4e00dd51b59f343c4b8258865acce37 across these runs. In a local GoldClient session the spawn area rendered with lighting and models. The installed cat model was a different revision from the compilation asset. Lighting edits can invalidate some or all faces.
 
 ## Reproduction
 
@@ -73,6 +81,6 @@ Build the five tools, then run the following from the source root, adjusting the
 
 On Musicbox, use an isolated copy of the BSP and its matching texture lights, WAD, .ext and model assets. The comparison used the map's custom exposure. This setting triggers the existing warning for -scale other than 2 and is specific to the test. It is not a recommended default.
 
-    sdHLRAD -threads 4 -gpuauto -lightcache -facecache -profile -extra -aoall -aolevel 4 -aoopacity 0.7 -aoscale 96 -chop 64 -texchop 32 -bounce 8 -scale 0.315 -ambient 0.07 0.083 0.117 -moddir assets -incremental musicbox
+    sdHLRAD -threads 4 -gpuauto -lightcache -facecache -profile -extra -aoall -pcf 2 -aolevel 3 -aoopacity 0.7 -aoscale 96 -chop 64 -texchop 32 -bounce 12 -scale 0.315 -ambient 0.07 0.083 0.117 -moddir assets -incremental musicbox
 
-Restore the same input BSP for each run. Clear the disposable .inc, .bsp.aocache, .bsp.lightcache and .bsp.facecache files for a cold run. Keep them for the repeat. Compare BSP lump 8 for lighting and all other lumps separately. For a fresh solve omit -incremental, -lightcache and -facecache. The PCF benchmark replaced the settings with PCF 2, AO 3 and 12 bounces. No level geometry, textures or model assets are included in the repository.
+Restore the same input BSP for each run. Clear the disposable .inc, .bsp.aocache, .bsp.lightcache and .bsp.facecache files for a cold run. Keep them for the repeat. Compare BSP lump 8 for lighting and all other lumps separately. For a fresh solve omit -incremental, -lightcache and -facecache. Change -threads 4 to -threads 12 for the last row. No level geometry, textures or model assets are included in the repository.

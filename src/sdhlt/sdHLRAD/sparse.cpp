@@ -286,6 +286,17 @@ static bool     CheckVisBitSparse(unsigned x, unsigned y
  * Sets vis bits for all patches in the face
  * ==============
  */
+// GetAlternateOrigin can only move an origin if its winding straddles
+// the clipping plane. Check the original points before copying the winding.
+static inline void SparseAlternateOrigin(const vec3_t pos, const vec3_t normal,
+                                         const patch_t* patch, vec3_t& origin)
+{
+    if (patch->winding->WindingOnPlaneSide(normal, DotProduct(pos, normal)) == SIDE_CROSS)
+        GetAlternateOrigin(pos, normal, patch, origin);
+    else
+        VectorCopy(patch->origin, origin);
+}
+
 static void     TestPatchToFace(const unsigned patchnum, const int facenum, const int head
 								, byte *pvs
 								, uint32_t* visible_generation
@@ -341,7 +352,7 @@ static void     TestPatchToFace(const unsigned patchnum, const int facenum, cons
 					dist = VectorLength (delta);
 					if (dist < patch2->emitter_range - ON_EPSILON)
 					{
-						GetAlternateOrigin (patch->origin, plane->normal, patch2, origin2);
+						SparseAlternateOrigin (patch->origin, plane->normal, patch2, origin2);
 					}
 					else
 					{
@@ -353,7 +364,7 @@ static void     TestPatchToFace(const unsigned patchnum, const int facenum, cons
 					}
 					if (dist < patch->emitter_range - ON_EPSILON)
 					{
-						GetAlternateOrigin (patch2->origin, plane2->normal, patch, origin1);
+						SparseAlternateOrigin (patch2->origin, plane2->normal, patch, origin1);
 					}
 					else
 					{
@@ -974,6 +985,22 @@ bool MakeScalesSparseGpu()
 
     std::vector<rad::gpu::transfer_pair> pair_slots[2];
     std::vector<float> result_slots[2];
+    // The emitter range is used only for scheduling. The shader still
+    // decides the exact threshold and evaluates every pair independently.
+    // Keep far pairs out of the long winding / sky integration loop, and
+    // separate quads from arbitrary polygons for coherent workgroups.
+    struct emitter_hint_t { float x, y, z, range_squared; };
+    std::vector<emitter_hint_t> hints(g_num_patches);
+    for (unsigned i = 0; i < g_num_patches; ++i)
+    {
+        const auto& e = scene.patches[i];
+        const float r = e.emitter_range - (float)ON_EPSILON;
+        hints[i] = {e.origin[0] - 0.5f * e.normal[0],
+                    e.origin[1] - 0.5f * e.normal[1],
+                    e.origin[2] - 0.5f * e.normal[2],
+                    r > 0 ? r * r : 0.0f};
+    }
+    std::vector<uint32_t> result_order[2];
     std::vector<transfer_raw_index_t> row_indices;
     std::vector<float> row_values;
     pair_slots[0].reserve(batch_pairs);
@@ -993,33 +1020,56 @@ bool MakeScalesSparseGpu()
         }
     } formfactor_session_guard;
 
-    auto build_batch = [&](unsigned &cursor, std::vector<rad::gpu::transfer_pair> &pairs,
-                           unsigned &first, unsigned &last)
+    auto build_batch = [&](unsigned &row_cursor, int slot, unsigned &first, unsigned &last)
     {
-        first = cursor;
-        pairs.clear();
-        while (cursor < g_num_patches)
+        first = row_cursor;
+        const size_t base = offsets[first];
+        while (row_cursor < g_num_patches && offsets[row_cursor + 1] - base <= batch_pairs)
+            ++row_cursor;
+        last = row_cursor;
+        const size_t n = offsets[last] - base;
+        auto& pairs = pair_slots[slot];
+        auto& order = result_order[slot];
+        pairs.resize(n);
+        order.resize(n);
+        // Emit far pairs at the front, quads at the back and hold the less
+        // common non-quad near pairs until the middle span is known.
+        size_t front = 0, back = n;
+        struct polygon_t { uint32_t index, receiver; };
+        std::vector<polygon_t> polygons;
+        for (unsigned row = first; row < last; ++row)
         {
-            const size_t row_count = offsets[cursor + 1] - offsets[cursor];
-            if (!pairs.empty() && pairs.size() + row_count > batch_pairs)
-                break;
-            for (size_t p = offsets[cursor]; p < offsets[cursor + 1]; p++)
+            const auto& receiver = scene.patches[row];
+            for (size_t p = offsets[row]; p < offsets[row + 1]; ++p)
             {
-                rad::gpu::transfer_pair pair;
-                pair.receiver = (int32_t)cursor;
-                pair.emitter = (int32_t)emitters[p];
-                pairs.push_back(pair);
+                const auto emitter = emitters[p];
+                const auto& e = hints[emitter];
+                const float dx = e.x - receiver.origin[0];
+                const float dy = e.y - receiver.origin[1];
+                const float dz = e.z - receiver.origin[2];
+                const bool near_pair = dx*dx + dy*dy + dz*dz < e.range_squared;
+                if (near_pair && scene.patches[emitter].wind_count != 4)
+                {
+                    polygons.push_back({(uint32_t)(p - base), row});
+                    continue;
+                }
+                const size_t index = near_pair ? --back : front++;
+                pairs[index] = {(int32_t)row, (int32_t)emitter};
+                order[p - base] = (uint32_t)index;
             }
-            cursor++;
         }
-        last = cursor;
+        for (const auto& polygon : polygons)
+        {
+            pairs[front] = {(int32_t)polygon.receiver, (int32_t)emitters[base + polygon.index]};
+            order[polygon.index] = (uint32_t)front++;
+        }
     };
 
-    auto process_batch = [&](const std::vector<rad::gpu::transfer_pair> &pairs,
-                             const std::vector<float> &results, unsigned first,
-                             unsigned last)
+    auto process_batch = [&](int slot, unsigned first, unsigned last)
     {
-        if (results.size() != pairs.size())
+        const auto& results = result_slots[slot];
+        const auto& order = result_order[slot];
+        if (results.size() != order.size())
             return false;
         size_t result_pos = 0;
         for (unsigned row = first; row < last; row++)
@@ -1031,7 +1081,7 @@ bool MakeScalesSparseGpu()
             row_values.reserve(row_count);
             for (size_t p = offsets[row]; p < offsets[row + 1]; p++, result_pos++)
             {
-                const float value = results[result_pos];
+                const float value = results[order[result_pos]];
                 if (!std::isfinite(value))
                     return false;
                 if (value > 0.0f)
@@ -1052,7 +1102,7 @@ bool MakeScalesSparseGpu()
     unsigned batch_first[2] = {};
     unsigned batch_last[2] = {};
     int current_slot = 0;
-    build_batch(receiver, pair_slots[current_slot], batch_first[current_slot],
+    build_batch(receiver, current_slot, batch_first[current_slot],
                 batch_last[current_slot]);
     if (!rad::gpu::formfactor_submit(pair_slots[current_slot].data(),
                                      pair_slots[current_slot].size(), current_slot))
@@ -1070,7 +1120,7 @@ bool MakeScalesSparseGpu()
         const bool has_next = receiver < g_num_patches;
         if (has_next)
         {
-            build_batch(receiver, pair_slots[next_slot], batch_first[next_slot],
+            build_batch(receiver, next_slot, batch_first[next_slot],
                         batch_last[next_slot]);
             if (!rad::gpu::formfactor_submit(pair_slots[next_slot].data(),
                                              pair_slots[next_slot].size(), next_slot))
@@ -1090,7 +1140,7 @@ bool MakeScalesSparseGpu()
             RollbackGpuTransfers(old_total, old_index_bytes, old_data_bytes);
             return false;
         }
-        if (!process_batch(pair_slots[current_slot], result_slots[current_slot],
+        if (!process_batch(current_slot,
                            batch_first[current_slot], batch_last[current_slot]))
         {
             Warning("-gpu transfers: non-finite or incomplete result; using the CPU path");

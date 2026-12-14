@@ -1,7 +1,9 @@
-ReSDHLT 1.0.0  |  Windows x64 AVX2
+ReSDHLT 1.0.0  |  Windows x64
 
 INICIO
-Abre resdhlt-gui.exe con la carpeta tools al lado. Para compilar la versión final de un mapa, elige Publicar y luego abre RAD → Aceleración opcional. Publicar y Cine activan Caché de caras. Los proyectos guardados conservan sus opciones. Al cambiar de perfil revisa los ajustes de nuevo.
+Abre resdhlt-gui.exe con la carpeta tools al lado. Arrastra un archivo .map o usa Ctrl+O. Elige la calidad y confirma la carpeta de destino. Compilar mapa inicia el proceso. F5 compila y Esc cancela. Al terminar usa Abrir carpeta para encontrar el .bsp.
+
+Publicar y Cine activan Caché de caras. Los proyectos guardados conservan sus opciones. Ajustes reúne las rutas, los parámetros del juego y las opciones avanzadas de cada etapa. Registro incluye filtros, mensajes del compilador y sugerencias ante fallos.
 
 PARA EDITAR LUCES
 Activa Caché incremental, GPU, Gather directo y Caché de caras. Con un solo estilo y muestreo fijo puedes cambiar gamma, escala o rebotes sin repetir la iluminación directa. Al variar la intensidad o el color de una lámpara compatible, RAD reutiliza las caras que no dependen de ella y conserva la oclusión global. Busca “Face cache” en el registro.
@@ -21,16 +23,13 @@ Para mantener en CPU solo la oclusión ambiental cercana a modelos, cierra la in
 
 RESULTADOS DE MUSICBOX
 
-Tiempos internos de RAD en segundos. Ryzen 5 5600G, GTX 1060 de 3 GB, cuatro hilos, Vulkan automático, muestreo extra, cielo 6, oclusión global y sombras de modelos. Se usó la escala propia del mapa (0,315). Cada cifra corresponde a una ejecución con carga variable. El tiempo de CSG, BSP y VIS queda fuera de estas mediciones.
+Tiempo interno de RAD, sin CSG, BSP ni VIS. Ryzen 5 5600G, GTX 1060 de 3 GB, AVX2, PCF 2, AO global 3, 12 rebotes, muestreo extra, cielo 6, seis modelos con sombra y filtrado normal. La escala 0,315 procede del mapa. Se usaron -profile, -incremental y -lightcache. La versión 1.0.0 añadió -facecache.
 
-PCF 2, AO 3, 12 rebotes, sin sombras adaptativas
-                                 En frío   Repetición
-0.27.0-beta.1                      54,26        24,05
-1.0.0 con caché de caras           39,03         2,56
+                                     En frío   Repetición
+0.27.0-beta.1 con 4 hilos             54,26 s      24,05 s
+1.0.0 con 4 hilos                     23,21 s      2,52 s
+1.0.0 con 12 hilos                    16,56 s       2,32 s
 
-En la repetición se reutilizaron las 10.413 caras. El BSP de la 1.0.0 en frío y en la repetición coincidió byte por byte con el de la 0.27.0-beta.1.
+Ejecuciones individuales con carga variable. Las repeticiones reutilizaron 10.413 caras. Los BSP coincidieron byte por byte. El mapa cargó en GoldClient en una partida local. Se revisó visualmente el punto de aparición. El modelo del gato instalado en el juego difería del usado al compilar.
 
-PCF 1, AO 4, 8 rebotes
-Cambiar una lámpara de 255 142 46 238 a 120 244 93 485 requirió 11,91 s. Se reutilizaron 4.959 de 10.413 caras y la oclusión global. Repetir esa compilación requirió 2,13 s.
-
-La meta de 8 a 15 s en frío sigue pendiente. El tiempo de una edición depende de las caras afectadas. Falta validar dentro de GoldSrc. Consulta docs/FINAL_LIGHTING.md para reproducir las pruebas.
+La meta de 8 a 15 segundos en frío sigue pendiente. Una edición de luz puede requerir más tiempo que una repetición. Consulta docs/FINAL_LIGHTING.md para reproducir las pruebas.

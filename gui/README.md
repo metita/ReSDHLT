@@ -37,13 +37,14 @@ sudo apt install libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
 
 ## Usar
 
-1. **Mapa**: el `.map` que exporta tu editor. También puedes arrastrarlo sobre
-   la ventana.
-2. **Herramientas**: la carpeta con `sdHLCSG`, `sdHLBSP`, `sdHLVIS`, `sdHLRAD`.
-   Si compilaste este repo, es `tools/`. La GUI la detecta sola al arrancar si
-   está junto al ejecutable.
-3. **Carpeta de salida** (opcional pero recomendada): dónde quieres el `.bsp`.
-4. Elige un preset y pulsa **Compilar** (o `F5`; `Esc` cancela).
+1. Arrastra el archivo de Hammer o J.A.C.K. a **Compilar** o usa **Ctrl+O**.
+2. Elige **Borrador** para probar, **Recomendado** para editar, **Publicar** para sombras suaves o **Cine** para máximo detalle.
+3. Revisa **Guardar en**. Pulsa **Compilar mapa** o **F5**. **Esc** cancela.
+4. Al terminar, pulsa **Abrir carpeta** para encontrar el BSP. **Registro** muestra los detalles y sugerencias ante errores.
+
+En **Ajustes** se conservan las rutas de herramientas, WADs, parámetros de juego y los controles CSG, BSP, VIS y RAD.
+
+![Inicio de ReSDHLT](../media/workspace.png)
 
 ### Proyectos
 
@@ -58,14 +59,13 @@ opciones de las demás pestañas. Se abre y queda listo para compilar.
 - **Se guarda solo.** Cualquier cambio de opción con un proyecto abierto se
   escribe en él; el archivo se actualiza poco después del último cambio, así que
   arrastrar un slider es una escritura y no cientos. También se guarda al
-  compilar y al cerrar. La cabecera muestra el proyecto abierto y si está
+  compilar y al cerrar. La barra inferior muestra el proyecto abierto y si está
   guardado.
 - Al abrir la GUI vuelve el último proyecto que usaste.
 - La lista muestra los proyectos en varias columnas, sin scroll propio: la
   página entera scrollea. Click elige, doble click abre, y cada fila tiene su
   botón **Abrir**. Con más de 8 proyectos aparece un filtro por nombre o mapa.
-- La pestaña usa el ancho completo de la ventana: el panel del log se oculta
-  ahí, porque no tiene nada que decir mientras administras proyectos.
+- El explorador de archivos aparece a la derecha o debajo según el espacio disponible.
 - **Carpeta del proyecto**: lista lo que hay ahí ahora mismo — el `.bsp`, y el
   contenido de `intermedios/` — con tamaño y antigüedad. Click elige, doble
   click abre, y **click derecho** da Abrir, Mostrar en la carpeta, Copiar ruta,
@@ -126,19 +126,17 @@ publicar algo roto.
 - **Puntos de estado** verde/rojo en cada ruta: sabes si existe antes de
   compilar, y el botón Compilar solo se habilita cuando el `.map` y las
   herramientas son válidos.
-- **Responsive**: en ventanas anchas el log va a la derecha; en angostas pasa
-  abajo. Las columnas de opciones se recalculan con el ancho, y el contenido se
+- **Ventanas pequeñas**. La navegación se reduce a iconos o a un menú. Las columnas de opciones se recalculan con el ancho, y el contenido se
   centra con un ancho máximo para que no se estire en pantallas 4K.
 - **Escala** con `A+` / `A-` (se guarda en el perfil), para monitores de alta
   densidad.
 - **Idioma**: español o inglés. Por defecto sigue el idioma del sistema (un
-  Windows en español abre en español; cualquier otro, en inglés) y el botón
-  `🌐` de la barra superior lo fija. Se guarda con los proyectos. Ver
+  Windows en español abre en español; cualquier otro, en inglés) y el selector ES/EN permite cambiarlo. Se guarda con los proyectos. Ver
   [Idiomas](#idiomas).
 - **Log** con filtro de texto, modo "solo problemas", contador de errores y
   avisos, y botones de copiar y guardar a archivo.
 - **Barra de progreso** con el tiempo en vivo de la etapa en curso y el total.
-- **Línea de comandos** exacta visible en la pestaña Compilar, para reproducir
+- **Línea de comandos** exacta visible en Ajustes, para reproducir
   el compilado desde un script.
 
 Las preferencias se guardan solas al cerrar la ventana y al empezar cada

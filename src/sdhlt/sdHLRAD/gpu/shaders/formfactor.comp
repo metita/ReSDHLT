@@ -99,7 +99,33 @@ float calcSightArea(float rx, float ry, float rz, float rnx, float rny, float rn
         edgeY[x] = nyv;
         edgeZ[x] = nzv;
     }
-    if (!error)
+    if (!error && windCount == 4)
+    {
+        // Keep the four most common edge equations in registers, instead of
+        // indexing up to 32 private edges for each sky direction. Evaluate the
+        // same products in the same order and accumulate in sky index order.
+        vec4 ex = vec4(edgeX[0], edgeX[1], edgeX[2], edgeX[3]);
+        vec4 ey = vec4(edgeY[0], edgeY[1], edgeY[2], edgeY[3]);
+        vec4 ez = vec4(edgeZ[0], edgeZ[1], edgeZ[2], edgeZ[3]);
+        int ofs = skyLevels[skylevel * 2 + 0];
+        int count = skyLevels[skylevel * 2 + 1];
+        for (int i = 0; i < count; i++)
+        {
+            float snx = skyNormals[(ofs + i) * 4 + 0];
+            float sny = skyNormals[(ofs + i) * 4 + 1];
+            float snz = skyNormals[(ofs + i) * 4 + 2];
+            float weight = skyNormals[(ofs + i) * 4 + 3];
+            float dot1 = snx * rnx + sny * rny + snz * rnz;
+            vec4 edge = snx * ex + sny * ey + snz * ez;
+            if (dot1 <= 0.0 || any(lessThanEqual(edge, vec4(0.0))))
+                continue;
+            if (power != 1.0)
+                dot1 = pow(dot1, power);
+            area += dot1 * weight;
+        }
+        area = area * 4.0 * PI;
+    }
+    else if (!error)
     {
         int ofs = skyLevels[skylevel * 2 + 0];
         int count = skyLevels[skylevel * 2 + 1];

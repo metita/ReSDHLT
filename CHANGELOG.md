@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## 1.0.0
 
+- Redesign the bilingual desktop workspace around map selection, quality, destination and progress. Add Ctrl+O and diagnostic hints.
+- Merge identical direct queries, overlap Vulkan AO with CPU work and group form factors by geometry before restoring their original order.
+
 - Reuse filtered face samples, global AO and patch lighting with -facecache. Skip position maps on full hits. Publicar and Cine enable this for compatible Vulkan runs.
 - Compact lightmap scratch storage by active styles and precompute filter weights and wall masks.
 - Deduplicate identical AO queries and accelerate model traversal and BSP classification on Vulkan.

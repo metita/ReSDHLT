@@ -27,6 +27,12 @@ Each package contains `resdhlt-gui.exe` and the `tools/` folder (`sdHLCSG.exe`, 
 
 ---
 
+## Desktop workspace
+
+Drop a .map file, choose a quality preset and confirm the destination. F5 starts a build and Esc cancels. The log includes troubleshooting hints. Advanced options live in Settings.
+
+![ReSDHLT workspace](media/workspace.png)
+
 ## Final lighting (1.0.0)
 
 For repeated edits, use -incremental -facecache with fixed sampling and single-style Vulkan gathering. RAD can reuse filtered faces and patch lighting across gamma, scale and bounce changes. Publicar and Cine enable this cache automatically.

@@ -961,31 +961,45 @@ typedef struct
 }
 samplefraginfo_t;
 
-void ChopFrag (samplefrag_t *frag)
-	// fill winding, windingplane, mywinding, mywindingplane, numedges, edges
+// Projecting a face and removing its collinear vertices does not depend on
+// the sample rectangle. Keep a small per-worker set, including neighbour
+// faces reached by smooth-edge growth. Each clip still owns its own points.
+struct ProjectedFace
 {
-	// get the shape of the fragment by clipping the face using the boundaries
-	dface_t *f;
-	Winding *facewinding;
+	int face = -1;
 	matrix_t worldtotex;
-	const vec3_t v_up = {0, 0, 1};
+	Winding *shape = nullptr;
+	vec_t orientation;
+	~ProjectedFace () { delete shape; }
 
-	f = &g_dfaces[frag->facenum];
-	facewinding = new Winding (*f);
+	void prepare (int index)
+	{
+		if (face == index) return;
+		face = index;
+		delete shape;
+		Winding world (g_dfaces[index]);
+		TranslateWorldToTex (index, worldtotex);
+		shape = new Winding (world.m_NumPoints);
+		for (unsigned i = 0; i < world.m_NumPoints; ++i)
+		{
+			ApplyMatrix (worldtotex, world.m_Points[i], shape->m_Points[i]);
+			shape->m_Points[i][2] = 0.0;
+		}
+		shape->RemoveColinearPoints ();
+		orientation = CalcMatrixSign (worldtotex) < 0.0 ? -1 : 1;
+	}
+};
 
-	TranslateWorldToTex (frag->facenum, worldtotex);
-	frag->mywinding = new Winding (facewinding->m_NumPoints);
-	for (int x = 0; x < facewinding->m_NumPoints; x++)
-	{
-		ApplyMatrix (worldtotex, facewinding->m_Points[x], frag->mywinding->m_Points[x]);
-		frag->mywinding->m_Points[x][2] = 0.0;
-	}
-	frag->mywinding->RemoveColinearPoints ();
-	VectorCopy (v_up, frag->mywindingplane.normal); // this is the same as applying the worldtotex matrix to the faceplane
-	if (CalcMatrixSign (worldtotex) < 0.0)
-	{
-		frag->mywindingplane.normal[2] *= -1;
-	}
+void ChopFrag (samplefrag_t *frag)
+{
+	static thread_local ProjectedFace projections[32];
+	ProjectedFace &base = projections[frag->facenum & 31];
+	base.prepare (frag->facenum);
+	dface_t *f = &g_dfaces[frag->facenum];
+	const matrix_t &worldtotex = base.worldtotex;
+	frag->mywinding = new Winding (*base.shape);
+	VectorClear (frag->mywindingplane.normal);
+	frag->mywindingplane.normal[2] = base.orientation;
 	frag->mywindingplane.dist = 0.0;
 
 	for (int x = 0; x < 4 && frag->mywinding->m_NumPoints > 0; x++)
@@ -1005,8 +1019,6 @@ void ChopFrag (samplefrag_t *frag)
 		frag->windingplane.normal[2] *= -1;
 	}
 	frag->windingplane.dist = 0.0;
-
-	delete facewinding;
 
 	// find the edges where the fragment can grow in the future
 	frag->numedges = 0;
@@ -1459,10 +1471,41 @@ static light_flag_t SetSampleFromST(vec_t* const point,
 		}
 	}
 	
-	fraginfo = CreateSampleFrag (facenum, original_s, original_t, 
-		square,
-		100);
-	
+	// Several dense samples share a clipping rectangle. Only cache empty
+	// rectangles and roots with no candidate edges. Growth priorities use
+	// the exact origin, so any root with a candidate must be rebuilt.
+	struct RootSlot
+	{
+		int face = -1;
+		vec_t rect[2][2];
+		samplefraginfo_t *info = nullptr;
+		~RootSlot () { if (info) DeleteSampleFrag (info); }
+	};
+	static thread_local RootSlot roots[64];
+	const unsigned key = (unsigned)(int)(square[0][0] / TEXTURE_STEP)
+		+ 23u * (unsigned)(int)(square[0][1] / TEXTURE_STEP);
+	RootSlot &slot = roots[key & 63u];
+	if (slot.face == facenum && !memcmp (slot.rect, square, sizeof slot.rect))
+	{
+		fraginfo = slot.info;
+		if (fraginfo->head)
+		{
+			fraginfo->head->origin[0] = fraginfo->head->myorigin[0] = original_s;
+			fraginfo->head->origin[1] = fraginfo->head->myorigin[1] = original_t;
+		}
+	}
+	else
+	{
+		fraginfo = CreateSampleFrag (facenum, original_s, original_t, square, 100);
+		if (!fraginfo->head || (fraginfo->size == 1 && !fraginfo->head->numedges))
+		{
+			if (slot.info) DeleteSampleFrag (slot.info);
+			slot.info = fraginfo;
+			slot.face = facenum;
+			memcpy (slot.rect, square, sizeof slot.rect);
+		}
+	}
+
 	bool found;
 	samplefrag_t *bestfrag;
 	vec3_t bestpos;
@@ -1569,7 +1612,7 @@ static light_flag_t SetSampleFromST(vec_t* const point,
 		LuxelFlag = LightOutside;
 	}
 
-	DeleteSampleFrag (fraginfo);
+	if (fraginfo != slot.info) DeleteSampleFrag (fraginfo);
 	
 	return LuxelFlag;
 
@@ -4126,15 +4169,16 @@ static void AddSamplesToPatches (const sample_t **samples, const unsigned char *
 	patch_t *patch;
 	int i, j, m, k;
 	int numtexwindings;
-	Winding **texwindings;
+	struct PatchFootprint { Winding *shape; vec3_t lo, hi; };
+	static thread_local std::vector<PatchFootprint> texwindings;
 
 	numtexwindings = 0;
 	for (patch = g_face_patches[facenum]; patch; patch = patch->next)
 	{
 		numtexwindings++;
 	}
-	texwindings = (Winding **)malloc (numtexwindings * sizeof (Winding *));
-	hlassume (texwindings != NULL, assume_NoMemory);
+	if (!numtexwindings) return;
+	texwindings.resize (numtexwindings);
 
 	// translate world winding into winding in s,t plane
 	for (j = 0, patch = g_face_patches[facenum]; j < numtexwindings; j++, patch = patch->next)
@@ -4149,7 +4193,9 @@ static void AddSamplesToPatches (const sample_t **samples, const unsigned char *
 			w->m_Points[x][2] = 0.0;
 		}
 		w->RemoveColinearPoints ();
-		texwindings[j] = w;
+		texwindings[j].shape = w;
+		if (w->m_NumPoints)
+			w->getBounds (texwindings[j].lo, texwindings[j].hi);
 	}
 	
 	for (i = 0; i < l->numsurfpt; i++)
@@ -4176,7 +4222,17 @@ static void AddSamplesToPatches (const sample_t **samples, const unsigned char *
 		// clip each patch
 		for (j = 0, patch = g_face_patches[facenum]; j < numtexwindings; j++, patch = patch->next)
 		{
-			Winding *w = new Winding (*texwindings[j]);
+			// Reject only separated rectangles. Boundary samples retain the
+			// original four clips and patch accumulation order.
+			const auto &footprint = texwindings[j];
+			if (!footprint.shape->m_NumPoints ||
+				footprint.hi[0] < clipplanes[0].dist - ON_EPSILON ||
+				footprint.lo[0] > -clipplanes[1].dist + ON_EPSILON ||
+				footprint.hi[1] < clipplanes[2].dist - ON_EPSILON ||
+				footprint.lo[1] > -clipplanes[3].dist + ON_EPSILON)
+				continue;
+			Winding clipped (*footprint.shape);
+			Winding *w = &clipped;
 			for (k = 0; k < 4; k++)
 			{
 				if (w->m_NumPoints)
@@ -4219,15 +4275,13 @@ static void AddSamplesToPatches (const sample_t **samples, const unsigned char *
 					}
 				}
 			}
-			delete w;
 		}
 	}
 
 	for (j = 0; j < numtexwindings; j++)
 	{
-		delete texwindings[j];
+		delete texwindings[j].shape;
 	}
-	free (texwindings);
 }
 
 // =====================================================================================
@@ -4937,7 +4991,10 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 	const bool adapt_eligible = (g_extraadapt > 0.0f && l->lmcache_density == 3 && !l->translucent_b && (!g_ao_enable || g_ao_all) && !g_drawnudge);
 
 	facenum = l->surfnum;
-	if (pass != LM_APPLY_ADAPT_REFINE && pass != LM_APPLY_ADAPT_FINAL)
+	// In fixed GPU mode only the apply pass consumes the colour cells.
+	// The adaptive path still needs its zeroed base before refinement.
+	const bool record_only = pass == LM_COLLECT && !l->translucent_b && !g_drawnudge;
+	if (!record_only && pass != LM_APPLY_ADAPT_REFINE && pass != LM_APPLY_ADAPT_FINAL)
 	{
 		memset (l->lmcache, 0, (size_t)numpoints * l->lmcache_stride * sizeof (vec3_t));
 	}
@@ -4956,6 +5013,9 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 		lmflags = cpu_adapt_flags.data ();
 	}
 
+	// Nudge and fallback can send a row of adjacent samples to the same
+	// grid position. Reuse the leaf only for a bit-identical position.
+	int previous_leaf = -1;
 	// for each sample whose light we need to calculate: where it is, its
 	// normal and its leaf
 	for (i = 0; need_prep && i < numpoints; i++)
@@ -5095,7 +5155,13 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 		// the leaf whose PVS the sample gathers with
 		if (g_visdatasize)
 		{
-			p.visofs = PointInLeaf (p.spot)->visofs;
+			if (previous_leaf >= 0 && !memcmp (prep[previous_leaf].spot, p.spot, sizeof p.spot))
+				p.visofs = prep[previous_leaf].visofs;
+			else
+			{
+				p.visofs = PointInLeaf (p.spot)->visofs;
+				previous_leaf = i;
+			}
 			if (l->translucent_b)
 			{
 				p.visofs2 = PointInLeaf (p.spot2)->visofs;
@@ -5210,6 +5276,25 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 		return;
 	}
 
+	// No backside, diagnostic colours or adaptive interpolation: consume
+	// the recorded calls directly in raster order. Blocked samples stay zero.
+	if (pass == LM_APPLY && !l->translucent_b && !g_drawnudge)
+	{
+		const bool use_ao = l->lmcache_ao && !g_face_ao_skip[facenum];
+		for (i = 0; i < numpoints; ++i)
+		{
+			if (lmflags[i] & 1) continue;
+			GpuGatherApply (l->cell (i), styles);
+			if (use_ao)
+			{
+				vec_t alpha = 0;
+				if (GpuGatherApplyAO (&alpha))
+					l->lmcache_ao[i] = alpha;
+			}
+		}
+		return;
+	}
+
 	// The blocks are for the CPU gather alone: the GPU collect records each
 	// call as it comes, and the apply pass gathers nothing.
 	const bool tiled = pass == LM_NORMAL && g_gpu_phase != 1;
@@ -5256,6 +5341,21 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 		{
 			blocked = p->blocked;
 			nudged = p->nudged;
+		}
+		if (record_only)
+		{
+			if (blocked) continue;
+			const int offset = g_visdatasize ? p->visofs : 0;
+			if (lastoffset != offset)
+			{
+				if (!g_visdatasize || offset == -1)
+					memset (pvs, g_visdatasize ? 0 : 255, (g_dmodels[0].visleafs + 7) / 8);
+				else
+					DecompressVis (&g_dvisdata[offset], pvs, sizeof pvs);
+				lastoffset = offset;
+			}
+			GpuGatherIntercept (p->spot, pvs, p->pointnormal, sampled, styles, 0, l->miptex, p->surface);
+			continue;
 		}
 		// calculate visibility for the sample
 		if (pass != LM_APPLY)

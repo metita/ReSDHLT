@@ -8,6 +8,7 @@ mod i18n;
 mod options;
 mod projects;
 mod runner;
+mod studio;
 mod theme;
 mod update;
 mod widgets;
@@ -33,6 +34,8 @@ use widgets::*;
 
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum Tab {
+    Settings,
+    Log,
     Projects,
     Compile,
     Csg,
@@ -52,7 +55,9 @@ impl Tab {
     }
 }
 
-const TABS: [(Tab, &str); 8] = [
+const TABS: [(Tab, &str); 10] = [
+    (Tab::Settings, n_("Ajustes")),
+    (Tab::Log, n_("Registro")),
     (Tab::Projects, n_("Proyectos")),
     (Tab::Compile, n_("Compilar")),
     (Tab::Csg, "CSG"),
@@ -197,12 +202,19 @@ impl Default for App {
         let status = if startup_errors.is_empty() {
             match active {
                 Some(i) => tf!("Proyecto '{name}' cargado.", name = lib.projects[i].name),
+                None if !opts.tools_dir.is_empty() => tr("Elige un mapa para empezar.").to_string(),
                 None => tr("Elige un .map y la carpeta de herramientas.").to_string(),
             }
         } else {
             startup_errors.join(" | ")
         };
 
+        Self::from_state(opts, lib, active, status)
+    }
+}
+
+impl App {
+    fn from_state(opts: Options, lib: Library, active: Option<usize>, status: String) -> Self {
         Self {
             opts,
             tab: Tab::Compile,
@@ -1243,6 +1255,11 @@ impl App {
             self.opts.vis_extra,
             self.opts.rad_extra
         );
+        if self.checks.map_key != self.opts.map_path && self.job.is_none() {
+            self.last_outcome = None;
+            self.total_secs = None;
+            self.done.clear();
+        }
         if periodic || self.checks.map_key != self.opts.map_path {
             self.checks.map_key = self.opts.map_path.clone();
             self.checks.map_ok = !self.opts.map_path.trim().is_empty()
@@ -4109,6 +4126,21 @@ impl App {
     }
 
     fn ui_advice(&mut self, ui: &mut egui::Ui) {
+        card(ui, tr("Tu primera compilación"), "", |ui| {
+            ui.label(tr(
+                "1. Exporta el mapa desde el editor y arrastra el archivo .map a Compilar.",
+            ));
+            ui.label(tr("2. Usa Borrador para probar, Recomendado para editar o Publicar para el mapa final."));
+            ui.label(tr(
+                "3. Pulsa F5. Cuando termine, abre la carpeta para encontrar el .bsp.",
+            ));
+            ui.label(tr(
+                "Ctrl+O abre un mapa. Esc cancela la compilación. Registro muestra los detalles.",
+            ));
+            if ui.button(tr("Elegir mapa")).clicked() && self.job.is_none() && !self.installing {
+                self.choose_source();
+            }
+        });
         card(
             ui,
             tr("Lo que deberías hacer siempre"),
@@ -4135,6 +4167,10 @@ impl App {
     // ---------------- log panel ----------------
 
     fn ui_log(&mut self, ui: &mut egui::Ui) {
+        if self.last_outcome == Some(RunOutcome::Failed) {
+            let tip = Self::failure_tip(&self.log);
+            ui.colored_label(WARN, tip);
+        }
         let errors = self
             .log
             .iter()
@@ -4189,7 +4225,7 @@ impl App {
 
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            let w = (ui.available_width() - 130.0).max(80.0);
+            let w = (ui.available_width() - 170.0).max(80.0);
             ui.add(
                 egui::TextEdit::singleline(&mut self.log_filter)
                     .desired_width(w)
@@ -4309,6 +4345,7 @@ impl App {
 
     fn ui_header(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
+            ui.set_min_height(40.0);
             // Which project is open, and one click to go manage them.
             if let Some(i) = self.active {
                 let name = self.lib.projects[i].name.clone();
@@ -4345,7 +4382,7 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if self.job.is_some() {
                     let btn = egui::Button::new(RichText::new(tr("Cancelar")).strong())
-                        .min_size(egui::vec2(140.0, 32.0))
+                        .min_size(egui::vec2(176.0, 40.0))
                         .fill(ERR.linear_multiply(0.35))
                         .stroke(egui::Stroke::new(1.0_f32, ERR));
                     if ui.add(btn).on_hover_text("Esc").clicked() {
@@ -4359,13 +4396,18 @@ impl App {
                     let enabled = self.can_run();
                     let btn = ui.add_enabled(
                         enabled,
-                        egui::Button::new(RichText::new(tr("Compilar")).strong().size(14.5))
-                            .min_size(egui::vec2(140.0, 32.0))
-                            .fill(if enabled { ACCENT_DEEP } else { CARD })
-                            .stroke(egui::Stroke::new(
-                                1.0_f32,
-                                if enabled { ACCENT } else { LINE },
-                            )),
+                        egui::Button::new(
+                            RichText::new(tr("Compilar mapa"))
+                                .strong()
+                                .size(16.0)
+                                .color(if enabled { BG } else { MUTED }),
+                        )
+                        .min_size(egui::vec2(176.0, 40.0))
+                        .fill(if enabled { ACCENT } else { CARD_HI })
+                        .stroke(egui::Stroke::new(
+                            1.0_f32,
+                            if enabled { ACCENT } else { LINE },
+                        )),
                     );
                     if btn.clicked() {
                         self.start();
@@ -4419,7 +4461,9 @@ impl App {
                 {
                     self.opts.ui_scale = (self.opts.ui_scale - 0.1).max(0.7);
                 }
-                self.ui_language(ui);
+                if ui.ctx().screen_rect().width() < 990. {
+                    self.ui_language(ui);
+                }
             });
         });
     }
@@ -4427,7 +4471,7 @@ impl App {
     /// Language picker. The button shows the code rather than a word, so it
     /// is found by someone who does not read the language in use.
     fn ui_language(&mut self, ui: &mut egui::Ui) {
-        let label = format!("🌐 {}", i18n::current().code.to_ascii_uppercase());
+        let label = i18n::current().code.to_ascii_uppercase();
         let mut pick = None;
         ui.menu_button(RichText::new(label).small(), |ui| {
             let system = i18n::system();
@@ -4600,7 +4644,6 @@ impl eframe::App for App {
             }
         }
         self.drain_analysis();
-        self.refresh_checks();
         self.sync_active_project();
         self.maybe_check_updates();
         self.drain_update_check();
@@ -4608,6 +4651,9 @@ impl eframe::App for App {
         self.drain_install(ctx);
         if self.job.is_none() && !self.installing {
             self.handle_drops(ctx);
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O)) {
+                self.choose_source();
+            }
         }
 
         if (self.opts.ui_scale - self.applied_scale).abs() > 0.001 {
@@ -4625,6 +4671,7 @@ impl eframe::App for App {
             ctx.request_repaint_after(std::time::Duration::from_secs(2));
         }
 
+        self.refresh_checks();
         // Keyboard: F5 compiles, Esc cancels.
         if ctx.input(|input| input.key_pressed(egui::Key::F5)) && self.can_run() {
             self.start();
@@ -4636,117 +4683,7 @@ impl eframe::App for App {
             }
         }
 
-        egui::TopBottomPanel::top("top")
-            .frame(
-                egui::Frame::none()
-                    .fill(BG)
-                    .inner_margin(egui::Margin::symmetric(14.0, 10.0)),
-            )
-            .show(ctx, |ui| {
-                self.ui_header(ui);
-                ui.add_space(10.0);
-                tab_strip(ui, &mut self.tab, &TABS);
-            });
-
-        egui::TopBottomPanel::bottom("bottom")
-            .frame(
-                egui::Frame::none()
-                    .fill(BG)
-                    .inner_margin(egui::Margin::symmetric(14.0, 10.0)),
-            )
-            .show(ctx, |ui| {
-                self.ui_progress(ui);
-                ui.add_space(8.0);
-                self.ui_footer(ui);
-            });
-
-        // Responsive: on a wide window the log lives beside the options; on a
-        // narrow one it moves underneath, where it still gets useful height.
-        let wide = ctx.screen_rect().width() >= 1120.0;
-        let log_frame = egui::Frame::none()
-            .fill(PANEL)
-            .inner_margin(egui::Margin::symmetric(12.0, 10.0));
-        // The two panels need different ids: egui remembers a panel's size by
-        // id, and sharing one made the bottom log inherit the side panel's
-        // width as its height, swallowing the options column.
-        //
-        // The projects tab gets the whole window: it is lists and file names,
-        // and the compile log has nothing to say while you are managing them.
-        // Its own side panel takes that space instead, so the folder explorer
-        // is a tall column that shows everything at once.
-        let show_log = self.tab != Tab::Projects && self.tab != Tab::Analysis;
-        let editing_enabled = self.job.is_none() && !self.installing;
-        if self.tab == Tab::Projects {
-            let w = (ctx.screen_rect().width() * 0.34).clamp(340.0, 560.0);
-            egui::SidePanel::right("project_files_panel")
-                .frame(
-                    egui::Frame::none()
-                        .fill(PANEL)
-                        .inner_margin(egui::Margin::symmetric(12.0, 10.0)),
-                )
-                .resizable(true)
-                .default_width(w)
-                .min_width(300.0)
-                .max_width((ctx.screen_rect().width() * 0.5).max(360.0))
-                .show(ctx, |ui| {
-                    ui.add_enabled_ui(editing_enabled, |ui| self.ui_project_files(ui));
-                });
-        }
-        if show_log && wide {
-            let w = (ctx.screen_rect().width() * 0.36).clamp(300.0, 560.0);
-            egui::SidePanel::right("log_side")
-                .frame(log_frame)
-                .resizable(true)
-                .default_width(w)
-                .min_width(280.0)
-                .max_width(ctx.screen_rect().width() * 0.6)
-                .show(ctx, |ui| self.ui_log(ui));
-        } else if show_log {
-            let h = (ctx.screen_rect().height() * 0.34).clamp(160.0, 460.0);
-            egui::TopBottomPanel::bottom("log_bottom")
-                .frame(log_frame)
-                .resizable(true)
-                .default_height(h)
-                .min_height(120.0)
-                .show(ctx, |ui| self.ui_log(ui));
-        }
-
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::none()
-                    .fill(PANEL)
-                    .inner_margin(egui::Margin::symmetric(12.0, 10.0)),
-            )
-            .show(ctx, |ui| {
-                // One scroll state per tab: sharing it made a short tab open
-                // half-scrolled after visiting a long one.
-                egui::ScrollArea::vertical()
-                    .id_source(self.tab.label())
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.add_space(4.0);
-                        let max_w = if self.tab == Tab::Projects {
-                            1500.0
-                        } else {
-                            CONTENT_MAX_W
-                        };
-                        centered_column_w(ui, max_w, |ui| {
-                            ui.add_enabled_ui(editing_enabled, |ui| {
-                                let m = Metrics::for_width(ui.available_width() - 28.0);
-                                match self.tab {
-                                    Tab::Projects => self.ui_projects(ui, &m),
-                                    Tab::Compile => self.ui_compile(ui, &m),
-                                    Tab::Csg => self.ui_csg(ui, &m),
-                                    Tab::Bsp => self.ui_bsp(ui, &m),
-                                    Tab::Vis => self.ui_vis(ui, &m),
-                                    Tab::Rad => self.ui_rad(ui, &m),
-                                    Tab::Analysis => self.ui_analysis(ui, &m),
-                                    Tab::Advice => self.ui_advice(ui),
-                                }
-                            });
-                        });
-                    });
-            });
+        self.workspace(ctx);
     }
 }
 

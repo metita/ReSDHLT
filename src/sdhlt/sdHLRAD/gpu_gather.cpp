@@ -70,6 +70,7 @@ namespace
         std::vector< rad::gpu::gather_result_gpu > results;
         int style_to_compact[ALLSTYLES];
         std::vector< int > compact_to_style;
+        std::vector< int > ordered_styles;
 
         gpu_gather_data () : rowbytes (0)
         {
@@ -102,6 +103,7 @@ namespace
         size_t bytes;
         uint64_t direct_key = 0;
         std::vector<uint32_t> dirty;
+        std::vector<std::pair<uint32_t, uint32_t>> direct_copies;
     };
     gpu_chunk *g_active_chunk = NULL;                       // the one ChunkCollect/ChunkFinish work on
     const gpu_chunk *g_apply_chunk = NULL;                  // the one GpuGatherApply reads
@@ -603,10 +605,10 @@ void GpuGatherApply (vec3_t *sample, byte *styles)
 
     // The same tail the CPU gather ends with: ascending style order, coring
     // threshold, style slot assignment, discarded light bookkeeping.
-    for (int style = 0; style < ALLSTYLES; style++)
+    for (int style : d.ordered_styles)
     {
         const int compact = d.style_to_compact[style];
-        if (compact < 0 || !(r.touched & (1u << compact)))
+        if (!(r.touched & (1u << compact)))
         {
             continue;
         }
@@ -722,6 +724,48 @@ namespace
         }
         void *state = &c.state[(size_t)i * RadGpuFaceStateSize ()];
         RadGpuFaceEnd (c.base + i, state);
+    }
+
+    // Identical gathers occur frequently where extra samples are nudged
+    // back onto an edge. PVS rows are already interned by content per chunk.
+    // Include the addressed face (PCF frame and texlightgap) and miptex
+    // (CPU replay), not just the position and normal used for AO.
+    void CompactDirectItems (gpu_chunk &c)
+    {
+        const bool partial = !c.dirty.empty ();
+        const size_t n = partial ? c.dirty.size () : c.items.size ();
+        if (n < 64 || c.items.size () > UINT32_MAX) return;
+        size_t capacity = 1;
+        while (capacity < n && capacity < (1u << 20)) capacity *= 2;
+        std::vector<uint32_t> slots (capacity, UINT32_MAX);
+        // Compact in place for partial sample-cache hits. Otherwise reuse the
+        // very same dispatch/scatter path, preserving the original face order.
+        if (!partial) c.dirty.resize (n);
+        size_t unique = 0;
+        for (size_t i = 0; i < n; ++i)
+        {
+            const uint32_t k = partial ? c.dirty[i] : (uint32_t)i;
+            const auto &item = c.items[k];
+            uint32_t key = (uint32_t)item.face;
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                uint32_t bits;
+                memcpy (&bits, &item.pos[axis], sizeof bits);
+                key = (key ^ bits) * 2654435761u;
+            }
+            uint32_t &slot = slots[(key ^ (key >> 16)) & (capacity - 1)];
+            // A collision can only evict a candidate. Reuse requires bitwise
+            // identity of the entire shader input, including the lighting cone.
+            if (slot != UINT32_MAX && c.item_miptex[slot] == c.item_miptex[k] &&
+                !memcmp (&item, &c.items[slot], sizeof item))
+            {
+                c.direct_copies.emplace_back (k, slot);
+                continue;
+            }
+            slot = k;
+            c.dirty[unique++] = k;
+        }
+        c.dirty.resize (unique == c.items.size () ? 0 : unique);
     }
 
     // Dispatches the items collected for one chunk. Returns false if the
@@ -929,6 +973,17 @@ namespace
         return n;
     }
 
+    // Scatter only after both CPU fallback stages. A representative may have
+    // near-emitter contributions, a studio replay, or both. Replicate its
+    // final style bits and dependency mask along with all the radiance values.
+    void ExpandDirectItems (gpu_chunk &c)
+    {
+        for (const auto &copy : c.direct_copies)
+            c.results[copy.first] = c.results[copy.second];
+        c.direct_copies.clear ();
+        c.dirty.clear ();
+    }
+
     // Keep simple BSP samples together, so only batches near studio models
     // or opaque brushes pay for a second traversal. Bound the ray budget for
     // high AO levels on older devices that are subject to Windows TDR.
@@ -947,7 +1002,7 @@ namespace
         c.ao_alphas[k] = (float)RadGpuComputeAO_CPU (pos, normal);
     }
 
-    void ComputeChunkAO (gpu_chunk &c, bool &ao_gpu_active)
+    void ComputeChunkAO (gpu_chunk &c, bool &ao_gpu_active, bool on_device_thread)
     {
         if (!g_ao_enable || !g_ao_all || c.items.empty ())
         {
@@ -1066,7 +1121,14 @@ namespace
         if (!g_ao_cpu_items.empty ())
         {
             g_ao_chunk = &c;
-            RunThreadsOnIndividual ((int)g_ao_cpu_items.size (), false, ComputeAOCpuOne);
+            // The main thread may already own the RAD worker pool. A rare
+            // unsupported ray on the device path must not re-enter the pool.
+            if (on_device_thread)
+            {
+                for (int idx = 0; idx < (int)g_ao_cpu_items.size (); ++idx)
+                    ComputeAOCpuOne (idx);
+            }
+            else RunThreadsOnIndividual ((int)g_ao_cpu_items.size (), false, ComputeAOCpuOne);
             g_ao_chunk = NULL;
             g_ao_cpu_items.clear ();
         }
@@ -1136,7 +1198,7 @@ namespace
             out = fopen (tmp.c_str (), "wbx");
             writable = out != nullptr;
         }
-        void run (gpu_chunk &c, bool &gpu)
+        void run (gpu_chunk &c, bool &gpu, bool on_device_thread = false)
         {
             const double start = I_FloatTime ();
             bool hit = false;
@@ -1177,7 +1239,7 @@ namespace
             else
             {
                 const bool before = gpu;
-                ComputeChunkAO (c, gpu);
+                ComputeChunkAO (c, gpu, on_device_thread);
                 if (before != gpu) writable = false;
             }
             if (writable)
@@ -1267,6 +1329,8 @@ bool GpuBuildFacelights ()
     // The face_gap table is needed by the CPU near-pair resolver as well as by
     // the kernel, so keep a copy; gather_begin only reads the scene.
     g_face_gap = scene.face_gap;
+    g_data->ordered_styles = g_data->compact_to_style;
+    std::sort (g_data->ordered_styles.begin (), g_data->ordered_styles.end ());
 
     Log ("BuildFacelights (GPU: %s, %d lights in %d lit leaves):\n",
          rad::gpu::device_name ().c_str (), (int)scene.lights.size (), (int)scene.lightleafs.size ());
@@ -1324,6 +1388,7 @@ bool GpuBuildFacelights ()
     size_t chunk_ceiling = GATHER_CHUNK_ITEMS / factor;
     size_t totalsamples = 0;
     size_t totalstudio = 0;
+    size_t direct_copies = 0;
     double t_collect = 0, t_finish = 0, t_near = 0, t_studio = 0, t_ao = 0;
     bool ok = true;
 
@@ -1401,6 +1466,8 @@ bool GpuBuildFacelights ()
             return true;
         }
         if (direct_cache.restore (c)) return true;
+        CompactDirectItems (c);
+        direct_copies += c.direct_copies.size ();
         // Only the PVS changes between chunks of this immutable scene.
         const uint32_t stride_words = (uint32_t)((g_data->rowbytes + 3) / 4 + 1);
         std::vector< uint32_t > pvs_words (c.pvs_rows.size () * stride_words, 0);
@@ -1492,6 +1559,7 @@ bool GpuBuildFacelights ()
             t_near += I_FloatTime () - t2;
             double ts1 = I_FloatTime ();
             totalstudio += ResolveStudioItems (*cur);
+            ExpandDirectItems (*cur);
             t_studio += I_FloatTime () - ts1;
             double tao1 = I_FloatTime ();
             ao_cache.run (*cur, ao_gpu_active);
@@ -1536,6 +1604,7 @@ bool GpuBuildFacelights ()
             t_near += I_FloatTime () - t4;
             double ts2 = I_FloatTime ();
             totalstudio += ResolveStudioItems (*cur);
+            ExpandDirectItems (*cur);
             t_studio += I_FloatTime () - ts2;
             double tao2 = I_FloatTime ();
             ao_cache.run (*cur, ao_gpu_active);
@@ -1562,13 +1631,28 @@ bool GpuBuildFacelights ()
     else
     {
     std::unique_ptr< gpu_chunk > cur;
+    // Serialize Vulkan submissions on one worker. While both lighting
+    // kernels run, the main pool can place samples and finish earlier faces.
+    // Keep CPU-heavy AO fallback on the original pool.
+    const bool pipe_ao = ao_gpu_active && g_data->cached.empty () &&
+        (g_data->ao_models || !scene.studio_box_ofs);
+    auto run_device = [&](gpu_chunk &c) {
+        if (!dispatch (c)) return false;
+        if (pipe_ao)
+        {
+            const double started = I_FloatTime ();
+            ao_cache.run (c, ao_gpu_active, true);
+            t_ao += I_FloatTime () - started;
+        }
+        return true;
+    };
     std::thread worker;
     bool device_ok = false;
     if (base < g_numfaces)
     {
         cur = collect ();
         gpu_chunk *c = cur.get ();
-        worker = std::thread ([&device_ok, &dispatch, c]() { device_ok = dispatch (*c); });
+        worker = std::thread ([&device_ok, &run_device, c]() { device_ok = run_device (*c); });
     }
     while (cur)
     {
@@ -1596,7 +1680,7 @@ bool GpuBuildFacelights ()
         if (next)
         {
             gpu_chunk *c = next.get ();
-            worker = std::thread ([&device_ok, &dispatch, c]() { device_ok = dispatch (*c); });
+            worker = std::thread ([&device_ok, &run_device, c]() { device_ok = run_device (*c); });
         }
 
         // The near pairs the device handed back, on the thread pool while the
@@ -1609,15 +1693,19 @@ bool GpuBuildFacelights ()
         // reference CPU GatherSampleLight on the thread pool.
         double ts = I_FloatTime ();
         totalstudio += ResolveStudioItems (*cur);
+        ExpandDirectItems (*cur);
         t_studio += I_FloatTime () - ts;
 
         direct_cache.save (*cur);
         direct_cache.record_faces (*cur);
 
         // -aoall: retry unsupported samples on the CPU.
-        double tao = I_FloatTime ();
-        if (g_data->cached.empty ()) ao_cache.run (*cur, ao_gpu_active);
-        t_ao += I_FloatTime () - tao;
+        if (!pipe_ao && g_data->cached.empty ())
+        {
+            const double tao = I_FloatTime ();
+            ao_cache.run (*cur, ao_gpu_active);
+            t_ao += I_FloatTime () - tao;
+        }
 
         // Second half: the blur, the patch accumulation and the lightmap
         // write, each face reading the results the device just produced.
@@ -1663,6 +1751,8 @@ bool GpuBuildFacelights ()
         return false;
     }
 
+    if (g_profile && direct_copies)
+        Log ("  Direct gather: reused %zu identical work items\n", direct_copies);
     Log ("  %d samples, %d dispatches, %.2fs on the device (slowest %.3fs)\n",
          (int)totalsamples, (int)dispatches, spent, slowest);
     Log ("  collect %.2fs, near pairs %.2fs, studio %.2fs (%d items), ao %.2fs, finish %.2fs\n",

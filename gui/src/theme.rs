@@ -8,19 +8,19 @@ use egui::{Color32, Rounding, Stroke};
 
 // ---------------------------------------------------------------- palette
 
-pub const BG: Color32 = Color32::from_rgb(0x0F, 0x11, 0x15);
-pub const PANEL: Color32 = Color32::from_rgb(0x14, 0x17, 0x1D);
-pub const CARD: Color32 = Color32::from_rgb(0x1A, 0x1E, 0x26);
-pub const CARD_HI: Color32 = Color32::from_rgb(0x22, 0x27, 0x31);
-pub const LINE: Color32 = Color32::from_rgb(0x2A, 0x30, 0x3B);
-pub const TEXT: Color32 = Color32::from_rgb(0xE6, 0xE9, 0xEF);
-pub const MUTED: Color32 = Color32::from_rgb(0x8B, 0x93, 0xA1);
+pub const BG: Color32 = Color32::from_rgb(0x0D, 0x12, 0x19);
+pub const PANEL: Color32 = Color32::from_rgb(0x11, 0x18, 0x22);
+pub const CARD: Color32 = Color32::from_rgb(0x18, 0x22, 0x2E);
+pub const CARD_HI: Color32 = Color32::from_rgb(0x21, 0x30, 0x40);
+pub const LINE: Color32 = Color32::from_rgb(0x2B, 0x3A, 0x4B);
+pub const TEXT: Color32 = Color32::from_rgb(0xED, 0xF4, 0xFA);
+pub const MUTED: Color32 = Color32::from_rgb(0xAA, 0xBA, 0xCB);
 // 4.68:1 against CARD, the lightest surface it is drawn on. This keeps even
 // the 11.5 px command previews above WCAG AA's 4.5:1 normal-text threshold.
-pub const FAINT: Color32 = Color32::from_rgb(0x80, 0x88, 0x96);
-pub const ACCENT: Color32 = Color32::from_rgb(0x5A, 0xA9, 0xFF);
-pub const ACCENT_DEEP: Color32 = Color32::from_rgb(0x1E, 0x4C, 0x84);
-pub const OK: Color32 = Color32::from_rgb(0x4E, 0xD0, 0x8A);
+pub const FAINT: Color32 = Color32::from_rgb(0x91, 0xA5, 0xBA);
+pub const ACCENT: Color32 = Color32::from_rgb(0x54, 0xE1, 0xC2);
+pub const ACCENT_DEEP: Color32 = Color32::from_rgb(0x16, 0x42, 0x3F);
+pub const OK: Color32 = Color32::from_rgb(0x6C, 0xE5, 0xA2);
 pub const WARN: Color32 = Color32::from_rgb(0xF0, 0xB4, 0x29);
 pub const ERR: Color32 = Color32::from_rgb(0xF0, 0x6B, 0x6B);
 
@@ -70,8 +70,8 @@ pub fn apply(ctx: &egui::Context) {
     w.inactive.rounding = Rounding::same(ROUND);
     w.inactive.expansion = 0.0;
 
-    w.hovered.bg_fill = Color32::from_rgb(0x2B, 0x32, 0x3E);
-    w.hovered.weak_bg_fill = Color32::from_rgb(0x2B, 0x32, 0x3E);
+    w.hovered.bg_fill = Color32::from_rgb(0x2C, 0x40, 0x51);
+    w.hovered.weak_bg_fill = Color32::from_rgb(0x2C, 0x40, 0x51);
     w.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT.linear_multiply(0.7));
     w.hovered.fg_stroke = Stroke::new(1.2_f32, Color32::WHITE);
     w.hovered.rounding = Rounding::same(ROUND);
@@ -105,9 +105,9 @@ pub fn apply(ctx: &egui::Context) {
     use egui::{FontFamily::Monospace, FontFamily::Proportional, FontId, TextStyle};
     style.text_styles = [
         (TextStyle::Heading, FontId::new(19.0, Proportional)),
-        (TextStyle::Body, FontId::new(13.5, Proportional)),
-        (TextStyle::Button, FontId::new(13.5, Proportional)),
-        (TextStyle::Small, FontId::new(11.5, Proportional)),
+        (TextStyle::Body, FontId::new(14.0, Proportional)),
+        (TextStyle::Button, FontId::new(14.0, Proportional)),
+        (TextStyle::Small, FontId::new(12.0, Proportional)),
         (TextStyle::Monospace, FontId::new(12.0, Monospace)),
     ]
     .into();

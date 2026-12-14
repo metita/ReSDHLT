@@ -165,6 +165,8 @@ jobs:
             }
             Copy-Item "gui/ReSDHLT-AO-CPU.cmd" $pkg -Force
             New-Item -ItemType Directory -Force -Path "$pkg/docs" | Out-Null
+            New-Item -ItemType Directory -Force -Path "$pkg/media" | Out-Null
+            Copy-Item "media/workspace.png", "media/banner.png" "$pkg/media/" -Force
             Copy-Item "docs/FINAL_LIGHTING.md" "$pkg/docs/" -Force
             if (Test-Path "gui/LEEME.txt") { Copy-Item "gui/LEEME.txt" $pkg -Force }
 
