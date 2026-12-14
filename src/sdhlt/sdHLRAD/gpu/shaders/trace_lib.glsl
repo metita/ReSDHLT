@@ -170,6 +170,32 @@ int traceLine(float segSX, float segSY, float segSZ,
                 }
                 int nearChild = side ? tn.child1 : tn.child0;
                 int farChild = side ? tn.child0 : tn.child1;
+#ifdef SINGLE_STYLE
+                // A terminal near half would immediately pop this same far
+                // segment. Consume it inline while retaining the exact nested
+                // midpoint and the original overflow and coplanar semantics.
+                if (nearChild < 0 && nearChild != CONTENTS_SKY)
+                {
+                    if (nearChild == CONTENTS_SOLID || (linecontent != 0 && nearChild != linecontent))
+                        return CONTENTS_SOLID;
+                    linecontent = nearChild;
+                    node = farChild;
+                    curStartX = midX;
+                    curStartY = midY;
+                    curStartZ = midZ;
+                    continue;
+                }
+                // After entering a medium, another leaf of the same type
+                // cannot change the result. The near half still ends at mid.
+                if (linecontent != 0 && farChild == linecontent && watermark < 0)
+                {
+                    node = nearChild;
+                    curStopX = midX;
+                    curStopY = midY;
+                    curStopZ = midZ;
+                    continue;
+                }
+#endif
                 stackNode[top] = farChild;
                 stackSX[top] = midX;
                 stackSY[top] = midY;
