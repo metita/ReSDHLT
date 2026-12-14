@@ -1,4 +1,22 @@
 // Shared studio/opaque geometry trace. The caller provides faceGap[] and studioBoxOfs.
+#ifdef AO_THREADED_BVH
+// A single AO ray can test hundreds of nodes. Compute its slab coefficients
+// once and keep parallel axes inclusive, including origins on the boundary.
+vec3 aoInvDir;
+bvec3 aoParallel;
+bool segHitsAABB(float sx, float sy, float sz, float ex, float ey, float ez, uint base)
+{
+    vec3 origin = vec3(sx, sy, sz);
+    vec3 lo = vec3(faceGap[base], faceGap[base + 1u], faceGap[base + 2u]);
+    vec3 hi = vec3(faceGap[base + 3u], faceGap[base + 4u], faceGap[base + 5u]);
+    vec3 a = (lo - origin) * aoInvDir;
+    vec3 b = (hi - origin) * aoInvDir;
+    vec3 nearT = mix(min(a, b), mix(vec3(0), vec3(2), lessThan(origin, lo)), aoParallel);
+    vec3 farT = mix(max(a, b), mix(vec3(1), vec3(-1), greaterThan(origin, hi)), aoParallel);
+    return max(max(nearT.x, nearT.y), max(nearT.z, 0.0))
+        <= min(min(farT.x, farT.y), min(farT.z, 1.0));
+}
+#else
 bool segHitsAABB(float sx, float sy, float sz, float ex, float ey, float ez, uint base)
 {
     float minX = faceGap[base + 0u];
@@ -58,6 +76,8 @@ bool segHitsAABB(float sx, float sy, float sz, float ex, float ey, float ez, uin
     return true;
 }
 
+#endif
+
 const float STUDIO_BARY_EPSILON = 0.01;
 const float STUDIO_COPLANAR_EPSILON = 0.25;
 const float STUDIO_NEAR_SHADOW_EPSILON = 1.5;
@@ -67,6 +87,12 @@ int traceStudio(float sx, float sy, float sz, float ex, float ey, float ez)
 {
     if (studioBoxOfs == 0u)
         return 0;
+#ifdef AO_THREADED_BVH
+    vec3 delta = vec3(ex - sx, ey - sy, ez - sz);
+    aoParallel = lessThan(abs(delta), vec3(1e-8));
+    aoInvDir = 1.0 / mix(delta, vec3(1), aoParallel);
+    uint remaining = aoModelMask;
+#endif
     // Global union AABB early-out (at studioBoxOfs + 3)
     if (!segHitsAABB(sx, sy, sz, ex, ey, ez, studioBoxOfs + 3u))
         return 0;
@@ -92,8 +118,13 @@ int traceStudio(float sx, float sy, float sz, float ex, float ey, float ez)
     for (uint m = 0u; m < nmodels; m++)
     {
 #ifdef AO_THREADED_BVH
-        if (m < 32u && (aoModelMask & (1u << (m & 31u))) == 0u)
-            continue;
+        // candidateModels returns all bits for larger scenes.
+        if (nmodels <= 32u)
+        {
+            if (remaining == 0u) break;
+            m = uint(findLSB(remaining));
+            remaining &= remaining - 1u;
+        }
 #endif
         uint mbase = studioBoxOfs + 9u + m * 12u;
         if (!segHitsAABB(sx, sy, sz, ex, ey, ez, mbase))

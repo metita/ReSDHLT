@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+- Resolve model paths relative to the source map when the GUI compiles to a separate output directory. Honor explicit RAD and game paths first. Show the detected path in the command preview and build log.
+- Reduce GPU ambient occlusion work for studio models by iterating candidate bits and reusing ray coefficients. Adapt the batch size on NVIDIA GPUs while retaining the initial probe and a bounded ray count. Cinema keeps PCF 4, AO level 5 and 16 bounces.
+- Allow direct lighting batches to grow gradually after a transient slowdown. Eight consecutive fast batches at the current limit are required for each increase.
+
 ## [1.0.0] - 2026-12-14
 
 - Redesign the bilingual desktop workspace around map selection, quality, destination and progress. Add Ctrl+O and diagnostic hints.

@@ -778,6 +778,8 @@ namespace
         const bool partial = !c.dirty.empty ();
         const size_t total = partial ? c.dirty.size () : c.items.size ();
         std::vector<rad::gpu::work_item_gpu> compact;
+        const size_t hard_limit = GATHER_CHUNK_ITEMS / ((size_t)g_pcf * g_pcf);
+        unsigned fast_batches = 0;
         for (size_t base = 0; base < total;)
         {
             const size_t count = qmin (total - base, chunk_hint);
@@ -821,8 +823,21 @@ namespace
             }
             base += count;
 
-            // A dispatch that ran long ratchets the ceiling down for good: the
-            // average says little here, so the run is paced by the worst chunk.
+            // Shrink immediately after a slow dispatch. One transient stall
+            // can otherwise pin the entire map to a few hundred items. Only
+            // recover on sustained headroom at the cap, never past the PCF
+            // budget. A short tail batch is not evidence of headroom.
+            if (count == chunk_ceiling && chunk_ceiling < hard_limit &&
+                elapsed < GATHER_TARGET_SECONDS * 0.5 && elapsed > 1e-6)
+            {
+                if (++fast_batches == 8)
+                {
+                    chunk_ceiling = qmin (hard_limit, chunk_ceiling + chunk_ceiling / 8);
+                    fast_batches = 0;
+                }
+            }
+            else
+                fast_batches = 0;
             if (elapsed > GATHER_CEILING_SECONDS)
             {
                 const double scaled = (double)count * (GATHER_CEILING_SECONDS / elapsed);
@@ -1065,11 +1080,18 @@ namespace
             }
             const size_t directions = (size_t)g_numskynormals[g_ao_level];
             const size_t budget = models ? 524288u : 4194304u;
-            const size_t limit = qmin (AO_BATCH_SAMPLES, budget / directions);
+            // At AO5 a fixed model budget only fills eight 64-lane groups.
+            // Probe each chunk at the original size before growing on fast
+            // devices. Keep an absolute ray cap even after very cheap batches.
+            const size_t initial = qmin (AO_BATCH_SAMPLES, budget / directions);
+            // Keep the existing watchdog budget on other drivers, including Polaris.
+            const bool grow = models && rad::gpu::device_name ().find ("NVIDIA") != std::string::npos;
+            const size_t ceiling = grow ? qmin (AO_BATCH_SAMPLES, size_t (4194304) / directions) : initial;
+            size_t limit = initial;
             std::vector< rad::gpu::ao_sample > batch;
             std::vector< float > alphas;
-            batch.reserve (limit);
-            for (size_t base = 0; base < indices.size (); base += limit)
+            batch.reserve (ceiling);
+            for (size_t base = 0; base < indices.size (); )
             {
                 const size_t n = qmin (indices.size () - base, limit);
                 batch.resize (n);
@@ -1083,6 +1105,7 @@ namespace
                     batch[i].normal[1] = it.normal[1];
                     batch[i].normal[2] = it.normal[2];
                 }
+                const double started = I_FloatTime ();
                 if (rad::gpu::ao_run (batch.data (), n, models, (float)g_ao_scale, (float)g_ao_gain,
                                       (float)g_ao_opacity, (float)g_ao_minweight, alphas))
                 {
@@ -1113,6 +1136,12 @@ namespace
                     }
                     break;
                 }
+                base += n;
+                const double elapsed = I_FloatTime () - started;
+                if (elapsed < 0.030 && limit < ceiling)
+                    limit = qmin (limit * 2, ceiling);
+                else if (elapsed > 0.100 && limit > initial)
+                    limit = qmax (limit / 2, initial);
             }
         };
         dispatch_ao (gpu_indices, false);
