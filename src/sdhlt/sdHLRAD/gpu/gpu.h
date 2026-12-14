@@ -259,7 +259,8 @@ namespace rad
                           const std::vector<uint32_t> &row_offsets,
                           const std::vector<uint32_t> &emitters,
                           const std::vector<float> &factors,
-                          std::vector<bounce_result> &results);
+                          std::vector<bounce_result> &results,
+                          uint32_t iterations, float epsilon, uint32_t &completed);
 
         // ===== ambient occlusion (-aoall) =====
         struct ao_sample

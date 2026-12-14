@@ -249,6 +249,12 @@ void main()
     WorkItem item = items[idx];
     bool diversify = (item.conePower != 1.0 || item.coneScale != 1.0);
     bool skyUsed = false;
+    // The last word follows the optional geometry block. Only opt-in
+    // configurations approximate visibility. Keep the central ray for every
+    // fine sky direction, even inside otherwise uniform coarse regions.
+    bool adapt = pcf > 1 && faceGap[faceGap.length() - 1] == 1.0;
+    float budget = adapt ? 0.25 : 0.0;
+    uvec2 lightMask = uvec2(0u);
     int anyOverflow = 0;
     uvec2 checkedTaps = uvec2(0u), validTaps = uvec2(0u);
 
@@ -397,10 +403,11 @@ void main()
                          && abs(L.di2x) <= EQUAL_EPSILON && abs(L.di2y) <= EQUAL_EPSILON
                          && abs(L.di2z) <= EQUAL_EPSILON))
                 {
+                    bool adaptiveSky = adapt && numSkyNormals > 258u;
                     bool useCoarse = (pcf == 1 && numSkyNormals > 258u);
                     uint coarseSky[9];
                     uint coarseBlk[9];
-                    if (useCoarse)
+                    if (useCoarse || adaptiveSky)
                     {
                         for (int ci = 0; ci < 9; ci++)
                         {
@@ -428,11 +435,12 @@ void main()
                         if (dot1 <= NORMAL_EPSILON)
                             continue;
                         bool needTrace = true;
+                        bool skipFilter = false;
                         if (allCoarseSky)
                         {
                             needTrace = false;
                         }
-                        else if (useCoarse && j >= 258u)
+                        else if ((useCoarse || adaptiveSky) && j >= 258u)
                         {
                             uint p = floatBitsToUint(skyNormals[numSkyNormals * 4u + j]);
                             uint v0 = p & 511u;
@@ -442,7 +450,10 @@ void main()
                                 && ((coarseSky[v1 >> 5u] & (1u << (v1 & 31u))) != 0u)
                                 && ((coarseSky[v2 >> 5u] & (1u << (v2 & 31u))) != 0u))
                             {
-                                needTrace = false;
+                                // Only fully visible PCF parents can certify an
+                                // interior. Mixed parents always use the full grid.
+                                skipFilter = adaptiveSky;
+                                needTrace = adaptiveSky;
                             }
                             else if (((coarseBlk[v0 >> 5u] & (1u << (v0 & 31u))) != 0u)
                                 && ((coarseBlk[v1 >> 5u] & (1u << (v1 & 31u))) != 0u)
@@ -515,12 +526,14 @@ void main()
                         siz *= s2;
                         if (diversify)
                             dot1 = item.coneScale * pow(dot1, item.conePower);
-                        if (pcf > 1)
+                        if (pcf > 1 && !skipFilter)
                         {
                             float visibility = pcfVisibility(item, vec3(snx, sny, snz), true,
                                                              checkedTaps, validTaps, anyOverflow);
                             if (visibility <= 0.0)
                                 continue;
+                            if (adaptiveSky && j < 258u && visibility == 1.0)
+                                coarseSky[j >> 5u] |= (1u << (j & 31u));
                             dot1 *= visibility;
                         }
 #ifdef SINGLE_STYLE
@@ -543,8 +556,15 @@ void main()
             // point / spotlight / surface
             if (item.step != L.topatch)
                 continue;
+            // A direct light can brighten from zero or cross the light
+            // cutoff on the next bake. Hash its flat index modulo 64, so
+            // collisions only cause extra invalidations, never missed rays.
             if (L.ix == 0.0 && L.iy == 0.0 && L.iz == 0.0)
+            {
+                if (L.type != EMIT_SURFACE)
+                    lightMask[(li >> 5) & 1] |= 1u << uint(li & 31);
                 continue;
+            }
 
             float dx = L.ox - item.px;
             float dy = L.oy - item.py;
@@ -665,9 +685,20 @@ void main()
             // the cpu gather skips the same lights: what they could add is
             // below one thousandth of a lightmap step, the ray is not
             if (max(max(addX, addY), addZ) < uintBitsToFloat(lightSkipBits))
+            {
+                if (L.type != EMIT_SURFACE)
+                    lightMask[(li >> 5) & 1] |= 1u << uint(li & 31);
                 continue;
+            }
 
-            if (pcf > 1)
+            // For dim contributions spend at most 0.25 linear RGB units
+            // of aggregate pre-bounce error per receiver. Even an occluded
+            // central ray consumes its share. Brighter lights use full PCF.
+            float energy = max(max(abs(addX), abs(addY)), abs(addZ));
+            bool singleTap = adapt && energy <= 0.02 && energy <= budget;
+            if (singleTap)
+                budget -= energy;
+            if (pcf > 1 && !singleTap)
             {
                 float visibility = pcfVisibility(item, vec3(L.ox, L.oy, L.oz), false,
                                                  checkedTaps, validTaps, anyOverflow);
@@ -699,6 +730,8 @@ void main()
                     continue;
             }
 
+            if (L.type != EMIT_SURFACE)
+                lightMask[(li >> 5) & 1] |= 1u << uint(li & 31);
 #ifdef SINGLE_STYLE
             adds0X += addX;
             adds0Y += addY;
@@ -728,6 +761,6 @@ void main()
 #endif
     results[idx].touched = touched;
     results[idx].pad0 = uint(anyOverflow);
-    results[idx].pad1 = 0u;
-    results[idx].pad2 = 0u;
+    results[idx].pad1 = lightMask.x;
+    results[idx].pad2 = lightMask.y;
 }

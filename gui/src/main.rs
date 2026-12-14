@@ -3574,6 +3574,46 @@ impl App {
             );
         });
 
+        card(
+            ui,
+            tr("Aceleración opcional"),
+            tr("Las opciones aproximadas pueden cambiar la iluminación. Compara el resultado antes de publicar."),
+            |ui| {
+                let cache = self.opts.can_cache_lights();
+                ui.add_enabled_ui(cache, |ui| {
+                    toggle_row(ui, m, tr("Caché de luces"),
+                        tr("Reutiliza iluminación directa al editar luces puntuales o focos en mapas con un solo estilo de luz. RAD comprueba si los datos siguen siendo válidos. Requiere que la iluminación directa se ejecute en Vulkan."),
+                        Some("-lightcache"), &mut self.opts.light_cache);
+                });
+                if !cache {
+                    hint(ui, m, tr("Activa Caché incremental, GPU y Gather directo. Usa oclusión global o desactívala."), MUTED);
+                }
+                let shadows = self.opts.can_adapt_shadows();
+                ui.add_enabled_ui(shadows, |ui| {
+                    toggle_row(ui, m, tr("Sombras adaptativas"),
+                        tr("Reduce las muestras en contribuciones débiles de luz y ajusta el muestreo del cielo difuso. Comprueba las sombras finas y las aberturas pequeñas."),
+                        Some(tr("aprox.")), &mut self.opts.adaptive_shadows);
+                });
+                if !shadows {
+                    hint(ui, m, tr("Usa PCF 2 o superior. El filtrado adaptativo del cielo también requiere cielo suave de nivel 5 o superior."), MUTED);
+                }
+                let bounce = self.opts.can_bounce_on_gpu();
+                ui.add_enabled_ui(bounce, |ui| {
+                    toggle_row(ui, m, tr("Rebotes GPU"),
+                        tr("Calcula varios rebotes en Vulkan cuando el mapa es compatible. La precisión de la GPU puede modificar el redondeo de los colores."),
+                        Some(tr("aprox.")), &mut self.opts.gpu_bounces);
+                });
+                if !bounce {
+                    hint(ui, m, tr("Activa GPU y Transferencias Sparse y elige al menos dos rebotes."), MUTED);
+                }
+                ui.add_enabled_ui(self.opts.bounce >= 2, |ui| {
+                    toggle_row(ui, m, tr("Convergencia"),
+                        tr("Detiene los rebotes cuando la variación máxima de luz por canal en los parches llega a 0,01 o menos. Solo se aplica en rutas compatibles con dos o más rebotes."),
+                        Some(tr("aprox.")), &mut self.opts.early_convergence);
+                });
+            },
+        );
+
         self.ui_extra(ui, "RAD");
     }
 

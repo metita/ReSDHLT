@@ -1,4 +1,25 @@
-# Final lighting beta 0.26.0-beta.1
+# Final lighting beta 0.27.0-beta.1
+
+All four new options are off by default. The direct cache preserves accumulation order. The other controls can affect the output, so compare in-game before publishing.
+
+## Direct sample cache
+
+Use -lightcache -incremental with Vulkan gathering, fixed sampling and a single compact style. The extra .bsp.lightcache file holds 24 bytes per sample plus keys and checksums. Musicbox used 69.6 MB for this file. Keep the path stable and allow room for a temporary copy.
+
+The gather shader stores a 64-bit dependency mask with the RGB result. An energy change to point/spot light i invalidates samples depending on bit i modulo 64. Collisions can only increase the number of samples retraced. Zero and sub-threshold contributions are marked to handle later increases in intensity. CPU replays depend on every bit. The device evaluates all lights for each dirty sample in original order. Near-emitter indices are remapped before CPU resolution. Keys include the scene, batch sample layout and PVS contents. A missing, stale, truncated or corrupt record triggers recomputation.
+
+Changes to sky and texture light energy invalidate the direct cache. Geometry, model, light pose or style edits can do so too. With adaptive shadows every energy change invalidates direct lighting because lights share the per-receiver budget. The cache does not skip sample placement, patch lighting, filtering or bounces.
+
+## Adaptive shadows
+
+At PCF 2–8, -adaptshadows uses the center test for dim contributions (up to 0.02 linear units per contribution, 0.25 cumulative budget per sample). For diffuse sky level 5 and higher, it can skip additional PCF rays after three fully visible parents. It retains the center trace. These thresholds do not bound the final gamma-corrected lightmap error. Check thin railings, grilles, small openings and foliage.
+
+## Indirect lighting
+
+Use -gpubounces with -gpu, -gpuauto or -gpu-transfers. Compatible single-style, non-RGB scenes keep the transfer graph resident and alternate between two result buffers. Unsupported graphs, including translucent patches, custom shadow styles and graphs over 33,554,432 entries, keep CPU accumulation. Floating point precision can change lightmap bytes. Uploads and graph conversion may dominate short solves.
+
+-converge N accepts a finite value from 0 to 1. It tests the largest absolute per-channel change in patch light after each eligible iteration. Zero requires an unchanged iterate. The GUI uses 0.01. Checking GPU convergence adds readback per iteration. Without it the GPU returns only the final iteration. Neither a speedup nor early termination is guaranteed.
+
 
 The Windows build uses x64 and AVX2 for RAD. The GPU backend uses Vulkan compute. Keep the GUI and tools directory together. Existing project settings are preserved when opening older profiles. Choose a preset to apply new defaults explicitly.
 
@@ -15,7 +36,7 @@ The Windows build uses x64 and AVX2 for RAD. The GPU backend uses Vulkan compute
 
 Use `-incremental` and keep the map path stable. CSG preserves the .inc graph. The new schema includes shadow geometry, model files, masked texture data, device and settings, and excludes ordinary light energy keys. Dynamic opaque styles bypass graph reuse. Earlier transfer files are rejected.
 
-Vulkan global AO writes a separate .bsp.aocache file. Each batch must match the scene fingerprint, AO parameters, positions, normals, ordering and backend, with an intact checksum. On a mismatch the remaining batches are computed again. A completed temporary file replaces the cache after the gather phase. These files are disposable and do not ship with the map. Disable incremental mode to bypass caches. Direct light and bounce accumulation still run after a light edit.
+Vulkan global AO writes a separate .bsp.aocache file. Each batch must match the scene fingerprint, AO parameters, positions, normals, ordering and backend, with an intact checksum. On a mismatch the remaining batches are computed again. A completed temporary file replaces the cache after the gather phase. These files are disposable and do not ship with the map. Disable incremental mode to bypass caches. Without -lightcache, direct lighting and bounce accumulation still run after a light edit.
 
 Use -profile for per-batch AO costs. Wall times for GPU dispatch, AO and CPU work can overlap. Do not add the reported phase timers to derive total elapsed time.
 
@@ -25,11 +46,14 @@ Use -profile for per-batch AO costs. Wall times for GPU dispatch, AO and CPU wor
 
 ## Reproduction
 
-Build the five tools, then run the following from the source root, adjusting the binary directory for your CMake configuration. The last two tests require Vulkan. The PCF test also accepts --reference-dir pointing to the previous RAD binary directory.
+Build the five tools, then run the following from the source root, adjusting the binary directory for your CMake configuration. All Python tests below except incremental_rad.py require Vulkan. The PCF test also accepts --reference-dir pointing to the previous RAD binary directory.
 
     python tests/incremental_rad.py --tools-dir build/local/bin
     python tests/pcf_gpu.py --tools-dir build/local/bin
     python tests/ao_cache.py --tools-dir build/local/bin
+    python tests/direct_cache.py --tools-dir build/local/bin
+    python tests/adaptive_shadows.py --tools-dir build/local/bin
+    python tests/gpu_bounces.py --tools-dir build/local/bin
     cargo test --locked --release --manifest-path gui/Cargo.toml --bin resdhlt-gui
 
 On Musicbox, use an isolated copy of the BSP and its matching texture lights, WAD, .ext and model assets. The comparison used the map's custom exposure. This setting triggers the existing warning for -scale other than 2 and is specific to the test. It is not a recommended default.

@@ -438,6 +438,8 @@ extern bool     g_estimate;
 extern char     g_source[_MAX_PATH];
 extern vec_t    g_fade;
 extern bool     g_incremental;
+extern bool     g_adaptive_shadows;
+extern bool     g_lightcache;
 extern int      RadVisMatrixMethodId();
 extern bool     g_circus;
 extern bool		g_allow_spread;

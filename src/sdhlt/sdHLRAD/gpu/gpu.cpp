@@ -1,5 +1,6 @@
 #include "gpu.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -878,7 +879,7 @@ namespace rad
                 if (g.bounce_pipeline)
                     return true;
                 return ensure_descriptor_pool_locked()
-                    && create_compute_pipeline(g_bounce_spirv, g_bounce_spirv_size, 5, 4,
+                    && create_compute_pipeline(g_bounce_spirv, g_bounce_spirv_size, 5, 8,
                                                "bounce", g.bounce_set_layout,
                                                g.bounce_pipeline_layout, g.bounce_pipeline);
             }
@@ -1969,11 +1970,13 @@ namespace rad
                           const std::vector<uint32_t> &row_offsets,
                           const std::vector<uint32_t> &emitters,
                           const std::vector<float> &factors,
-                          std::vector<bounce_result> &results)
+                          std::vector<bounce_result> &results,
+                          uint32_t iterations, float epsilon, uint32_t &completed)
         {
             std::lock_guard<std::mutex> lock(g_mutex);
+            completed = 0;
             results.clear();
-            if (patches.empty() || row_offsets.size() != patches.size() + 1
+            if (!iterations || patches.empty() || row_offsets.size() != patches.size() + 1
                 || emitters.size() != factors.size()
                 || patches.size() > UINT32_MAX || emitters.size() > UINT32_MAX)
             {
@@ -1983,6 +1986,16 @@ namespace rad
             if (!ensure_device_locked() || !ensure_bounce_pipeline_locked())
                 return false;
 
+            VkPhysicalDeviceProperties properties = {};
+            g.fn.GetPhysicalDeviceProperties(g.physical, &properties);
+            const size_t max_bytes = properties.limits.maxStorageBufferRange;
+            if (patches.size() > max_bytes / sizeof(bounce_patch)
+                || emitters.size() > max_bytes / sizeof(uint32_t)
+                || (patches.size() + 63) / 64 > properties.limits.maxComputeWorkGroupCount[0])
+            {
+                g.error = "bounce_batch: scene exceeds device limits";
+                return false;
+            }
             gpu_buffer patch_buf, offset_buf, emitter_buf, factor_buf;
             gpu_buffer result_buf, readback_buf;
             auto destroy_buffers = [&]()
@@ -2009,7 +2022,7 @@ namespace rad
                 || !upload(emitter_buf, emitters.data(),
                            emitters.size() * sizeof(uint32_t))
                 || !upload(factor_buf, factors.data(), factors.size() * sizeof(float))
-                || !create_buffer(result_buf, result_size,
+                || !create_buffer(result_buf, result_size * (iterations > 1 ? 2u : 1u),
                                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
                                       | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false)
@@ -2052,60 +2065,95 @@ namespace rad
             }
             g.fn.UpdateDescriptorSets(g.device, 5, writes, 0, nullptr);
 
-            g.fn.ResetCommandPool(g.device, g.command_pool, 0);
-            VkCommandBufferBeginInfo cbbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-            cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-            if (g.fn.BeginCommandBuffer(g.command_buffer, &cbbi) != VK_SUCCESS)
+            // Keep the graph and both light buffers on the device. One
+            // submission per iteration bounds watchdog exposure on older GPUs.
+            auto dispatch = [&](uint32_t iteration, bool read_back)
             {
-                g.error = "bounce_batch: vkBeginCommandBuffer failed";
-                destroy_buffers();
-                return false;
-            }
-            g.fn.CmdBindPipeline(g.command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                 g.bounce_pipeline);
-            g.fn.CmdBindDescriptorSets(g.command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                       g.bounce_pipeline_layout, 0, 1, &set, 0, nullptr);
-            const uint32_t count = (uint32_t)patches.size();
-            g.fn.CmdPushConstants(g.command_buffer, g.bounce_pipeline_layout,
-                                  VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(count), &count);
-            g.fn.CmdDispatch(g.command_buffer, (count + 63) / 64, 1, 1);
+                g.fn.ResetCommandPool(g.device, g.command_pool, 0);
+                VkCommandBufferBeginInfo cbbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+                cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                if (g.fn.BeginCommandBuffer(g.command_buffer, &cbbi) != VK_SUCCESS)
+                {
+                    g.error = "bounce_batch: vkBeginCommandBuffer failed";
+                    return false;
+                }
+                g.fn.CmdBindPipeline(g.command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                     g.bounce_pipeline);
+                g.fn.CmdBindDescriptorSets(g.command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                           g.bounce_pipeline_layout, 0, 1, &set, 0, nullptr);
+                const uint32_t count = (uint32_t)patches.size();
+                const uint32_t params[] = {count, iteration};
+                g.fn.CmdPushConstants(g.command_buffer, g.bounce_pipeline_layout,
+                                      VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params), params);
+                g.fn.CmdDispatch(g.command_buffer, (count + 63) / 64, 1, 1);
 
-            VkMemoryBarrier to_copy = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-            to_copy.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-            to_copy.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-            g.fn.CmdPipelineBarrier(g.command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                    VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &to_copy,
-                                    0, nullptr, 0, nullptr);
-            VkBufferCopy region = {0, 0, result_size};
-            g.fn.CmdCopyBuffer(g.command_buffer, result_buf.buffer, readback_buf.buffer,
-                               1, &region);
-            VkMemoryBarrier to_host = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-            to_host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            to_host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-            g.fn.CmdPipelineBarrier(g.command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                    VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &to_host,
-                                    0, nullptr, 0, nullptr);
-            if (g.fn.EndCommandBuffer(g.command_buffer) != VK_SUCCESS)
+                VkMemoryBarrier barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+                g.fn.CmdPipelineBarrier(g.command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                        0, 1, &barrier, 0, nullptr, 0, nullptr);
+                if (read_back)
+                {
+                    VkBufferCopy region = {(iteration & 1u) * result_size, 0, result_size};
+                    g.fn.CmdCopyBuffer(g.command_buffer, result_buf.buffer, readback_buf.buffer,
+                                       1, &region);
+                    VkMemoryBarrier to_host = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                    to_host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                    to_host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+                    g.fn.CmdPipelineBarrier(g.command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                            VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &to_host,
+                                            0, nullptr, 0, nullptr);
+                }
+                if (g.fn.EndCommandBuffer(g.command_buffer) != VK_SUCCESS)
+                {
+                    g.error = "bounce_batch: vkEndCommandBuffer failed";
+                    return false;
+                }
+
+                g.fn.ResetFences(g.device, 1, &g.fence);
+                VkSubmitInfo submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                submit.commandBufferCount = 1;
+                submit.pCommandBuffers = &g.command_buffer;
+                if (g.fn.QueueSubmit(g.queue, 1, &submit, g.fence) != VK_SUCCESS
+                    || g.fn.WaitForFences(g.device, 1, &g.fence, VK_TRUE, GPU_FENCE_TIMEOUT_NS) != VK_SUCCESS)
+                {
+                    g.error = "bounce_batch: Vulkan dispatch failed (device lost?)";
+                    return false;
+                }
+
+                return true;
+            };
+
+            for (uint32_t iteration = 0; iteration < iterations; ++iteration)
             {
-                g.error = "bounce_batch: vkEndCommandBuffer failed";
-                destroy_buffers();
-                return false;
+                const bool read_back = epsilon >= 0 || iteration + 1 == iterations;
+                if (!dispatch(iteration, read_back))
+                {
+                    destroy_buffers();
+                    return false;
+                }
+                if (!read_back)
+                    continue;
+                results.resize(patches.size());
+                std::memcpy(results.data(), readback_buf.mapped, (size_t)result_size);
+                float peak = 0;
+                for (const auto &r : results)
+                {
+                    if (!std::isfinite(r.total[0]) || !std::isfinite(r.total[1])
+                        || !std::isfinite(r.total[2]) || !std::isfinite(r.pad))
+                    {
+                        g.error = "bounce_batch: non-finite patch energy";
+                        destroy_buffers();
+                        return false;
+                    }
+                    if (r.pad > peak)
+                        peak = r.pad;
+                }
+                completed = iteration + 1;
+                if (peak <= epsilon)
+                    break;
             }
-
-            g.fn.ResetFences(g.device, 1, &g.fence);
-            VkSubmitInfo submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
-            submit.commandBufferCount = 1;
-            submit.pCommandBuffers = &g.command_buffer;
-            if (g.fn.QueueSubmit(g.queue, 1, &submit, g.fence) != VK_SUCCESS
-                || g.fn.WaitForFences(g.device, 1, &g.fence, VK_TRUE, GPU_FENCE_TIMEOUT_NS) != VK_SUCCESS)
-            {
-                g.error = "bounce_batch: Vulkan dispatch failed (device lost?)";
-                destroy_buffers();
-                return false;
-            }
-
-            results.resize(patches.size());
-            std::memcpy(results.data(), readback_buf.mapped, (size_t)result_size);
             destroy_buffers();
             return true;
         }

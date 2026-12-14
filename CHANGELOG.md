@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.27.0-beta.1
+
+- Reuse direct samples across point/spot energy edits with dependency masks and checksummed batches.
+- Add adaptive PCF on CPU and Vulkan, including diffuse sky filtering.
+- Add multi-bounce Vulkan with a resident transfer graph and optional CPU/GPU convergence.
+- Expose four optional controls in English and Spanish. Add three procedural regression suites.
+
 ## 0.26.0-beta.1
 
 - Accelerate CPU studio shadows with a 3D SAH BVH and cache rotated PCF samples.

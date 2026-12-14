@@ -1,29 +1,33 @@
-ReSDHLT 0.26.0-beta.1  |  Windows x64 AVX2
+ReSDHLT 0.27.0-beta.1  |  Windows x64 AVX2
 
-Inicio
-Abre resdhlt-gui.exe con la carpeta tools a su lado. Usa el perfil Publicar para calidad final. Cine activa PCF 4, AO 5 y 16 rebotes y puede tardar mucho más. Si un proyecto tiene ajustes guardados, vuelve a seleccionar el perfil para aplicar los valores nuevos.
+INICIO
+Abre resdhlt-gui.exe con la carpeta tools al lado. Para compilar la versión final de un mapa, elige Publicar y luego abre RAD → Aceleración opcional. Los cuatro ajustes nuevos empiezan desactivados. Al cambiar de perfil revisa los ajustes de nuevo.
 
-Para comparar con la oclusión de modelos de la versión anterior, cierra la interfaz y abre ReSDHLT-AO-CPU.cmd. Mantén los mismos ajustes de luz, sombras y motor gráfico. El acceso configura SDHLT_GPU_AO_MODELS=0 solo para esa ejecución. No cambia la configuración global de Windows.
+PARA EDITAR LUCES
+Activa Caché incremental, GPU, Gather directo y Caché de luces. Usa oclusión global o desactívala. Conserva el nombre del mapa y la carpeta de salida. Busca “Direct cache” en el registro para saber cuántas muestras reutilizó RAD. Si el modo automático elige CPU en un mapa pequeño, la caché de luz directa queda inactiva. Se puede forzar Vulkan quitando Selección automática.
 
-Caché incremental
-Conserva la ruta del mapa. Los archivos .inc y .bsp.aocache guardan transferencias y oclusión ambiental compatible. Se pueden regenerar. No los incluyas en el servidor ni en FastDL. Para calcular desde cero desactiva Caché incremental. Si cambias de versión, compara con una compilación limpia.
+La caché de luces funciona con un solo estilo y muestreo fijo. Guarda resultados por muestra y marca las luces puntuales o focos que pueden afectar a cada una. Un cambio de color o intensidad puede dejar intacta una parte del mapa. Mover luces, cambiar geometría o editar el cielo puede invalidar toda la iluminación directa. Con Sombras adaptativas activado, cambiar la energía de una luz obliga a recalcular la iluminación directa.
 
-Prueba de Musicbox
-Se midió solo RAD sobre copias del BSP, con un Ryzen 5 5600G y una GTX 1060 de 3 GB. Se utilizaron 4 hilos, -extra, AO global 4, radio 96, opacidad 0,7, PCF 1, cielo 6 y 8 rebotes. Se conservó la escala específica del mapa, 0,315, que produce una advertencia de RAD. No es el ajuste predeterminado ni una recomendación para otros mapas.
+Se crean archivos locales .inc, .bsp.aocache y .bsp.lightcache. En Musicbox suman unos 114 MB. Deja espacio para las copias temporales. Se pueden eliminar con RAD cerrado. No se envían al servidor ni a FastDL.
 
-Configuración                                    Primera pasada    Repetición
-0.25.14, registro previo con carga simultánea       1.345,52 s          —
-Beta, Vulkan forzado                                  40,93 s       15,47 s
-Beta, selección automática                            36,37 s       20,49 s
-Beta, Vulkan con AO de modelos en CPU                 60,29 s          —
+PARA REDUCIR EL TIEMPO DE SOMBRAS
+Prueba Sombras adaptativas con PCF 2 o superior. En el cielo difuso de nivel 5 o superior también reduce el filtrado redundante. Verifica sombras de rejas, ramas, aberturas estrechas y objetos pequeños. Si necesitas reproducir los resultados anteriores, deja esta opción, Rebotes GPU y Convergencia desactivadas.
 
-En otra pasada con PCF 2, AO 3 y 12 rebotes, la beta tardó 78,03 s. Esta prueba conservó los recursos y ajustes propios de Musicbox. No equivale a ejecutar desde Hammer todas las etapas del perfil Publicar.
+Rebotes GPU usa Vulkan para escenas compatibles y vuelve a CPU en otros casos. Convergencia detiene los rebotes si el cambio máximo de energía por canal llega a 0,01 o menos. Para probar la estabilización exacta por línea de comandos usa -converge 0. En Musicbox no se observó una ventaja clara con los rebotes GPU. Conviene medir cada mapa.
 
-La ruta Vulkan automática y la forzada generaron el mismo BSP, tanto en frío como con caché. Se reutilizaron 2.901.023 entradas de AO y 10.184.016 transferencias. El BSP de la beta con AO de modelos en CPU coincidió exactamente con el BSP anterior. Con AO de modelos en Vulkan variaron 364 de 760.998 bytes de luz. De ellos, 363 variaron en una unidad y uno en dos. El resto de secciones coincidió.
+Para mantener en CPU solo la oclusión ambiental cercana a modelos, cierra la interfaz y abre ReSDHLT-AO-CPU.cmd. Para una referencia íntegramente en CPU desactiva GPU, Caché incremental, Sombras adaptativas y Convergencia.
 
-SHA-256 del BSP anterior y del modo AO de modelos en CPU
-6B40A0695A98C084DD3DE8C9C933FCA2FFA2AFD8C55D59C19F3456320508CA9D
-SHA-256 del BSP con AO de modelos en Vulkan
-E93A52B2A768CBFAC8A9DCCC645FA29CD6B20B7089D35FFE74BB15F521D8E1AD
+RESULTADOS DE MUSICBOX
+Se midió solo RAD en copias del BSP con sus propios recursos, cuatro hilos, Ryzen 5 5600G y GTX 1060 de 3 GB. Son ejecuciones individuales con carga variable. Los tiempos de preparación, filtrado y escritura siguen incluidos. La escala de luz 0,315 procede del mapa y activa una advertencia. No es una recomendación para otros proyectos.
 
-Los tiempos son ejecuciones individuales con carga de equipo variable. No representan una aceleración garantizada. Solo se probó este hardware y queda pendiente la inspección visual en GoldSrc. Para reproducir la prueba consulta docs/FINAL_LIGHTING.md.
+PCF 2, AO 3, cielo 6, 12 rebotes, Vulkan automático, muestreo extra
+                                      Sin caché previa   Repetición
+Filtrado normal                           54,26 s          24,05 s
+Sombras adaptativas                       35,08 s          21,15 s
+
+El filtrado normal produjo exactamente el BSP de la beta anterior con los mismos parámetros. La variante adaptativa cambió 73 de 760.998 bytes de luz en una unidad. Cada repetición con caché produjo el mismo BSP que su primera ejecución.
+
+PCF 1, AO 4, cielo 6, 8 rebotes, Vulkan automático, muestreo extra
+Al cambiar una lámpara de 255 142 46 238 a 120 244 93 485 se reutilizaron 1.702.564 de 2.901.023 muestras directas. RAD tardó 14,44 s frente a 15,59 s con la caché directa desactivada. Ambas pasadas conservaron la caché de AO y transferencias y produjeron el mismo BSP. Con Rebotes GPU y Convergencia, RAD completó los 8 rebotes en 14,55 s totales y cambiaron dos bytes de luz en una unidad.
+
+Estas cifras no garantizan el rendimiento ni el error visual de otros mapas. Falta validar dentro de GoldSrc. Consulta docs/FINAL_LIGHTING.md para conocer las opciones de consola y las pruebas reproducibles.

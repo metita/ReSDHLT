@@ -48,7 +48,7 @@ VALUE_OPTIONS = {
         "-threads", "-dev", "-texdata", "-lightdata", "-maxdistance", "-lang",
     ),
     "sdHLRAD": (
-        "-bounce", "-dev", "-threads", "-chop", "-texchop", "-scale",
+        "-bounce", "-converge", "-dev", "-threads", "-chop", "-texchop", "-scale",
         "-fade", "-ambient", "-limiter", "-lights", "-gamma", "-dlight",
         "-sky", "-smooth", "-smooth2", "-coring", "-texdata", "-lightdata",
         "-vismatrix", "-dscale", "-colourgamma", "-colourscale",

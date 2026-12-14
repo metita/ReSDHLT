@@ -257,6 +257,11 @@ pub struct Options {
     pub nostudiolightspot: bool,
     pub profile: bool,
     pub incremental: bool,
+    // All four accelerators require explicit consent even on final presets.
+    pub light_cache: bool,
+    pub adaptive_shadows: bool,
+    pub gpu_bounces: bool,
+    pub early_convergence: bool,
     pub ao: AoMode,
     pub ao_scale: f32,
     pub ao_gain: f32,
@@ -359,6 +364,10 @@ impl Default for Options {
             nostudiolightspot: false,
             profile: false,
             incremental: false,
+            light_cache: false,
+            adaptive_shadows: false,
+            gpu_bounces: false,
+            early_convergence: false,
             ao: AoMode::Off,
             ao_scale: DEFAULT_AO_SCALE,
             ao_gain: DEFAULT_AO_GAIN,
@@ -913,6 +922,18 @@ impl Options {
         a
     }
 
+    pub fn can_cache_lights(&self) -> bool {
+        self.incremental && self.gpu && self.gpu_gather && self.ao != AoMode::Direct
+    }
+
+    pub fn can_adapt_shadows(&self) -> bool {
+        self.pcf > 1
+    }
+
+    pub fn can_bounce_on_gpu(&self) -> bool {
+        self.gpu && self.gpu_transfers && self.bounce >= 2
+    }
+
     pub fn rad_args(&self) -> Vec<String> {
         let mut a = Vec::new();
         self.shared(&mut a);
@@ -972,6 +993,18 @@ impl Options {
         }
         if self.incremental {
             a.push("-incremental".to_string());
+        }
+        if self.light_cache && self.can_cache_lights() {
+            a.push("-lightcache".to_string());
+        }
+        if self.adaptive_shadows && self.can_adapt_shadows() {
+            a.push("-adaptshadows".to_string());
+        }
+        if self.gpu_bounces && self.can_bounce_on_gpu() {
+            a.push("-gpubounces".to_string());
+        }
+        if self.early_convergence && self.bounce >= 2 {
+            push_num(&mut a, "-converge", "0.01");
         }
         if self.profile {
             a.push("-profile".to_string());
@@ -1233,6 +1266,80 @@ impl Options {
 #[cfg(test)]
 mod final_quality_tests {
     use super::*;
+    #[test]
+    fn accelerators_are_opt_in_for_legacy_projects_and_presets() {
+        let mut options: Options = serde_json::from_str(r#"{"incremental":true}"#).unwrap();
+        let flags = ["-lightcache", "-adaptshadows", "-gpubounces", "-converge"];
+        assert!(options
+            .rad_args()
+            .iter()
+            .all(|v| !flags.contains(&v.as_str())));
+        for preset in [
+            Preset::Draft,
+            Preset::Recommended,
+            Preset::Release,
+            Preset::Cinematic,
+        ] {
+            options.light_cache = true;
+            options.adaptive_shadows = true;
+            options.gpu_bounces = true;
+            options.early_convergence = true;
+            preset.apply(&mut options);
+            assert!(options
+                .rad_args()
+                .iter()
+                .all(|v| !flags.contains(&v.as_str())));
+        }
+    }
+
+    #[test]
+    fn accelerators_round_trip_and_follow_their_dependencies() {
+        let opts = Options {
+            incremental: true,
+            light_cache: true,
+            adaptive_shadows: true,
+            pcf: 2,
+            gpu_bounces: true,
+            early_convergence: true,
+            ..Options::default()
+        };
+        let mut saved: Options =
+            serde_json::from_str(&serde_json::to_string(&opts).unwrap()).unwrap();
+        assert_eq!(saved, opts);
+        let has = |o: &Options, flag: &str| o.rad_args().iter().any(|a| a == flag);
+        for flag in ["-lightcache", "-adaptshadows", "-gpubounces"] {
+            assert!(has(&saved, flag));
+        }
+        assert!(saved
+            .rad_args()
+            .windows(2)
+            .any(|w| w == ["-converge", "0.01"]));
+        saved.incremental = false;
+        assert!(!has(&saved, "-lightcache"));
+        saved.incremental = true;
+        saved.gpu_gather = false;
+        assert!(!has(&saved, "-lightcache"));
+        saved.gpu_gather = true;
+        saved.ao = AoMode::Direct;
+        assert!(!has(&saved, "-lightcache"));
+        saved.ao = AoMode::All;
+        saved.gpu_transfers = false;
+        assert!(!has(&saved, "-gpubounces"));
+        saved.gpu_transfers = true;
+        saved.gpu = false;
+        assert!(!has(&saved, "-lightcache") && !has(&saved, "-gpubounces"));
+        assert!(has(&saved, "-adaptshadows") && has(&saved, "-converge"));
+        saved.gpu = true;
+        saved.bounce = 1;
+        assert!(!has(&saved, "-gpubounces") && !has(&saved, "-converge"));
+        saved.pcf = 1;
+        saved.softsky = false;
+        assert!(!has(&saved, "-adaptshadows"));
+        saved.softsky = true;
+        saved.skylevel = 5;
+        assert!(!has(&saved, "-adaptshadows"));
+    }
+
     #[test]
     fn final_presets_emit_all_quality_flags() {
         for (preset, pcf, level, bounce) in [

@@ -3379,6 +3379,9 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 	int				sample_may_reach_sky = -1;
 	const bool		pcf = g_pcf > 1;
 	pcf_cache_t pcf_cache;
+	extern bool g_adaptive_shadows;
+	const bool adaptive_pcf = pcf && g_adaptive_shadows;
+	float pcf_budget = adaptive_pcf ? 0.25f : 0.0f;
 	const pcfplane_t *pcfplane = pcf ? GetPCFPlaneForFace (texlightgap_surfacenum) : NULL;
 
 	// The block's lights only make sense for its own samples, and the shadow
@@ -3546,6 +3549,7 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 							vec_t *skyweights = g_skynormalsizes[skylevel];
 							const int numsky = g_numskynormals[skylevel];
 							extern int num_models;
+							const bool adaptive_sky = adaptive_pcf && skylevel >= 5 && g_skyparents[skylevel] && !g_raybench;
 							const bool use_coarse_sky = (skylevel >= 5 && g_skyparents[skylevel] != NULL
 								&& !pcf && !g_raybench && g_opaque_face_count == 0 && num_models == 0);
 							unsigned int coarse_sky[9] = {0};
@@ -3577,11 +3581,12 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 								float skyvis = 1.0f;
 
 								bool need_trace = true;
+								bool skip_filter = false;
 								if (all_coarse_sky)
 								{
 									need_trace = false;
 								}
-								else if (use_coarse_sky && j >= 258)
+								else if ((use_coarse_sky || adaptive_sky) && j >= 258)
 								{
 									const unsigned int p = g_skyparents[skylevel][j];
 									const unsigned int v0 = p & 511u;
@@ -3591,7 +3596,10 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 										&& (coarse_sky[v1 >> 5] & (1u << (v1 & 31)))
 										&& (coarse_sky[v2 >> 5] & (1u << (v2 & 31))))
 									{
-										need_trace = false;
+										// With PCF we still trace the center against the BSP
+										// and studio models. Only omit the extra tap rays.
+										skip_filter = adaptive_sky;
+										need_trace = adaptive_sky;
 									}
 									else if ((coarse_blk[v0 >> 5] & (1u << (v0 & 31)))
 										&& (coarse_blk[v1 >> 5] & (1u << (v1 & 31)))
@@ -3639,7 +3647,9 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 									{
 										continue;
 									}
-									skyvis = pcf? PCFShadowSky (pos, skynormals[j], pcfplane, pcf_cache): 1.0f;
+									skyvis = pcf && !skip_filter ? PCFShadowSky (pos, skynormals[j], pcfplane, pcf_cache) : 1.0f;
+									if (adaptive_sky && j < 258 && skyvis == 1.0f)
+										coarse_sky[j >> 5] |= (1u << (j & 31));
 									if (skyvis <= 0.0f)
 									{
 										continue;
@@ -3936,7 +3946,16 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 						float shadowvis = 1.0f;
 						if (pcf)
 						{
-							shadowvis = PCFShadowPoint (pos, testline_origin, pcfplane, pcf_cache);
+							// Keep the center ray for faint contributions. The budget
+							// bounds this approximation before bounce and gamma.
+							const float energy = (float)qmax (fabs (add[0]), qmax (fabs (add[1]), fabs (add[2])));
+							if (adaptive_pcf && energy <= 0.02f && energy <= pcf_budget)
+							{
+								pcf_budget -= energy;
+								shadowvis = TestLine (pos, testline_origin) == CONTENTS_EMPTY ? 1.0f : 0.0f;
+							}
+							else
+								shadowvis = PCFShadowPoint (pos, testline_origin, pcfplane, pcf_cache);
 							if (shadowvis <= 0.0f)
 							{
 								continue;

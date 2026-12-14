@@ -153,6 +153,10 @@ char            g_source[_MAX_PATH] = "";
 
 char            g_vismatfile[_MAX_PATH] = "";
 bool            g_incremental = DEFAULT_INCREMENTAL;
+bool            g_adaptive_shadows = false;
+bool            g_lightcache = false;
+static bool     g_gpu_bounces = false;
+static float    g_converge = -1.0f;
 float           g_indirect_sun = DEFAULT_INDIRECT_SUN;
 bool            g_extra = DEFAULT_EXTRA;
 float           g_extraadapt = 0.0f;
@@ -2723,31 +2727,39 @@ struct gpu_bounce_state_t
 
 static bool PrepareGpuBounce(gpu_bounce_state_t& state)
 {
-    // A multi-bounce GPU result is numerically valid but can round a different
-    // lightmap byte after the next iteration because Vulkan is float-only.
-    // Keep the production/default multi-bounce output deterministic and use
-    // this kernel only for the independently verifiable single-bounce case.
-    if (g_numbounce != 1 || !g_gpu || !g_gpu_transfers || g_rgb_transfers
+    // Float accumulation may round a byte differently across iterations.
+    // Multi-bounce GPU accumulation therefore requires explicit opt-in.
+    if (!g_numbounce || (g_numbounce > 1 && (!g_gpu_bounces || g_dumppatches))
+        || !g_gpu || !g_gpu_transfers || g_rgb_transfers || HasOpaqueStyles()
         || g_customshadow_with_bouncelight || g_opaque_face_count != 0)
         return false;
 
-    state.row_offsets.assign((size_t)g_num_patches + 1, 0);
-    state.emitters.clear();
-    state.factors.clear();
-    for (unsigned receiver = 0; receiver < g_num_patches; receiver++)
+    // Avoid allocating a large CSR graph only to discover an unsupported
+    // style on the last patch. Bound each buffer to the Vulkan 1.0 minimum.
+    size_t entries = 0;
+    for (unsigned i = 0; i < g_num_patches; ++i)
     {
-        const patch_t& patch = g_patches[receiver];
+        const patch_t& patch = g_patches[i];
         if (patch.translucent_b || patch.bouncestyle != -1)
             return false;
         if (patch.iIndex != 0 && (!patch.tIndex || !patch.tData))
             return false;
-        for (unsigned style = 0; style < MAXLIGHTMAPS; style++)
-        {
-            if ((patch.directstyle[style] != 255 && patch.directstyle[style] != 0)
-                || (patch.totalstyle[style] != 255 && patch.totalstyle[style] != 0))
-                return false;
-        }
-
+        if (patch.directstyle[0] != 255 && (patch.directstyle[0] != 0 || patch.directstyle[1] != 255))
+            return false;
+        if (patch.totalstyle[0] != 255 && (patch.totalstyle[0] != 0 || patch.totalstyle[1] != 255))
+            return false;
+        entries += patch.iData;
+        if (entries > (128u << 20) / sizeof(float))
+            return false;
+    }
+    if (!rad::gpu::available())
+        return false;
+    state.emitters.reserve(entries);
+    state.factors.reserve(entries);
+    state.row_offsets.assign((size_t)g_num_patches + 1, 0);
+    for (unsigned receiver = 0; receiver < g_num_patches; receiver++)
+    {
+        const patch_t& patch = g_patches[receiver];
         const transfer_data_t* data = patch.tData;
         for (unsigned index = 0; index < patch.iIndex; index++)
         {
@@ -2781,14 +2793,17 @@ static bool RunGpuBounce(const gpu_bounce_state_t& state)
         rad::gpu::bounce_patch& out = patches[i];
         for (int component = 0; component < 3; component++)
         {
-            out.direct[component] = (float)g_patches[i].directlight[0][component];
-            out.total[component] = (float)emitlight[i][0][component];
+            out.direct[component] = g_patches[i].directstyle[0] == 0
+                ? (float)g_patches[i].directlight[0][component] : 0.0f;
+            out.total[component] = g_patches[i].totalstyle[0] == 0
+                ? (float)emitlight[i][0][component] : 0.0f;
             out.reflectivity[component] = (float)g_patches[i].bouncereflectivity[component];
         }
     }
     std::vector<rad::gpu::bounce_result> results;
+    uint32_t completed = 0;
     if (!rad::gpu::bounce_batch(patches, state.row_offsets, state.emitters,
-                                state.factors, results)
+                                state.factors, results, g_numbounce, g_converge, completed)
         || results.size() != g_num_patches)
     {
         Warning("-gpu bounce: %s; using the CPU bounce path",
@@ -2806,6 +2821,9 @@ static bool RunGpuBounce(const gpu_bounce_state_t& state)
         }
     }
     CollectLight();
+    Log("GPU bounces: completed %u/%u on resident graph (%zu transfers)%s\n",
+        completed, g_numbounce, state.emitters.size(),
+        completed < g_numbounce ? " (converged)" : "");
     return true;
 }
 #endif
@@ -3018,53 +3036,71 @@ static void     BounceLight()
 		}
     }
 
+    bool gpu_done = false;
 #ifdef SDHLT_GPU
-    gpu_bounce_state_t gpu_bounce_state;
-#endif
-    bool gpu_bounces = false;
-#ifdef SDHLT_GPU
-    gpu_bounces = PrepareGpuBounce(gpu_bounce_state);
-    if (gpu_bounces)
-        Log("GPU bounces: style-0 accumulation enabled (%s)\n",
-            rad::gpu::device_name().c_str());
-    else if (g_gpu && g_gpu_transfers && g_numbounce > 1)
-        Log("GPU bounces: CPU fallback for multi-bounce determinism\n");
+    {
+        gpu_bounce_state_t state;
+        if (PrepareGpuBounce(state))
+        {
+            Log("GPU bounces: style-0 accumulation enabled (%s)\n",
+                rad::gpu::device_name().c_str());
+            // No host state is modified until the whole GPU solve succeeds.
+            gpu_done = RunGpuBounce(state);
+        }
+        else if (g_gpu_bounces)
+            Log("GPU bounces: CPU fallback (unsupported graph or GPU transfers unavailable)\n");
+        else if (g_gpu && g_gpu_transfers && g_numbounce > 1)
+            Log("GPU bounces: CPU fallback for multi-bounce determinism\n");
+    }
+#else
+    if (g_gpu_bounces)
+        Log("GPU bounces: CPU fallback (no Vulkan backend)\n");
 #endif
 
-    const bool fast_bounce = CanUseFastBounce();
-    for (i = 0; i < g_numbounce; i++)
+    const bool fast_bounce = !gpu_done && CanUseFastBounce();
+    if (!gpu_done && !fast_bounce && g_converge >= 0)
+        Log("Convergence: keeping all CPU iterations for non-fast bounce path\n");
+    for (i = 0; !gpu_done && i < g_numbounce; ++i)
     {
         Log("Bounce %u ", i + 1);
-#ifdef SDHLT_GPU
-	if(gpu_bounces && RunGpuBounce(gpu_bounce_state))
-	{
-		// RunGpuBounce performed the style selection and CollectLight.
-	}
-	else
-#endif
-	{
-		gpu_bounces = false;
-	if(g_rgb_transfers)
-	       	{NamedRunThreadsOn(g_num_patches, g_estimate, GatherRGBLight);}
+        if (g_rgb_transfers)
+        {
+            NamedRunThreadsOn(g_num_patches, g_estimate, GatherRGBLight);
+        }
         else if (fast_bounce)
         {
             PrepareFastBounceEmit();
             NamedRunThreadsOn(g_num_patches, g_estimate, GatherLightFast);
         }
         else
-        	{
-			PrepareBounceEmitters ();
-			NamedRunThreadsOn(g_num_patches, g_estimate, GatherLight);
-		}
+        {
+            PrepareBounceEmitters();
+            NamedRunThreadsOn(g_num_patches, g_estimate, GatherLight);
+        }
+        bool stable = fast_bounce && g_converge >= 0 && !g_dumppatches;
+        for (unsigned p = 0; stable && p < g_num_patches; ++p)
+        {
+            for (int c = 0; c < 3; ++c)
+            {
+                const vec_t previous = g_patches[p].totalstyle[0] == 0 ? emitlight[p][0][c] : 0;
+                if (!(std::fabs(addlight[p][0][c] - previous) <= g_converge))
+                    stable = false;
+            }
+        }
         CollectLight();
-	}
-
         if (g_dumppatches)
         {
             sprintf(name, "bounce%u.txt", i);
             WriteWorld(name);
         }
+        if (stable && i + 1 < g_numbounce)
+        {
+            Log("CPU bounces: converged after %u/%u iterations\n", i + 1, g_numbounce);
+            break;
+        }
     }
+    if (gpu_done && g_dumppatches)
+        WriteWorld("bounce0.txt");
 	for (i = 0; i < g_num_patches; i++)
 	{
 		patch_t *patch = &g_patches[i];
@@ -3520,7 +3556,11 @@ static void     Usage()
     Log("    -sky #          : Set ambient sunlight contribution in the shade outside\n");
     Log("    -lights file    : Manually specify a lights.rad file to use\n");
     Log("    -noskyfix       : Disable light_environment being global\n");
-    Log("    -incremental    : Use or create an incremental transfer list file\n\n");
+    Log("    -adaptshadows   : Enable adaptive shadow sampling (approximate)\n");
+    Log("    -lightcache     : Reuse direct lighting (requires -incremental and Vulkan gather)\n");
+    Log("    -gpubounces     : Enable compatible multi-bounce Vulkan accumulation with GPU transfers\n");
+    Log("    -converge #     : Stop style-0 bounces at max patch delta, 0 to 1 (0 = unchanged)\n");
+    Log("    -incremental    : Cache eligible transfers and Vulkan AO batches\n\n");
     Log("    -dump           : Dumps light patches to a file for hlrad debugging info\n\n");
     Log("    -texdata #      : Alter maximum texture memory limit (in kb)\n");
     Log("    -lightdata #    : Alter maximum lighting memory limit (in kb)\n"); //lightdata
@@ -4327,6 +4367,26 @@ int             main(const int argc, char** argv)
         else if (!strcasecmp(argv[i], "-noskyfix"))
         {
             g_sky_lighting_fix = false;
+        }
+        else if (!strcasecmp(argv[i], "-adaptshadows"))
+            g_adaptive_shadows = true;
+        else if (!strcasecmp(argv[i], "-lightcache"))
+            g_lightcache = true;
+        else if (!strcasecmp(argv[i], "-gpubounces"))
+            g_gpu_bounces = true;
+        else if (!strcasecmp(argv[i], "-converge"))
+        {
+            if (i + 1 >= argc)
+                Usage();
+            const char *arg = argv[++i];
+            char *end = nullptr;
+            const double value = std::strtod(arg, &end);
+            if (arg == end || *end || !std::isfinite(value) || value < 0 || value > 1)
+            {
+                Log("Expected a finite value from 0 to 1 for '-converge'\n");
+                Usage();
+            }
+            g_converge = (float)value;
         }
         else if (!strcasecmp(argv[i], "-incremental"))
         {

@@ -12,6 +12,7 @@ int             g_gpu_phase = 0;
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -98,6 +99,8 @@ namespace
         std::vector< size_t > near_groups;                  // first pair of each item, plus the end
         std::vector< uint32_t > studio_items;               // items whose rays hit a studio model AABB
         size_t bytes;
+        uint64_t direct_key = 0;
+        std::vector<uint32_t> dirty;
     };
     gpu_chunk *g_active_chunk = NULL;                       // the one ChunkCollect/ChunkFinish work on
     const gpu_chunk *g_apply_chunk = NULL;                  // the one GpuGatherApply reads
@@ -322,6 +325,8 @@ namespace
                 scene.studio_box_ofs = ofs;
             }
         }
+        // Trailer read by gather.comp, after all packed triangle indices.
+        scene.face_gap.push_back (g_adaptive_shadows ? 1.0f : 0.0f);
         return true;
     }
 
@@ -724,13 +729,22 @@ namespace
                         size_t &dispatches, double &spent, double &slowest,
                         size_t &chunk_ceiling)
     {
-        for (size_t base = 0; base < c.items.size ();)
+        const bool partial = !c.dirty.empty ();
+        const size_t total = partial ? c.dirty.size () : c.items.size ();
+        std::vector<rad::gpu::work_item_gpu> compact;
+        for (size_t base = 0; base < total;)
         {
-            const size_t count = qmin (c.items.size () - base, chunk_hint);
+            const size_t count = qmin (total - base, chunk_hint);
+            if (partial)
+            {
+                compact.resize (count);
+                for (size_t i = 0; i < count; ++i)
+                    compact[i] = c.items[c.dirty[base + i]];
+            }
             std::vector< rad::gpu::gather_result_gpu > chunk_results;
             std::vector< rad::gpu::near_pair > chunk_near;
             const std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now ();
-            const bool ok = rad::gpu::gather_batch (&c.items[base], count, chunk_results, chunk_near);
+            const bool ok = rad::gpu::gather_batch (partial ? compact.data () : &c.items[base], count, chunk_results, chunk_near);
             const double elapsed = std::chrono::duration< double > (std::chrono::steady_clock::now () - started).count ();
             if (!ok)
             {
@@ -745,12 +759,18 @@ namespace
             {
                 slowest = elapsed;
             }
-            memcpy (&c.results[base], &chunk_results[0],
+            if (partial)
+            {
+                for (size_t i = 0; i < count; ++i)
+                    c.results[c.dirty[base + i]] = chunk_results[i];
+            }
+            else memcpy (&c.results[base], &chunk_results[0],
                     chunk_results.size () * sizeof (rad::gpu::gather_result_gpu));
             for (size_t p = 0; p < chunk_near.size (); p++)
             {
                 rad::gpu::near_pair pair = chunk_near[p];
-                pair.item += (uint32_t)base;
+                if (pair.item >= count) return false;
+                pair.item = partial ? c.dirty[base + pair.item] : pair.item + (uint32_t)base;
                 near_pairs.push_back (pair);
             }
             base += count;
@@ -868,6 +888,8 @@ namespace
                                  sample, styles);
         rad::gpu::gather_result_gpu &out = c.results[k];
         memset (&out, 0, sizeof (out));
+        // The CPU replay does not produce a point-light dependency mask.
+        out.pad1 = out.pad2 = UINT32_MAX;
         for (int s = 0; s < ALLSTYLES && styles[s] != 255; s++)
         {
             const int compact = g_data->style_to_compact[styles[s]];
@@ -1035,6 +1057,8 @@ extern bool g_profile;
 
 namespace
 {
+    #include "direct_cache.inl"
+
     // Records follow gather order. Never allocate from disk counts, and never
     // reuse an answer without matching every AO input and checking its payload.
     class AoCache
@@ -1244,6 +1268,8 @@ bool GpuBuildFacelights ()
             Warning ("GPU AO setup failed (%s); using CPU AO", rad::gpu::last_error ().c_str ());
     }
 
+    DirectCache direct_cache;
+    direct_cache.begin (scene);
     AoCache ao_cache;
     ao_cache.begin (ao_gpu_active, g_data->ao_models);
     const size_t statesize = RadGpuFaceStateSize ();
@@ -1334,6 +1360,7 @@ bool GpuBuildFacelights ()
         {
             return true;
         }
+        if (direct_cache.restore (c)) return true;
         // Only the PVS changes between chunks of this immutable scene.
         const uint32_t stride_words = (uint32_t)((g_data->rowbytes + 3) / 4 + 1);
         std::vector< uint32_t > pvs_words (c.pvs_rows.size () * stride_words, 0);
@@ -1544,6 +1571,8 @@ bool GpuBuildFacelights ()
         totalstudio += ResolveStudioItems (*cur);
         t_studio += I_FloatTime () - ts;
 
+        direct_cache.save (*cur);
+
         // -aoall: retry unsupported samples on the CPU.
         double tao = I_FloatTime ();
         ao_cache.run (*cur, ao_gpu_active);
@@ -1573,6 +1602,7 @@ bool GpuBuildFacelights ()
     }
 
     rad::gpu::gather_end ();
+    direct_cache.finish (ok);
     ao_cache.finish (ok);
     if (g_ao_enable && g_ao_all)
     {
