@@ -83,10 +83,10 @@ namespace
         {
             DWORD idle = GetTickCount () - input.dwTime;
             if (idle >= 8000) return GATHER_TARGET_SECONDS;
-            if (idle >= 2500) return 0.150;
+            if (idle >= 2500) return 0.240;
         }
 #endif
-        return 0.065;
+        return 0.120;
     }
 
     struct DispatchStats
@@ -844,7 +844,7 @@ namespace
         // A single 64-lane workgroup leaves most SMs empty. On expensive
         // PCF maps, fewer groups may cost almost the same time per submit.
         // Probe conservatively, then keep several groups in flight per SM.
-        const size_t occupancy = g_gpu_responsiveness == 2 ? 640 : 1536;
+        const size_t occupancy = g_gpu_responsiveness == 2 ? 640 : 2560;
         unsigned fast_batches = 0;
         for (size_t base = 0; base < total;)
         {
