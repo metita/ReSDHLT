@@ -1,7 +1,7 @@
 // ao.comp - ray-traced ambient occlusion (-aoall) on GPU
 // One thread = one sample (spot + normal). Mirrors AmbientOcclusionAlpha in
-// lightmap.cpp for BSP geometry; samples near opaque/studio AABBs or that
-// overflow the d32 traversal stack return -1.0f so the host computes them on CPU.
+// lightmap.cpp for BSP and packed studio / opaque geometry. Unsupported
+// intersections and traversal overflows request a CPU retry of this sample.
 
 #version 450
 
@@ -23,6 +23,8 @@ layout(std430, set = 0, binding = 1) readonly buffer AoNormalBuffer { float aoNo
 layout(std430, set = 0, binding = 2) readonly buffer AoSampleBuffer { AoSample samples[]; };
 layout(std430, set = 0, binding = 3) writeonly buffer AoOutBuffer { float outAlpha[]; };
 
+layout(std430, set = 0, binding = 4) readonly buffer AoGeometry { float faceGap[]; };
+
 layout(push_constant) uniform Params
 {
     uint numSamples;
@@ -31,7 +33,10 @@ layout(push_constant) uniform Params
     float aoGain;
     float aoOpacity;
     float aoMinWeight;
+    uint studioBoxOfs;
 };
+
+#include "studio_trace.glsl"
 
 void main()
 {
@@ -85,7 +90,18 @@ void main()
         int tf = 0;
         int tr = traceLine(s.px, s.py, s.pz, dx, dy, dz, sink1, sink2, sink3, tf);
         anyOverflow |= (tf & TRACE_FLAG_STACK_OVERFLOW);
-        if (tr == CONTENTS_SOLID)
+        bool hit = tr == CONTENTS_SOLID;
+        if (!hit && studioBoxOfs != 0u)
+        {
+            int st = traceStudio(s.px, s.py, s.pz, dx, dy, dz);
+            if (st < 0)
+            {
+                outAlpha[idx] = -1.0;
+                return;
+            }
+            hit = st > 0;
+        }
+        if (hit)
         {
             occluded += w;
             if (occluded >= saturLimit)

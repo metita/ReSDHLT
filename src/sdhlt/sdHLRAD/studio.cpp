@@ -221,6 +221,7 @@ struct BvhModelHeader
 	float lightspot[3];
 	float lightspot_r2;
 	uint32_t root;
+	uint32_t ao_cpu = 0; // AO requires the legacy box/plane tests in these modes.
 };
 
 bool ExportStudioBVH( std::vector<float> &out )
@@ -327,6 +328,7 @@ bool ExportStudioBVH( std::vector<float> &out )
 		}
 
 		BvhModelHeader hdr;
+		hdr.ao_cpu = pMesh->trace_mode != SHADOW_NORMAL ? 1u : 0u;
 		for( int k = 0; k < 3; k++ )
 		{
 			hdr.mins[k] = (float)g_studio_mins[idx][k];
@@ -499,7 +501,7 @@ bool ExportStudioBVH( std::vector<float> &out )
 		out.push_back( hdr.lightspot[2] );
 		out.push_back( hdr.lightspot_r2 );
 		out.push_back( UintAsFloat( hdr.root ));
-		out.push_back( 0.0f );
+		out.push_back( UintAsFloat( hdr.ao_cpu ));
 	}
 
 	// BVH nodes (8 floats each)
@@ -1276,7 +1278,6 @@ bool TestSegmentAgainstStudioList( const vec_t* p1, const vec_t* p2 )
 		}
 
 		mmesh_t *pMesh = m->mesh.GetMesh();
-		areanode_t *pHeadNode = m->mesh.GetHeadNode();
 
 		if( !pMesh )
 			continue;
@@ -1284,7 +1285,7 @@ bool TestSegmentAgainstStudioList( const vec_t* p1, const vec_t* p2 )
 		TraceMesh	trm;	// a name like Doom3 :-)
 
 		trm.SetTraceModExtradata( m->extradata );
-		trm.SetTraceMesh( pMesh, pHeadNode );
+		trm.SetTraceMesh( pMesh );
 		trm.SetupTrace( p1, vec3_origin, vec3_origin, p2 );
 
 		if( trm.DoTrace())

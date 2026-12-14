@@ -58,6 +58,8 @@ namespace
         std::map< std::string, int > row_lookup;
         std::mutex row_mutex;
         size_t rowbytes;
+        bool ao_models = false;
+        size_t ao_gpu_bsp = 0, ao_gpu_models = 0, ao_cpu = 0;
 
         // consume
         std::vector< rad::gpu::work_item_gpu > items;       // flat, face major
@@ -99,7 +101,7 @@ namespace
     };
     gpu_chunk *g_active_chunk = NULL;                       // the one ChunkCollect/ChunkFinish work on
     const gpu_chunk *g_apply_chunk = NULL;                  // the one GpuGatherApply reads
-    std::vector< float > g_face_gap;                        // 6 floats per face, kept for the CPU resolver
+    std::vector< float > g_face_gap;                        // 6 or 18 floats per face, kept for the CPU resolver
     std::vector< directlight_t * > g_flatlights;            // same order as scene.lights
 
     thread_local int t_current_face = -1;
@@ -276,9 +278,15 @@ namespace
 
         // The texlightgap basis, per face: the kernel needs it as data, the CPU
         // resolver reuses the same table.
-        scene.face_gap.assign ((size_t)g_numfaces * 6, 0.0f);
+        scene.pcf = g_pcf;
+        scene.face_gap.assign ((size_t)g_numfaces * (g_pcf > 1 ? 18 : 6), 0.0f);
         for (int f = 0; f < g_numfaces; f++)
         {
+            if (g_pcf > 1)
+            {
+                RadGpuPCFPlane (f, &scene.face_gap[(size_t)f * 18]);
+                continue;
+            }
             vec3_t textoworld[2];
             RadGpuTexToWorld (f, textoworld);
             for (int x = 0; x < 2; x++)
@@ -323,7 +331,7 @@ namespace
     // and a sight-area integration - reference code, so the result is the
     // reference result.
     bool ResolveNearPair (const vec3_t pos, const vec3_t normal, const directlight_t *l,
-                          vec_t lighting_power, vec_t lighting_scale, const float *gap6,
+                          vec_t lighting_power, vec_t lighting_scale, const float *gap6, int face,
                           vec3_t add_out, int &style_out)
     {
         const bool lighting_diversify = (lighting_power != 1.0 || lighting_scale != 1.0);
@@ -436,7 +444,9 @@ namespace
         vec_t ratio2 = (sightarea / l->patch_area);
         ratio = frac * ratio + (1 - frac) * ratio2;
 
-        if (TestLine (pos, testline_origin) != CONTENTS_EMPTY)
+        const float visibility = g_pcf > 1 ? RadGpuPCFNear (pos, testline_origin, face)
+            : (TestLine (pos, testline_origin) == CONTENTS_EMPTY ? 1.0f : 0.0f);
+        if (visibility <= 0.0f)
         {
             return false;
         }
@@ -460,6 +470,8 @@ namespace
         }
         VectorScale (l->intensity, ratio, add_out);
         VectorMultiply (add_out, transparency, add_out);
+        if (g_pcf > 1)
+            VectorScale (add_out, visibility, add_out);
         return true;
     }
 }
@@ -531,7 +543,7 @@ void GpuGatherIntercept (const vec3_t pos, const byte* const pvs, const vec3_t n
     }
 }
 
-bool GpuGatherApplyAO (vec_t *alpha_out)
+bool GpuGatherApplyAO (vec_t *alpha_out, int backstep)
 {
     if (!g_apply_chunk || g_apply_chunk->ao_alphas.empty ())
     {
@@ -542,7 +554,7 @@ bool GpuGatherApplyAO (vec_t *alpha_out)
     {
         return false;
     }
-    const int cursor = g_data->face_cursor[facenum] - 1;
+    const int cursor = g_data->face_cursor[facenum] - backstep;
     if (cursor < 0)
     {
         return false;
@@ -792,7 +804,7 @@ namespace
             VectorCopy (item.normal, normal);
             int style_out = l->style;
             if (ResolveNearPair (pos, normal, l, item.cone_power, item.cone_scale,
-                                 &g_face_gap[(size_t)item.face * 6], add, style_out))
+                                 &g_face_gap[(size_t)item.face * (g_pcf > 1 ? 18 : 6)], item.face, add, style_out))
             {
                 rad::gpu::gather_result_gpu &out = c.results[pair.item];
                 const int compact = g_data->style_to_compact[style_out];
@@ -893,11 +905,9 @@ namespace
         return n;
     }
 
-    // GPU Ambient Occlusion (-aoall): evaluates AO for all step-0 samples in a
-    // chunk not near a studio model AABB via ao.comp, falling back to CPU for
-    // samples near studio models or that overflow the d32 stack.
-    // Keep AO dispatches small (16k samples = ~2M rays at aolevel 3) so older GPUs
-    // (AMD Polaris / GTX 750 Ti) stay well below Windows' 2-second TDR limit.
+    // Keep simple BSP samples together, so only batches near studio models
+    // or opaque brushes pay for a second traversal. Bound the ray budget for
+    // high AO levels on older devices that are subject to Windows TDR.
     const size_t AO_BATCH_SAMPLES = 16384;
     gpu_chunk *g_ao_chunk = NULL;
     std::vector< uint32_t > g_ao_cpu_items;
@@ -920,7 +930,7 @@ namespace
             return;
         }
         c.ao_alphas.assign (c.items.size (), 0.0f);
-        std::vector< uint32_t > gpu_indices;
+        std::vector< uint32_t > gpu_indices, model_indices;
         g_ao_cpu_items.clear ();
         gpu_indices.reserve (c.items.size ());
         for (size_t k = 0; k < c.items.size (); k++)
@@ -932,27 +942,37 @@ namespace
             }
             vec3_t pos;
             VectorCopy (item.pos, pos);
-            if (ao_gpu_active && !StudioSphereNearAny (pos, g_ao_scale))
-            {
-                gpu_indices.push_back ((uint32_t)k);
-            }
-            else
-            {
+            if (!ao_gpu_active)
                 g_ao_cpu_items.push_back ((uint32_t)k);
-            }
+            else if (!StudioSphereNearAny (pos, g_ao_scale))
+                gpu_indices.push_back ((uint32_t)k);
+            else if (g_data->ao_models)
+                model_indices.push_back ((uint32_t)k);
+            else
+                g_ao_cpu_items.push_back ((uint32_t)k);
         }
-        if (ao_gpu_active && !gpu_indices.empty ())
+        auto dispatch_ao = [&](const std::vector< uint32_t > &indices, bool models)
         {
+            if (indices.empty ())
+                return;
+            if (!ao_gpu_active)
+            {
+                g_ao_cpu_items.insert (g_ao_cpu_items.end (), indices.begin (), indices.end ());
+                return;
+            }
+            const size_t directions = (size_t)g_numskynormals[g_ao_level];
+            const size_t budget = models ? 524288u : 4194304u;
+            const size_t limit = qmin (AO_BATCH_SAMPLES, budget / directions);
             std::vector< rad::gpu::ao_sample > batch;
             std::vector< float > alphas;
-            batch.reserve (AO_BATCH_SAMPLES);
-            for (size_t base = 0; base < gpu_indices.size (); base += AO_BATCH_SAMPLES)
+            batch.reserve (limit);
+            for (size_t base = 0; base < indices.size (); base += limit)
             {
-                const size_t n = qmin (gpu_indices.size () - base, AO_BATCH_SAMPLES);
+                const size_t n = qmin (indices.size () - base, limit);
                 batch.resize (n);
                 for (size_t i = 0; i < n; i++)
                 {
-                    const rad::gpu::work_item_gpu &it = c.items[gpu_indices[base + i]];
+                    const rad::gpu::work_item_gpu &it = c.items[indices[base + i]];
                     batch[i].pos[0] = it.pos[0];
                     batch[i].pos[1] = it.pos[1];
                     batch[i].pos[2] = it.pos[2];
@@ -960,18 +980,22 @@ namespace
                     batch[i].normal[1] = it.normal[1];
                     batch[i].normal[2] = it.normal[2];
                 }
-                if (rad::gpu::ao_run (batch.data (), n, (float)g_ao_scale, (float)g_ao_gain,
+                if (rad::gpu::ao_run (batch.data (), n, models, (float)g_ao_scale, (float)g_ao_gain,
                                       (float)g_ao_opacity, (float)g_ao_minweight, alphas))
                 {
                     for (size_t i = 0; i < n; i++)
                     {
                         if (alphas[i] < 0.0f)
                         {
-                            g_ao_cpu_items.push_back (gpu_indices[base + i]);
+                            g_ao_cpu_items.push_back (indices[base + i]);
                         }
                         else
                         {
-                            c.ao_alphas[gpu_indices[base + i]] = alphas[i];
+                            c.ao_alphas[indices[base + i]] = alphas[i];
+                            if (models)
+                                ++g_data->ao_gpu_models;
+                            else
+                                ++g_data->ao_gpu_bsp;
                         }
                     }
                 }
@@ -980,14 +1004,17 @@ namespace
                     Warning ("GPU AO dispatch failed (%s); falling back to CPU for remaining AO\n",
                              rad::gpu::last_error ().c_str ());
                     ao_gpu_active = false;
-                    for (size_t i = base; i < gpu_indices.size (); i++)
+                    for (size_t i = base; i < indices.size (); i++)
                     {
-                        g_ao_cpu_items.push_back (gpu_indices[i]);
+                        g_ao_cpu_items.push_back (indices[i]);
                     }
                     break;
                 }
             }
-        }
+        };
+        dispatch_ao (gpu_indices, false);
+        dispatch_ao (model_indices, true);
+        g_data->ao_cpu += g_ao_cpu_items.size ();
         if (!g_ao_cpu_items.empty ())
         {
             g_ao_chunk = &c;
@@ -996,6 +1023,140 @@ namespace
             g_ao_cpu_items.clear ();
         }
     }
+}
+
+#include <cstdio>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+
+extern uint64_t RadSceneFingerprint ();
+extern bool g_profile;
+
+namespace
+{
+    // Records follow gather order. Never allocate from disk counts, and never
+    // reuse an answer without matching every AO input and checking its payload.
+    class AoCache
+    {
+        FILE *in = nullptr, *out = nullptr;
+        std::string path, tmp;
+        uint64_t scene = 0;
+        size_t hits = 0, samples = 0;
+        bool writable = false;
+
+        static void mix (uint64_t &h, const void *p, size_t n)
+        {
+            const unsigned char *b = static_cast<const unsigned char *> (p);
+            while (n--) h = (h ^ *b++) * UINT64_C(1099511628211);
+        }
+        template<class T> static void add (uint64_t &h, const T &v)
+        {
+            mix (h, &v, sizeof v);
+        }
+    public:
+        void begin (bool gpu, bool models)
+        {
+            if (!g_incremental || !g_ao_enable || !g_ao_all) return;
+            scene = RadSceneFingerprint ();
+            add (scene, UINT64_C(0x414f524144000001)); // AO schema
+            add (scene, g_ao_level);
+            add (scene, g_ao_scale);
+            add (scene, g_ao_gain);
+            add (scene, g_ao_opacity);
+            add (scene, g_ao_minweight);
+            add (scene, models);
+            add (scene, gpu);
+            const std::string device = rad::gpu::device_name ();
+            mix (scene, device.data (), device.size ());
+            path = std::string (g_source) + ".aocache";
+#ifdef _WIN32
+            const auto pid = GetCurrentProcessId ();
+#else
+            const auto pid = getpid ();
+#endif
+            tmp = path + "." + std::to_string (pid) + ".tmp";
+            in = fopen (path.c_str (), "rb");
+            out = fopen (tmp.c_str (), "wbx");
+            writable = out != nullptr;
+        }
+        void run (gpu_chunk &c, bool &gpu)
+        {
+            const double start = I_FloatTime ();
+            bool hit = false;
+            const size_t n = c.items.size ();
+            if (!g_ao_enable || !g_ao_all || !n) return;
+            samples += n;
+            uint64_t key = scene;
+            if (in || out)
+            {
+                add (key, c.base);
+                add (key, c.count);
+                add (key, n);
+                add (key, gpu);
+                for (const auto &item : c.items)
+                {
+                    add (key, item.step);
+                    add (key, item.pos);
+                    add (key, item.normal);
+                }
+            }
+            uint64_t record[3];
+            if (in)
+            {
+                if (fread (record, sizeof record, 1, in) == 1 && record[0] == key && record[1] == n)
+                {
+                    c.ao_alphas.resize (n);
+                    if (fread (c.ao_alphas.data (), sizeof(float), n, in) == n)
+                    {
+                        uint64_t check = key;
+                        mix (check, c.ao_alphas.data (), n * sizeof(float));
+                        hit = check == record[2] && std::all_of (c.ao_alphas.begin (), c.ao_alphas.end (),
+                            [](float a) { return a >= 0 && a <= 1.001f; });
+                    }
+                }
+                if (!hit) { fclose (in); in = nullptr; }
+            }
+            if (hit) hits += n;
+            else
+            {
+                const bool before = gpu;
+                ComputeChunkAO (c, gpu);
+                if (before != gpu) writable = false;
+            }
+            if (writable)
+            {
+                record[0] = key;
+                record[1] = n;
+                record[2] = key;
+                mix (record[2], c.ao_alphas.data (), n * sizeof(float));
+                writable = fwrite (record, sizeof record, 1, out) == 1 &&
+                    fwrite (c.ao_alphas.data (), sizeof(float), n, out) == n;
+            }
+            if (g_profile)
+                Log ("[PROF] AO faces %d..%d, %zu items, %s %.3fs\n", c.base, c.base+c.count-1,
+                     n, hit ? "cache" : "compute", I_FloatTime () - start);
+        }
+        void finish (bool success)
+        {
+            if (in) { fclose (in); in = nullptr; }
+            if (path.empty ()) return;
+            Log ("AO cache: %zu/%zu items reused\n", hits, samples);
+            if (!out) return;
+            const bool save = fclose (out) == 0 && writable && success && hits != samples;
+            out = nullptr;
+            if (save)
+            {
+#ifdef _WIN32
+                if (MoveFileExA (tmp.c_str (), path.c_str (), MOVEFILE_REPLACE_EXISTING)) return;
+#else
+                if (std::rename (tmp.c_str (), path.c_str ()) == 0) return;
+#endif
+            }
+            std::remove (tmp.c_str ());
+        }
+        ~AoCache () { if (in || out) finish (false); }
+    };
 }
 
 bool GpuBuildFacelights ()
@@ -1007,10 +1168,19 @@ bool GpuBuildFacelights ()
     if (g_gpu_auto)
     {
         const direct_light_stats stats = CountDirectLights ();
-        if (stats.sky_rays < GPU_AUTO_SKY_RAYS && stats.total < GPU_AUTO_GATHER_LIGHTS)
+        // Four corners are tested first even at higher PCF settings.
+        const size_t taps = g_pcf > 1 ? 4 : 1;
+        // AO is independent of emitter count. A room with one sun and
+        // thousands of model-adjacent samples can still be AO-bound.
+        extern int num_models;
+        const bool heavy_ao = g_ao_enable && g_ao_all && g_numfaces >= 512 &&
+            (g_ao_level >= 4 || (num_models > 0 && g_ao_level >= 3));
+        if (heavy_ao)
+            Log ("GPU auto: AO level %d on %d faces with %d shadow models\n", g_ao_level, g_numfaces, num_models);
+        if (!heavy_ao && stats.sky_rays * taps < GPU_AUTO_SKY_RAYS && stats.total * taps < GPU_AUTO_GATHER_LIGHTS)
         {
             Log ("BuildFacelights: GPU auto chose CPU (%d active lights, %d sky rays; GPU crossover starts near %d lights or %d sky rays)\n",
-                 (int)stats.total, (int)stats.sky_rays, (int)GPU_AUTO_GATHER_LIGHTS, (int)GPU_AUTO_SKY_RAYS);
+                 (int)stats.total, (int)stats.sky_rays, (int)(GPU_AUTO_GATHER_LIGHTS / taps), (int)(GPU_AUTO_SKY_RAYS / taps));
             return false;
         }
     }
@@ -1044,6 +1214,8 @@ bool GpuBuildFacelights ()
 
     Log ("BuildFacelights (GPU: %s, %d lights in %d lit leaves):\n",
          rad::gpu::device_name ().c_str (), (int)scene.lights.size (), (int)scene.lightleafs.size ());
+    if (g_pcf > 1)
+        Log ("  Vulkan PCF (%d x %d taps)\n", g_pcf, g_pcf);
     g_gpu_phase = 1;
 
     bool ao_gpu_active = false;
@@ -1059,16 +1231,31 @@ bool GpuBuildFacelights ()
             ao_normals.push_back ((float)g_skynormals[g_ao_level][k][2]);
             ao_normals.push_back ((float)g_skynormalsizes[g_ao_level][k]);
         }
-        ao_gpu_active = rad::gpu::ao_begin (scene.tnodes, ao_normals, (uint32_t)AO_BATCH_SAMPLES);
+        const char *models = std::getenv ("SDHLT_GPU_AO_MODELS");
+        g_data->ao_models = scene.studio_box_ofs != 0 && !(models && *models == '0');
+        ao_gpu_active = rad::gpu::ao_begin (scene, g_data->ao_models, ao_normals, (uint32_t)AO_BATCH_SAMPLES);
+        if (!ao_gpu_active && g_data->ao_models)
+        {
+            // A full geometry upload can fail on low-VRAM cards. Retry BSP only.
+            g_data->ao_models = false;
+            ao_gpu_active = rad::gpu::ao_begin (scene, false, ao_normals, (uint32_t)AO_BATCH_SAMPLES);
+        }
+        if (!ao_gpu_active)
+            Warning ("GPU AO setup failed (%s); using CPU AO", rad::gpu::last_error ().c_str ());
     }
 
+    AoCache ao_cache;
+    ao_cache.begin (ao_gpu_active, g_data->ao_models);
     const size_t statesize = RadGpuFaceStateSize ();
     int chunkfaces = CHUNK_FACES_START;
     size_t dispatches = 0;
     double spent = 0.0;
     double slowest = 0.0;
-    size_t chunk_hint = GATHER_CHUNK_START;
-    size_t chunk_ceiling = GATHER_CHUNK_ITEMS;
+    // PCF adds up to n*n rays to each visible light. Start small on
+    // heavy sky chunks, then let observed dispatch latency drive the size.
+    const size_t factor = (size_t)g_pcf * g_pcf;
+    size_t chunk_hint = qmax (GATHER_CHUNK_MIN, GATHER_CHUNK_START / factor);
+    size_t chunk_ceiling = GATHER_CHUNK_ITEMS / factor;
     size_t totalsamples = 0;
     size_t totalstudio = 0;
     double t_collect = 0, t_finish = 0, t_near = 0, t_studio = 0, t_ao = 0;
@@ -1147,8 +1334,7 @@ bool GpuBuildFacelights ()
         {
             return true;
         }
-        // PVS rows are per chunk, so the session is reopened per chunk with
-        // its rows. The scene upload is the same buffers every time.
+        // Only the PVS changes between chunks of this immutable scene.
         const uint32_t stride_words = (uint32_t)((g_data->rowbytes + 3) / 4 + 1);
         std::vector< uint32_t > pvs_words (c.pvs_rows.size () * stride_words, 0);
         for (size_t r = 0; r < c.pvs_rows.size (); r++)
@@ -1156,14 +1342,13 @@ bool GpuBuildFacelights ()
             memcpy (&pvs_words[r * stride_words], &c.pvs_rows[r][0], g_data->rowbytes);
         }
         const size_t cap = qmin (c.items.size (), GATHER_CHUNK_ITEMS);
-        if (!rad::gpu::gather_begin (scene, pvs_words, stride_words, (uint32_t)cap))
+        if (!rad::gpu::gather_begin (scene, pvs_words, stride_words, (uint32_t)cap, true))
         {
             Warning ("-gpu: %s; using the CPU path", rad::gpu::last_error ().c_str ());
             return false;
         }
         const bool good = DispatchChunk (c, chunk_hint, c.nearpairs,
                                          dispatches, spent, slowest, chunk_ceiling);
-        rad::gpu::gather_end ();
         return good;
     };
 
@@ -1242,7 +1427,7 @@ bool GpuBuildFacelights ()
             totalstudio += ResolveStudioItems (*cur);
             t_studio += I_FloatTime () - ts1;
             double tao1 = I_FloatTime ();
-            ComputeChunkAO (*cur, ao_gpu_active);
+            ao_cache.run (*cur, ao_gpu_active);
             t_ao += I_FloatTime () - tao1;
 
             // Pass 2: apply base results, compute refine mask, collect ONLY edge/penumbra points
@@ -1286,7 +1471,7 @@ bool GpuBuildFacelights ()
             totalstudio += ResolveStudioItems (*cur);
             t_studio += I_FloatTime () - ts2;
             double tao2 = I_FloatTime ();
-            ComputeChunkAO (*cur, ao_gpu_active);
+            ao_cache.run (*cur, ao_gpu_active);
             t_ao += I_FloatTime () - tao2;
 
             // Pass 3: apply refined results and finish faces
@@ -1359,9 +1544,9 @@ bool GpuBuildFacelights ()
         totalstudio += ResolveStudioItems (*cur);
         t_studio += I_FloatTime () - ts;
 
-        // -aoall: compute ambient occlusion on GPU (and CPU near studio models).
+        // -aoall: retry unsupported samples on the CPU.
         double tao = I_FloatTime ();
-        ComputeChunkAO (*cur, ao_gpu_active);
+        ao_cache.run (*cur, ao_gpu_active);
         t_ao += I_FloatTime () - tao;
 
         // Second half: the blur, the patch accumulation and the lightmap
@@ -1387,8 +1572,12 @@ bool GpuBuildFacelights ()
     g_active_chunk = NULL;
     }
 
-    if (ao_gpu_active)
+    rad::gpu::gather_end ();
+    ao_cache.finish (ok);
+    if (g_ao_enable && g_ao_all)
     {
+        Log ("  AO samples: GPU BSP %zu, GPU models %zu, CPU %zu\n",
+             g_data->ao_gpu_bsp, g_data->ao_gpu_models, g_data->ao_cpu);
         rad::gpu::ao_end ();
     }
 
@@ -1417,6 +1606,9 @@ bool GpuBuildFacelights ()
     Warning ("-gpu: this build has no GPU backend; using the CPU path");
     return false;
 }
+
+bool GpuGatherApplyAO (vec_t *, int) { return false; }
+void GpuGatherResetFace (int) {}
 
 void GpuGatherBeginFace (int)
 {

@@ -18,8 +18,6 @@ GNU General Public License for more details.
 
 void TraceMesh :: SetupTrace( const vec3_t start, const vec3_t mins, const vec3_t maxs, const vec3_t end )
 {
-	m_bHitTriangle = false;
-
 	VectorCopy( start, m_vecStart );
 	VectorCopy( end, m_vecEnd );
 	VectorSubtract( end, start, m_vecTraceDirection );
@@ -322,110 +320,65 @@ bool TraceMesh :: ClipRayToFacet( const mfacet_t *facet )
 	return false;
 }
 
-void TraceMesh :: ClipToLinks( areanode_t *node )
+inline bool TraceMesh :: TestFacet( const mfacet_t &facet )
 {
-	link_t	*l, *next;
-	mfacet_t	*facet;
-
-	// touch linked edicts
-	for( l = node->facets.next; l != &node->facets; l = next )
+	if( !BoundsIntersect( m_vecAbsMins, m_vecAbsMaxs, facet.mins, facet.maxs ))
+		return false;
+	switch( mesh->trace_mode )
 	{
-		next = l->next;
-
-		facet = FACET_FROM_AREA( l );
-
-		if( !BoundsIntersect( m_vecAbsMins, m_vecAbsMaxs, facet->mins, facet->maxs ))
-			continue;
-
-		if( mesh->trace_mode == SHADOW_FAST )
-		{
-			// ultra-fast mode, no real tracing here
-			if( ClipRayToBox( facet->mins, facet->maxs ))
-			{
-				m_bHitTriangle = true;
-				return;
-			}
-		}
-		else if( mesh->trace_mode == SHADOW_NORMAL )
-		{
-			// does trace for each triangle
-			if( ClipRayToFace( facet ))
-			{
-				m_bHitTriangle = true;
-				return;
-			}
-		}
-		else if( mesh->trace_mode == SHADOW_SLOW )
-		{
-			// does trace for planes bbox for each triangle
-			if( ClipRayToFacet( facet ))
-			{
-				m_bHitTriangle = true;
-				return;
-			}
-		}
-		else
-		{
-			// unknown mode
-			return;
-		}
+	case SHADOW_FAST: return ClipRayToBox( facet.mins, facet.maxs );
+	case SHADOW_NORMAL: return ClipRayToFace( &facet );
+	case SHADOW_SLOW: return ClipRayToFacet( &facet );
+	default: return false;
 	}
-	
-	// recurse down both sides
-	if( node->axis == -1 ) return;
-
-	if( m_vecAbsMaxs[node->axis] > node->dist )
-		ClipToLinks( node->children[0] );
-	if( m_vecAbsMins[node->axis] < node->dist )
-		ClipToLinks( node->children[1] );
 }
 
 bool TraceMesh :: DoTrace( void )
 {
 	if( !mesh || !BoundsIntersect( mesh->mins, mesh->maxs, m_vecAbsMins, m_vecAbsMaxs ))
-		return false; // invalid mesh or no intersection
-
+		return false;
 	checkcount = 0;
-
-	if( areanodes )
+	if( !mesh->nodes )
 	{
-		ClipToLinks( areanodes );
+		for( uint i = 0; i < mesh->numfacets; ++i )
+			if( TestFacet( mesh->facets[i] )) return true;
+		return false;
 	}
-	else
-	{
-		mfacet_t *facet = mesh->facets;
-		for( int i = 0; i < mesh->numfacets; i++, facet++ )
-		{
-			if( !BoundsIntersect( m_vecAbsMins, m_vecAbsMaxs, facet->mins, facet->maxs ))
-				continue;
 
-			if( mesh->trace_mode == SHADOW_FAST )
+	// Only normal shadows use geometric ray/triangle intersections. Keep
+	// the original swept-box broad phase for legacy box and plane modes.
+	vec3_t inv = {};
+	const bool ray = mesh->trace_mode == SHADOW_NORMAL;
+	if( ray )
+		for( int k = 0; k < 3; ++k )
+			if( fabs(m_vecTraceDirection[k]) > 1e-15 )
+				inv[k] = 1 / m_vecTraceDirection[k];
+
+	for( uint i = 0, end = mesh->nodes[0].skip; i < end; )
+	{
+		const mesh_bvh_node_t &node = mesh->nodes[i];
+		bool hit = BoundsIntersect( m_vecAbsMins, m_vecAbsMaxs, node.mins, node.maxs );
+		if( hit && ray )
+		{
+			vec_t lo = 0, hi = m_flTraceDistance;
+			for( int k = 0; k < 3; ++k )
 			{
-				// ultra-fast mode, no real tracing here
-				if( ClipRayToBox( facet->mins, facet->maxs ))
-					return true;
-			}
-			else if( mesh->trace_mode == SHADOW_NORMAL )
-			{
-				// does trace for each triangle
-				if( ClipRayToFace( facet ))
-					return true;
-			}
-			else if( mesh->trace_mode == SHADOW_SLOW )
-			{
-				// does trace for planes bbox for each triangle
-				if( ClipRayToFacet( facet ))
-					return true;
-			}
-			else
-			{
-				// unknown mode
-				return false;
+				if( !inv[k] ) continue; // parallel: covered by the swept bounds
+				const vec_t a = (node.mins[k] - m_vecStart[k]) * inv[k];
+				const vec_t b = (node.maxs[k] - m_vecStart[k]) * inv[k];
+				lo = qmax( lo, qmin(a, b) );
+				hi = qmin( hi, qmax(a, b) );
+				if( lo > hi ) { hit = false; break; }
 			}
 		}
+		if( !hit )
+		{
+			i = node.skip;
+			continue;
+		}
+		for( uint j = node.first; j < (uint)node.first + node.count; ++j )
+			if( TestFacet( mesh->facets[mesh->order[j]] )) return true;
+		++i;
 	}
-
-//	Developer( DEVELOPER_LEVEL_MESSAGE, "total %i checks for %s\n", checkcount, areanodes ? "tree" : "brute force" );
-
-	return m_bHitTriangle;
+	return false;
 }

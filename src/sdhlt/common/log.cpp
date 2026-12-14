@@ -69,8 +69,9 @@ void            ResetTmpFiles()
         safe_snprintf(filename, _MAX_PATH, "%s.bsp", g_Mapname);
         _unlink(filename);
 
-        safe_snprintf(filename, _MAX_PATH, "%s.inc", g_Mapname);
-        _unlink(filename);
+        // .inc belongs to RAD. Keep it across CSG runs so -incremental can
+        // validate and reuse the graph after light edits. A non-incremental
+        // RAD transfer build still removes its cache.
 
         safe_snprintf(filename, _MAX_PATH, "%s.p0", g_Mapname);
         _unlink(filename);

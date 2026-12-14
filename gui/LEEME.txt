@@ -1,0 +1,29 @@
+ReSDHLT 0.26.0-beta.1  |  Windows x64 AVX2
+
+Inicio
+Abre resdhlt-gui.exe con la carpeta tools a su lado. Usa el perfil Publicar para calidad final. Cine activa PCF 4, AO 5 y 16 rebotes y puede tardar mucho más. Si un proyecto tiene ajustes guardados, vuelve a seleccionar el perfil para aplicar los valores nuevos.
+
+Para comparar con la oclusión de modelos de la versión anterior, cierra la interfaz y abre ReSDHLT-AO-CPU.cmd. Mantén los mismos ajustes de luz, sombras y motor gráfico. El acceso configura SDHLT_GPU_AO_MODELS=0 solo para esa ejecución. No cambia la configuración global de Windows.
+
+Caché incremental
+Conserva la ruta del mapa. Los archivos .inc y .bsp.aocache guardan transferencias y oclusión ambiental compatible. Se pueden regenerar. No los incluyas en el servidor ni en FastDL. Para calcular desde cero desactiva Caché incremental. Si cambias de versión, compara con una compilación limpia.
+
+Prueba de Musicbox
+Se midió solo RAD sobre copias del BSP, con un Ryzen 5 5600G y una GTX 1060 de 3 GB. Se utilizaron 4 hilos, -extra, AO global 4, radio 96, opacidad 0,7, PCF 1, cielo 6 y 8 rebotes. Se conservó la escala específica del mapa, 0,315, que produce una advertencia de RAD. No es el ajuste predeterminado ni una recomendación para otros mapas.
+
+Configuración                                    Primera pasada    Repetición
+0.25.14, registro previo con carga simultánea       1.345,52 s          —
+Beta, Vulkan forzado                                  40,93 s       15,47 s
+Beta, selección automática                            36,37 s       20,49 s
+Beta, Vulkan con AO de modelos en CPU                 60,29 s          —
+
+En otra pasada con PCF 2, AO 3 y 12 rebotes, la beta tardó 78,03 s. Esta prueba conservó los recursos y ajustes propios de Musicbox. No equivale a ejecutar desde Hammer todas las etapas del perfil Publicar.
+
+La ruta Vulkan automática y la forzada generaron el mismo BSP, tanto en frío como con caché. Se reutilizaron 2.901.023 entradas de AO y 10.184.016 transferencias. El BSP de la beta con AO de modelos en CPU coincidió exactamente con el BSP anterior. Con AO de modelos en Vulkan variaron 364 de 760.998 bytes de luz. De ellos, 363 variaron en una unidad y uno en dos. El resto de secciones coincidió.
+
+SHA-256 del BSP anterior y del modo AO de modelos en CPU
+6B40A0695A98C084DD3DE8C9C933FCA2FFA2AFD8C55D59C19F3456320508CA9D
+SHA-256 del BSP con AO de modelos en Vulkan
+E93A52B2A768CBFAC8A9DCCC645FA29CD6B20B7089D35FFE74BB15F521D8E1AD
+
+Los tiempos son ejecuciones individuales con carga de equipo variable. No representan una aceleración garantizada. Solo se probó este hardware y queda pendiente la inspección visual en GoldSrc. Para reproducir la prueba consulta docs/FINAL_LIGHTING.md.

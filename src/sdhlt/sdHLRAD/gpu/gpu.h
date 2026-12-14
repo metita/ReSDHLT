@@ -136,7 +136,8 @@ namespace rad
             std::vector<light_gpu> lights;
             std::vector<float> sun_normals;  // 4 floats per entry (xyz + weight)
             std::vector<float> sky_normals;  // 4 floats per entry, active sky level only
-            std::vector<float> face_gap;     // 6 floats per face (texlightgap axes)
+            std::vector<float> face_gap;     // 6 floats per face + 12 projection floats for PCF
+            int32_t pcf = 1;                 // gather shader specialization constant 0
             uint32_t sky_lighting_fix = 0;
             int32_t sky_step_match = 0;
             float indirect_sun = 0;
@@ -167,7 +168,7 @@ namespace rad
         bool gather_begin(const gather_scene &scene,
                           const std::vector<uint32_t> &pvs_words,
                           uint32_t pvs_stride_words,
-                          uint32_t max_chunk_items);
+                          uint32_t max_chunk_items, bool same_scene = false);
         bool gather_batch(const work_item_gpu *items, size_t count,
                           std::vector<gather_result_gpu> &results,
                           std::vector<near_pair> &near_pairs);
@@ -268,10 +269,10 @@ namespace rad
         };
         static_assert(sizeof(ao_sample) == 24, "must match GLSL AoSample");
 
-        bool ao_begin(const std::vector<tnode_gpu> &tnodes,
+        bool ao_begin(const gather_scene &scene, bool use_models,
                       const std::vector<float> &ao_normals,
                       uint32_t max_samples);
-        bool ao_run(const ao_sample *samples, size_t count,
+        bool ao_run(const ao_sample *samples, size_t count, bool trace_models,
                     float ao_scale, float ao_gain, float ao_opacity, float ao_minweight,
                     std::vector<float> &alphas);
         void ao_end();

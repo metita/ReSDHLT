@@ -163,6 +163,9 @@ jobs:
             foreach ($file in "README.md", "CHANGELOG.md", "LICENSE.md") {
               Copy-Item $file $pkg -Force
             }
+            Copy-Item "gui/ReSDHLT-AO-CPU.cmd" $pkg -Force
+            New-Item -ItemType Directory -Force -Path "$pkg/docs" | Out-Null
+            Copy-Item "docs/FINAL_LIGHTING.md" "$pkg/docs/" -Force
             if (Test-Path "gui/LEEME.txt") { Copy-Item "gui/LEEME.txt" $pkg -Force }
 
             [IO.File]::WriteAllText(

@@ -43,7 +43,7 @@ extern void     GpuGatherIntercept(const vec3_t pos, const byte* const pvs, cons
 // Drops the next stored result for the current face into a sample/styles pair,
 // through the same coring and style-slot tail the CPU gather ends with.
 extern void     GpuGatherApply(vec3_t* sample, byte* styles);
-extern bool     GpuGatherApplyAO(vec_t* alpha_out);
+extern bool     GpuGatherApplyAO(vec_t* alpha_out, int backstep = 1);
 extern const char* GpuDeviceDescription();
 
 // Provided by lightmap.cpp, which owns the state the marshaller needs.
@@ -51,6 +51,8 @@ struct directlight_s;
 extern struct directlight_s* RadGpuDirectLights(int leafnum);
 extern void     RadGpuResetFace(int facenum);
 extern void     RadGpuTexToWorld(int surfacenum, vec3_t textoworld[2]);
+extern void     RadGpuPCFPlane(int face, float *out);
+extern float    RadGpuPCFNear(const vec3_t pos, const vec3_t target, int face);
 extern bool     RadGpuSampleMayReachSky(const byte* const pvs);
 extern void     RadGpuResolveStudioItem(const vec3_t pos, const byte* const pvs, const vec3_t normal,
                                         int step, int miptex, int face,

@@ -13,6 +13,7 @@ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 GNU General Public License for more details.
 */
 
+#include <algorithm>
 #include <vector>
 #include "qrad.h"
 #include "meshdesc.h"
@@ -40,69 +41,127 @@ CMeshDesc :: ~CMeshDesc( void )
 	FreeMesh ();
 }
 
-void CMeshDesc :: InsertLinkBefore( link_t *l, link_t *before )
+namespace
 {
-	l->next = before;
-	l->prev = before->prev;
-	l->prev->next = l;
-	l->next->prev = l;
-}
+constexpr int kBins = 12;
 
-void CMeshDesc :: RemoveLink( link_t *l )
+struct MeshBounds
 {
-	l->next->prev = l->prev;
-	l->prev->next = l->next;
-}
+	vec3_t mins, maxs;
+	uint count = 0;
 
-void CMeshDesc :: ClearLink( link_t *l )
-{
-	l->prev = l->next = l;
-}
-
-/*
-===============
-CreateAreaNode
-
-builds a uniformly subdivided tree for the given mesh size
-===============
-*/
-areanode_t *CMeshDesc :: CreateAreaNode( int depth, const vec3_t mins, const vec3_t maxs )
-{
-	areanode_t	*anode;
-	vec3_t		size;
-	vec3_t		mins1, maxs1;
-	vec3_t		mins2, maxs2;
-
-	anode = &areanodes[numareanodes++];
-
-	ClearLink( &anode->facets );
-	
-	if( depth == AREA_DEPTH )
+	void add( const vec3_t lo, const vec3_t hi, uint n = 1 )
 	{
-		anode->axis = -1;
-		anode->children[0] = anode->children[1] = NULL;
-		return anode;
+		if( !n ) return;
+		for( int k = 0; k < 3; ++k )
+		{
+			if( !count || lo[k] < mins[k] ) mins[k] = lo[k];
+			if( !count || hi[k] > maxs[k] ) maxs[k] = hi[k];
+		}
+		count += n;
 	}
 
-	VectorSubtract( maxs, mins, size );	
+	double area() const
+	{
+		if( !count ) return 0;
+		const double x = maxs[0] - mins[0], y = maxs[1] - mins[1], z = maxs[2] - mins[2];
+		return x*y + y*z + z*x;
+	}
+};
 
-	if( size[0] > size[1] )
-		anode->axis = 0;
-	else anode->axis = 1;
-	
-	anode->dist = 0.5f * ( maxs[anode->axis] + mins[anode->axis] );
+struct MeshSplit
+{
+	int axis = 0, split = 0;
+	vec_t lo = 0, scale = 0;
 
-	VectorCopy( mins, mins1 );
-	VectorCopy( mins, mins2 );
-	VectorCopy( maxs, maxs1 );
-	VectorCopy( maxs, maxs2 );
+	int bin( const mfacet_t &f ) const
+	{
+		const vec_t x = ((f.mins[axis] + f.maxs[axis]) * 0.5 - lo) * scale;
+		return x > 0 ? (x < kBins ? (int)x : kBins-1) : 0;
+	}
+};
 
-	maxs1[anode->axis] = mins2[anode->axis] = anode->dist;
-	anode->children[0] = CreateAreaNode( depth+1, mins2, maxs2 );
-	anode->children[1] = CreateAreaNode( depth+1, mins1, maxs1 );
-
-	return anode;
+// Binned surface-area heuristic. Keep the old narrow phase for all three
+// modes; only the set of candidate facets is accelerated.
+void BuildMeshNode( mmesh_t &mesh, std::vector<mesh_bvh_node_t> &nodes,
+                    uint begin, uint end, int depth )
+{
+	MeshBounds bounds, centers;
+	for( uint i = begin; i < end; ++i )
+	{
+		const mfacet_t &f = mesh.facets[mesh.order[i]];
+		bounds.add( f.mins, f.maxs );
+		vec3_t center;
+		for( int k = 0; k < 3; ++k )
+			center[k] = (f.mins[k] + f.maxs[k]) * 0.5;
+		centers.add( center, center );
+	}
+	const uint index = (uint)nodes.size();
+	nodes.emplace_back();
+	for( int k = 0; k < 3; ++k )
+	{
+		// Two barycentric weights can each go as low as -BARY_EPSILON.
+		// Keep that halo plus one unit for roundoff on grazing rays.
+		const vec_t pad = mesh.trace_mode == SHADOW_NORMAL
+			? 1 + 2 * BARY_EPSILON * (bounds.maxs[k] - bounds.mins[k]) : 0;
+		nodes[index].mins[k] = bounds.mins[k] - pad;
+		nodes[index].maxs[k] = bounds.maxs[k] + pad;
+	}
+	uint mid = begin;
+	if( end - begin > 4 && depth < 40 )
+	{
+		MeshSplit best;
+		double bestCost = bounds.area() * (bounds.count - 1);
+		for( int k = 0; k < 3; ++k )
+		{
+			const vec_t span = centers.maxs[k] - centers.mins[k];
+			if( span <= 1e-6 ) continue;
+			MeshSplit s;
+			s.axis = k;
+			s.lo = centers.mins[k];
+			s.scale = kBins / span;
+			MeshBounds bins[kBins];
+			for( uint i = begin; i < end; ++i )
+			{
+				const mfacet_t &f = mesh.facets[mesh.order[i]];
+				bins[s.bin(f)].add( f.mins, f.maxs );
+			}
+			MeshBounds left, right;
+			double rightCost[kBins];
+			for( int b = kBins-1; b > 0; --b )
+			{
+				right.add( bins[b].mins, bins[b].maxs, bins[b].count );
+				rightCost[b] = right.area() * right.count;
+			}
+			for( int b = 0; b < kBins-1; ++b )
+			{
+				left.add( bins[b].mins, bins[b].maxs, bins[b].count );
+				const double cost = left.area() * left.count + rightCost[b+1];
+				if( cost < bestCost && left.count && left.count < bounds.count )
+				{
+					best = s;
+					best.split = b;
+					bestCost = cost;
+				}
+			}
+		}
+		if( best.scale > 0 )
+			mid = (uint)(std::partition( mesh.order + begin, mesh.order + end,
+				[&]( uint id ) { return best.bin(mesh.facets[id]) <= best.split; } ) - mesh.order);
+	}
+	if( mid > begin && mid < end )
+	{
+		BuildMeshNode( mesh, nodes, begin, mid, depth+1 );
+		BuildMeshNode( mesh, nodes, mid, end, depth+1 );
+	}
+	else
+	{
+		nodes[index].first = (word)begin;
+		nodes[index].count = (word)(end - begin);
+	}
+	nodes[index].skip = (uint)nodes.size();
 }
+} // namespace
 
 void CMeshDesc :: FreeMesh( void )
 {
@@ -111,6 +170,8 @@ void CMeshDesc :: FreeMesh( void )
 
 	// single memory block
 	free( m_mesh.planes );
+	delete[] m_mesh.nodes;
+	delete[] m_mesh.order;
 
 	FreeMeshBuild();
 
@@ -135,14 +196,7 @@ bool CMeshDesc :: InitMeshBuild( const char *debug_name, int numTriangles )
 	else if( numTriangles >= 16384 )
 		Developer( DEVELOPER_LEVEL_WARNING, "%s have too many triangles (%i)\n", m_debugName, numTriangles );
 
-	if( numTriangles >= 256 )
-		has_tree = true;	// too many triangles invoke to build AABB tree
-	else has_tree = false;
-
 	ClearBounds( m_mesh.mins, m_mesh.maxs );
-
-	memset( areanodes, 0, sizeof( areanodes ));
-	numareanodes = 0;
 	m_iNumTris = numTriangles;
 	m_iTotalPlanes = 0;
 
@@ -999,25 +1053,6 @@ bool CMeshDesc :: AddMeshTrinagle( const mvert_t triangle[3], mstudiotexture_t *
 	return true;
 }
 
-void CMeshDesc :: RelinkFacet( mfacet_t *facet )
-{
-	// find the first node that the facet box crosses
-	areanode_t *node = areanodes;
-
-	while( 1 )
-	{
-		if( node->axis == -1 ) break;
-		if( facet->mins[node->axis] > node->dist )
-			node = node->children[0];
-		else if( facet->maxs[node->axis] < node->dist )
-			node = node->children[1];
-		else break; // crosses the node
-	}
-	
-	// link it in	
-	InsertLinkBefore( &facet->area, &node->facets );
-}
-
 bool CMeshDesc :: FinishMeshBuild( void )
 {
 	if( m_mesh.numfacets <= 0 )
@@ -1069,7 +1104,6 @@ bool CMeshDesc :: FinishMeshBuild( void )
 		VectorCopy( facets[i].maxs, m_mesh.facets[i].maxs );
 		VectorCopy( facets[i].edge1, m_mesh.facets[i].edge1 );
 		VectorCopy( facets[i].edge2, m_mesh.facets[i].edge2 );
-		m_mesh.facets[i].area.next = m_mesh.facets[i].area.prev = NULL;
 		m_mesh.facets[i].numplanes = facets[i].numplanes;
 		m_mesh.facets[i].texture = facets[i].texture;
 
@@ -1080,13 +1114,17 @@ bool CMeshDesc :: FinishMeshBuild( void )
 			m_mesh.facets[i].triangle[k] = facets[i].triangle[k];
 	}
 
-	if( has_tree )
+	if( m_mesh.numfacets > 8 )
 	{
-		// create tree
-		CreateAreaNode( 0, m_mesh.mins, m_mesh.maxs );
-
-		for( int i = 0; i < m_mesh.numfacets; i++ )
-			RelinkFacet( &m_mesh.facets[i] );
+		m_mesh.order = new uint[m_mesh.numfacets];
+		for( uint j = 0; j < m_mesh.numfacets; ++j )
+			m_mesh.order[j] = j;
+		std::vector<mesh_bvh_node_t> nodes;
+		nodes.reserve( m_mesh.numfacets );
+		BuildMeshNode( m_mesh, nodes, 0, m_mesh.numfacets, 0 );
+		m_mesh.nodes = new mesh_bvh_node_t[nodes.size()];
+		std::copy( nodes.begin(), nodes.end(), m_mesh.nodes );
+		memsize += nodes.size() * sizeof(mesh_bvh_node_t) + m_mesh.numfacets * sizeof(uint);
 	}
 
 	FreeMeshBuild();

@@ -1,4 +1,5 @@
 #include "qrad.h"
+#include "gpu_gather.h"
 
 #include <limits.h>
 #include <stdint.h>
@@ -18,8 +19,8 @@
 
 namespace
 {
-    const char TRANSFER_CACHE_MAGIC[8] = {'R', 'S', 'D', 'H', 'L', 'T', 'I', '2'};
-    const uint32_t TRANSFER_CACHE_SCHEMA = 2;
+    const char TRANSFER_CACHE_MAGIC[8] = {'R', 'S', 'D', 'H', 'L', 'T', 'I', '3'};
+    const uint32_t TRANSFER_CACHE_SCHEMA = 3;
 
     enum transfer_cache_flags_t
     {
@@ -82,6 +83,36 @@ namespace
         HashBytes(hash, &value, sizeof(value));
     }
 
+    void HashSceneEntities(uint64_t& hash)
+    {
+        // Hash the same parsed representation RAD consumes. Preserve order and
+        // duplicate keys. NUL-terminated strings and a per-entity pair count
+        // delimit every record. Never ignore energy keys on light_surface,
+        // light_shadow or custom entities, which can affect patch generation.
+        HashValue(hash, g_numentities);
+        for (int i = 0; i < g_numentities; ++i)
+        {
+            const entity_t& entity = g_entities[i];
+            const char* classname = ValueForKey(&entity, "classname");
+            const bool direct = !strcmp(classname, "light")
+                || !strcmp(classname, "light_spot")
+                || !strcmp(classname, "light_environment")
+                || !strcmp(classname, "info_sunlight");
+            uint32_t pairs = 0;
+            for (const epair_t* kv = entity.epairs; kv; kv = kv->next)
+            {
+                if (direct && (!strcmp(kv->key, "_light")
+                    || !strcmp(kv->key, "_diffuse_light")
+                    || !strcmp(kv->key, "_diffuse_light2")))
+                    continue;
+                HashBytes(hash, kv->key, strlen(kv->key) + 1);
+                HashBytes(hash, kv->value, strlen(kv->value) + 1);
+                ++pairs;
+            }
+            HashValue(hash, pairs);
+        }
+    }
+
     // Deliberately excludes the BSP lighting lump and dface lightofs/styles:
     // RAD rewrites those on every successful run, but they do not affect the
     // transfer graph. Everything that can affect BSP tracing, PVS selection,
@@ -90,6 +121,17 @@ namespace
     {
         uint64_t hash = UINT64_C(1469598103934665603);
         HashValue(hash, TRANSFER_CACHE_SCHEMA);
+        HashValue(hash, SDHLT_VERSIONSTRING);
+        HashValue(hash, g_gpu);
+        if (g_gpu)
+        {
+            HashValue(hash, g_gpu_auto);
+            HashValue(hash, g_gpu_transfers);
+            HashValue(hash, g_gpu_adapter);
+            // Adapter -1 may resolve to a different GPU (or CPU fallback).
+            const char* device = GpuDeviceDescription();
+            HashBytes(hash, device, strlen(device) + 1);
+        }
         HashValue(hash, total_patches);
         HashValue(hash, g_nummodels);
         HashBytes(hash, g_dmodels, (size_t)g_nummodels * sizeof(g_dmodels[0]));
@@ -136,8 +178,7 @@ namespace
 
         HashValue(hash, g_visdatasize);
         HashBytes(hash, g_dvisdata, (size_t)g_visdatasize);
-        HashValue(hash, g_entdatasize);
-        HashBytes(hash, g_dentdata, (size_t)g_entdatasize);
+        HashSceneEntities(hash);
         HashValue(hash, g_texdatasize);
         HashBytes(hash, g_dtexdata, (size_t)g_texdatasize);
 
@@ -152,6 +193,20 @@ namespace
         HashValue(hash, g_blockopaque);
         HashValue(hash, g_studioshadow);
         HashValue(hash, g_numtextures);
+        // A BSP can contain just the header of a masked texture. In that
+        // case a WAD edit changes ray visibility without changing g_dtexdata.
+        for (int i = 0; i < g_numtextures; ++i)
+        {
+            const radtexture_t& tex = g_textures[i];
+            const bool masked = tex.name[0] == '{';
+            HashValue(hash, masked);
+            if (masked)
+            {
+                HashValue(hash, tex.width);
+                HashValue(hash, tex.height);
+                HashBytes(hash, tex.canvas, (size_t)tex.width * tex.height);
+            }
+        }
         if (g_lightingconeinfo && g_numtextures > 0)
         {
             // The third vec3 component is intentionally unused and is not
@@ -192,6 +247,7 @@ namespace
             HashValue(hash, patch.scale);
             HashValue(hash, patch.chop);
             HashValue(hash, patch.faceNumber);
+            HashValue(hash, patch.leafnum);
             HashValue(hash, patch.flags);
             HashValue(hash, patch.translucent_b);
             if (patch.translucent_b)
@@ -318,6 +374,13 @@ namespace
         }
         return expanded == patch.iData;
     }
+}
+
+// Also used by the AO cache. Call after LoadStudioModels() and before
+// releasing the patch windings or the texture canvases.
+uint64_t RadSceneFingerprint()
+{
+    return TransferFingerprint(g_num_patches);
 }
 
 void writetransfers(const char* const transferfile, const long total_patches)

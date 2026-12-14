@@ -20,6 +20,7 @@
 #include <string>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <algorithm>
 #ifdef __AVX2__
 #include <immintrin.h>
@@ -4975,9 +4976,12 @@ int             main(const int argc, char** argv)
     }
     if (g_pcf > 1 && g_gpu_gather)
     {
-        // the kernel traces one shadow ray per light; the PCF taps are CPU only
-        Log("-pcf: the direct-light gather runs on the CPU; -gpu still covers transfers\n");
-        g_gpu_gather = false;
+        const char *enabled = std::getenv ("SDHLT_GPU_PCF");
+        if (enabled && *enabled == '0')
+        {
+            Log("-pcf: SDHLT_GPU_PCF=0 forces CPU gather; GPU transfers remain available\n");
+            g_gpu_gather = false;
+        }
     }
     g_gpu = g_gpu_gather || g_gpu_transfers;
     g_gpu_auto = g_gpu && gpu_auto_requested && !gpu_force_requested;

@@ -225,7 +225,12 @@ A **RAD** la carpeta de WADs se le pasa aparte como `-waddir`.
 |---|---|
 | **Borrador** | Ver si el mapa carga y no tiene leaks. VIS rápido, RAD rápido, 1 bounce. La luz y los FPS no son representativos. |
 | **Recomendado** | El de todos los días, y el default al abrir. Calidad completa con las mejoras medidas de este fork. |
-| **Publicar** | Igual que Recomendado pero con `-skylevel 7`. Cuesta ~1.65× más en RAD por una diferencia invisible; solo tiene sentido si necesitas reproducir exactamente la salida del SDHLT original. |
+| **Publicar** | VIS completo, 12 rebotes, cielo 6, PCF 2, AO global 3, sombras de modelos, subdivisión por cuadrícula y caché incremental. |
+| **Cine** | Sube a PCF 4, AO global 5 y 16 rebotes. Comprueba el resultado en el juego antes de publicar. |
+
+El cálculo incremental guarda transferencias en `.inc` y oclusión ambiental de Vulkan en `.bsp.aocache` junto al mapa. Conserva la ruta de compilación para reutilizarlas. El cambio de color de una luz puede conservar ambas cachés. Los dos archivos son locales y se pueden regenerar. Desactiva «Caché incremental» para recalcular todo.
+
+Para comparar contra la ruta de referencia, desactiva la GPU. Si solo quieres devolver la oclusión cercana a modelos a la CPU, inicia la interfaz con la variable de entorno `SDHLT_GPU_AO_MODELS=0`. Con `SDHLT_GPU_PCF=0` las sombras PCF fuerzan iluminación directa en CPU.
 
 ## Qué trae de este fork
 

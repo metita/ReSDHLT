@@ -2582,10 +2582,15 @@ impl App {
             tr("un punto de partida; después ajusta lo que quieras"),
             |ui| {
                 ui.horizontal(|ui| {
-                    let n = 3.0;
+                    let n = 4.0;
                     let w = ((ui.available_width() - ui.spacing().item_spacing.x * (n - 1.0)) / n)
                         .max(90.0);
-                    for p in [Preset::Draft, Preset::Recommended, Preset::Release] {
+                    for p in [
+                        Preset::Draft,
+                        Preset::Recommended,
+                        Preset::Release,
+                        Preset::Cinematic,
+                    ] {
                         let active = p.is_active(&self.opts);
                         let btn = egui::Button::new(
                             RichText::new(p.label())
@@ -2605,13 +2610,18 @@ impl App {
                     }
                 });
                 ui.add_space(6.0);
-                let active_summary = [Preset::Draft, Preset::Recommended, Preset::Release]
-                    .into_iter()
-                    .find(|preset| preset.is_active(&self.opts))
-                    .map(Preset::summary)
-                    .unwrap_or(tr(
-                        "Configuración personalizada: no coincide exactamente con ningún preset.",
-                    ));
+                let active_summary = [
+                    Preset::Draft,
+                    Preset::Recommended,
+                    Preset::Release,
+                    Preset::Cinematic,
+                ]
+                .into_iter()
+                .find(|preset| preset.is_active(&self.opts))
+                .map(Preset::summary)
+                .unwrap_or(tr(
+                    "Configuración personalizada: no coincide exactamente con ningún preset.",
+                ));
                 ui.label(RichText::new(active_summary).color(MUTED).small());
             },
         );
@@ -3400,15 +3410,7 @@ impl App {
                     m,
                     tr("Aceleración GPU"),
                     tr(
-                        "Recomendado dejarlo activado junto con Selección automática (-gpuauto): \
-                     RAD analiza el mapa y elige CPU en mapas chicos o medianos (donde el CPU \
-                     es más rápido) y GPU Vulkan en mapas pesados (400+ luces activas o sol \
-                     con -spread pesado), incluyendo entidades brush opacas y studio models.\n\n\
-                     Si no hay driver Vulkan o activas opciones solo de CPU (como -pcf), RAD \
-                     vuelve a CPU automáticamente sin fallar.\n\n\
-                     QUÉ CAMBIA: la GPU calcula en float; frente a la CPU cambia menos del 1% \
-                     de los luxels, en 3/255 como mucho. Apágala solo si necesitas el .bsp \
-                     bit-a-bit idéntico al de la CPU.",
+                        "La selección automática elige según las luces, las sombras suaves y la oclusión ambiental del mapa. Vulkan admite PCF y oclusión sobre toda la luz (-aoall). La oclusión solo de luz directa (-ao) requiere CPU. Si Vulkan no está disponible, RAD usa la CPU. El redondeo puede cambiar algunos valores de iluminación. Desactiva la GPU para comparar con la referencia de CPU.",
                     ),
                     Some(tr("recomendado")),
                     &mut self.opts.gpu,
@@ -3554,6 +3556,14 @@ impl App {
             toggle_row(
                 ui,
                 m,
+                tr("Caché incremental"),
+                tr("Reutiliza las transferencias de luz y la oclusión ambiental compatible de Vulkan entre compilaciones. Guarda archivos junto al mapa. Desactívala para forzar un cálculo limpio."),
+                None,
+                &mut self.opts.incremental,
+            );
+            toggle_row(
+                ui,
+                m,
                 tr("Perfilar RAD"),
                 tr(
                     "Imprime al final en qué gasta RAD el tiempo, con conteos de llamadas. \
@@ -3692,8 +3702,7 @@ impl App {
                      QUÉ CAMBIA: el borde de las sombras pasa de una escalera de texels a un \
                      degradado corto. Afecta a light, light_spot y light_environment; las \
                      texlights ya dan sombras blandas.\n\n\
-                     COSTE: en zm_eichen_v2, 3 llevó RAD de 2.5 a 3.6 s. Calcula la luz \
-                     directa en la CPU aunque uses la GPU.",
+                     El coste crece con el cuadrado del valor. RAD usa Vulkan cuando la configuración es compatible.",
                     ),
                     Some(tr("1 = apagado")),
                     |ui| slider_u32(ui, m, &mut self.opts.pcf, 1..=8, 0.0),

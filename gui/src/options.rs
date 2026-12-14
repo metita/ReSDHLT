@@ -256,6 +256,7 @@ pub struct Options {
     pub studioshadowall: bool,
     pub nostudiolightspot: bool,
     pub profile: bool,
+    pub incremental: bool,
     pub ao: AoMode,
     pub ao_scale: f32,
     pub ao_gain: f32,
@@ -357,6 +358,7 @@ impl Default for Options {
             studioshadowall: false,
             nostudiolightspot: false,
             profile: false,
+            incremental: false,
             ao: AoMode::Off,
             ao_scale: DEFAULT_AO_SCALE,
             ao_gain: DEFAULT_AO_GAIN,
@@ -380,6 +382,7 @@ pub enum Preset {
     Draft,
     Recommended,
     Release,
+    Cinematic,
 }
 
 impl Preset {
@@ -388,6 +391,7 @@ impl Preset {
             Preset::Draft => tr("Borrador"),
             Preset::Recommended => tr("Recomendado"),
             Preset::Release => tr("Publicar"),
+            Preset::Cinematic => tr("Cine"),
         }
     }
 
@@ -403,9 +407,10 @@ impl Preset {
                  -gpuauto (CPU/GPU automático), -lmoptimize y -blurclamp 1 sin sangrado \
                  de luz. Es también el default al abrir.",
             ),
+            Preset::Cinematic => tr("Máxima calidad. PCF 4, oclusión ambiental de nivel 5 y 16 rebotes. Puede tardar varios minutos por mapa."),
             Preset::Release => tr(
                 "Para la versión final que publicas. Suma oclusión ambiental en toda la \
-                 luz (-aoall -aolevel 2), sombras automáticas en modelos (-studioshadowall) \
+                 luz (-aoall -aolevel 3), PCF 2, caché incremental, sombras automáticas en modelos (-studioshadowall) \
                  y -gridsubdivide.",
             ),
         }
@@ -460,10 +465,17 @@ impl Preset {
                 o.chart = false;
             }
             Preset::Recommended => { /* defaults already are this */ }
-            Preset::Release => {
+            Preset::Release | Preset::Cinematic => {
                 o.gridsubdivide = true;
                 o.ao = AoMode::All;
-                o.ao_level = 2;
+                o.incremental = true;
+                o.ao_level = 3;
+                o.pcf = 2;
+                if self == Preset::Cinematic {
+                    o.ao_level = 5;
+                    o.pcf = 4;
+                    o.bounce = 16;
+                }
                 o.studioshadowall = true;
             }
         }
@@ -958,6 +970,9 @@ impl Options {
         if self.nostudiolightspot {
             a.push("-nostudiolightspot".to_string());
         }
+        if self.incremental {
+            a.push("-incremental".to_string());
+        }
         if self.profile {
             a.push("-profile".to_string());
         }
@@ -1183,10 +1198,10 @@ impl Options {
                 .to_string(),
             );
         }
-        if self.gpu && (self.ao != AoMode::Off || self.pcf > 1) {
+        if self.gpu && self.ao == AoMode::Direct {
             w.push(
                 tr(
-                    "Con oclusión ambiental o sombras suaves, RAD calcula la luz directa en la \
+                    "Con oclusión solo en luz directa (-ao), RAD calcula la luz directa en la \
                  CPU aunque la GPU esté activada. La GPU sigue haciendo las transferencias.",
                 )
                 .to_string(),
@@ -1212,5 +1227,40 @@ impl Options {
             );
         }
         w
+    }
+}
+
+#[cfg(test)]
+mod final_quality_tests {
+    use super::*;
+    #[test]
+    fn final_presets_emit_all_quality_flags() {
+        for (preset, pcf, level, bounce) in [
+            (Preset::Release, "2", "3", "12"),
+            (Preset::Cinematic, "4", "5", "16"),
+        ] {
+            let mut opts = Options::default();
+            preset.apply(&mut opts);
+            assert!(preset.is_active(&opts));
+            let args = opts.rad_args();
+            for flag in [
+                "-gpuauto",
+                "-aoall",
+                "-incremental",
+                "-extra",
+                "-studioshadowall",
+            ] {
+                assert!(args.iter().any(|s| s == flag), "{flag}: {args:?}");
+            }
+            for (flag, value) in [("-pcf", pcf), ("-bounce", bounce), ("-aolevel", level)] {
+                if flag == "-aolevel" && value == DEFAULT_AO_LEVEL.to_string() {
+                    continue;
+                }
+                assert!(
+                    args.windows(2).any(|w| w[0] == flag && w[1] == value),
+                    "{flag}: {args:?}"
+                );
+            }
+        }
     }
 }

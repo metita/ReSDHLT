@@ -27,6 +27,10 @@ Each package contains `resdhlt-gui.exe` and the `tools/` folder (`sdHLCSG.exe`, 
 
 ---
 
+## Final lighting beta (0.26.0-beta.1)
+
+The **Publicar** preset uses PCF 2, AO level 3, model shadows, 12 bounces and incremental caching. **Cine** raises these settings to PCF 4, AO level 5 and 16 bounces. Existing saved projects keep their own settings. See [the beta notes](docs/FINAL_LIGHTING.md) for the cache rules, test commands and compatibility switches.
+
 ## Performance
 
 Measured on real Counter-Strike 1.6 maps (`VIS -full`, `RAD -extra -bounce 12 -skylevel 6 -softsky 1 -vismatrix auto`, Ryzen 5 5600G 6C/12T, Release AVX2):
@@ -102,10 +106,11 @@ Written in Rust with `egui`:
 | RAD | `-gpu-transfers` / `-nogpu-transfers` | Force or disable Vulkan Sparse transfer construction |
 | RAD | `-gpuadapter N` | Select Vulkan device by index |
 | RAD | `-ao` / `-aoall` | Ray-traced ambient occlusion (direct only, or all light + bounces) |
-| RAD | `-aoscale N` / `-aogain N` / `-aolevel N` | AO ray length (default `32`), falloff (`1`), and ray count (`1`–`4`, default `3`) |
+| RAD | `-aoscale N` / `-aogain N` / `-aolevel N` | AO ray length (default `32`), falloff (`1`), and ray count (`1`–`5`, default `3`) |
 | RAD | `-aominweight N` / `-aoopacity N` / `-aocolor r g b` | AO weight threshold, opacity (`0`–`1`), and RGB tint |
 | RAD | `-studioshadow` / `-studioshadowall` | Cast shadows from `.mdl` entities (per-entity or all models) |
 | RAD | `-nostudiolightspot` / `-moddir folder` | Studio shadow self-lit texel toggle and game mod folder for `.mdl` lookup |
+| RAD | `-incremental` | Reuse compatible transfer graphs and Vulkan AO batches |
 | RAD | `-pcf N` | Soft shadow `N×N` ray filter (`1`–`8`, default `1` = off) |
 | RAD | `-blurclamp N` | Bilateral lightmap blur clamp (`0`–`1`, default `0` = off) |
 | RAD | `-lightskip N` | Skip shadow rays for lights contributing less than `N` (default `0.001`) |

@@ -19,16 +19,10 @@ GNU General Public License for more details.
 #include "meshdesc.h"
 
 #define FRAC_EPSILON		(1.0f / 32.0f)
-#define BARY_EPSILON		0.01f
 #define ASLF_EPSILON		0.0001f
 #define COPLANAR_EPSILON		0.25f
 #define NEAR_SHADOW_EPSILON		1.5f
 #define SELF_SHADOW_EPSILON		0.5f
-
-#include <stddef.h>
-#define STRUCT_FROM_LINK( l, t, m )	((t *)((byte *)(l) - offsetof(t, m)))
-#define FACET_FROM_AREA( l )		STRUCT_FROM_LINK( l, mfacet_t, area )
-#define bound( min, num, max )	((num) >= (min) ? ((num) < (max) ? (num) : (max)) : (min))
 
 class TraceMesh
 {
@@ -39,8 +33,6 @@ private:
 	vec3_t		m_vecAbsMins, m_vecAbsMaxs;
 	vec3_t		m_vecTraceDirection;// ray direction
 	float		m_flTraceDistance;
-	bool		m_bHitTriangle;	// now we hit triangle
-	areanode_t	*areanodes;	// AABB for static meshes
 	mmesh_t		*mesh;		// mesh to trace
 	int		checkcount;	// debug
 	void		*m_extradata;	// pointer to model extradata
@@ -74,14 +66,14 @@ public:
 	~TraceMesh() {}
 
 	// trace stuff
-	void SetTraceMesh( mmesh_t *cached_mesh, areanode_t *tree ) { mesh = cached_mesh; areanodes = tree; }
+	void SetTraceMesh( mmesh_t *cached_mesh ) { mesh = cached_mesh; }
 	void SetupTrace( const vec3_t start, const vec3_t mins, const vec3_t maxs, const vec3_t end ); 
 	void SetTraceModExtradata( void *data ) { m_extradata = data; }
 	bool ClipRayToBox( const vec3_t mins, const vec3_t maxs );
 	bool ClipRayToTriangle( const mfacet_t *facet );	// obsolete
 	bool ClipRayToFacet( const mfacet_t *facet );
 	bool ClipRayToFace( const mfacet_t *facet ); // ripped out from q3map2
-	void ClipToLinks( areanode_t *node );
+	bool TestFacet( const mfacet_t &facet );
 	bool DoTrace( void );
 };
 

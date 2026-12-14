@@ -19,8 +19,7 @@ GNU General Public License for more details.
 #include "studio.h"
 #include "list.h"		// simple container
 
-#define AREA_NODES		32
-#define AREA_DEPTH		4
+#define BARY_EPSILON 0.01f // shared by the BVH bounds and the face test
 
 #define MAX_FACET_PLANES	32
 #define MAX_PLANES		524288		// unsigned short limit
@@ -63,18 +62,14 @@ typedef struct hashplane_s
 	struct hashplane_s	*hash;
 } hashplane_t;
 
-typedef struct link_s
+// Preorder: on a miss jump over the whole subtree. Meshes are limited
+// to <65536 triangles by InitMeshBuild. No per-ray traversal stack.
+struct mesh_bvh_node_t
 {
-	struct link_s	*prev, *next;
-} link_t;
-
-typedef struct areanode_s
-{
-	int		axis;		// -1 = leaf node
-	float		dist;
-	struct areanode_s	*children[2];
-	link_t		facets;
-} areanode_t;
+	vec3_t mins, maxs;
+	uint skip;
+	word first, count; // zero count for internal nodes
+};
 
 typedef struct mvert_s
 {
@@ -84,7 +79,6 @@ typedef struct mvert_s
 
 typedef struct
 {
-	link_t		area;		// linked to a division node or leaf
 	mstudiotexture_t	*texture;		// valid for alpha-testing surfaces
 	mvert_t		triangle[3];	// store triangle points
 	vec3_t		mins, maxs;	// an individual size of each facet
@@ -101,6 +95,8 @@ typedef struct
 	uint		numplanes;
 	mfacet_t		*facets;
 	mplane_t		*planes;		// shared plane pool
+	mesh_bvh_node_t *nodes;
+	uint *order; // indirection preserves facet order for GPU export
 } mmesh_t;
 
 class triset
@@ -126,9 +122,6 @@ class CMeshDesc
 private:
 	mmesh_t		m_mesh;
 	const char	*m_debugName;		// just for debug purpoces
-	areanode_t	areanodes[AREA_NODES];	// AABB tree for speedup trace test
-	int		numareanodes;
-	bool		has_tree;			// build AABB tree
 	int		m_iTotalPlanes;		// just for stats
 	int		m_iNumTris;		// if > 0 we are in build mode
 	size_t		mesh_size;		// mesh total size
@@ -159,16 +152,6 @@ public:
 	void StudioCalcBoneQuaterion( mstudiobone_t *pbone, mstudioanim_t *panim, vec4_t q );
 	void StudioCalcBonePosition( mstudiobone_t *pbone, mstudioanim_t *panim, vec3_t pos );
 	bool StudioConstructMesh( struct model_s *pModel );
-
-	// linked list operations
-	void InsertLinkBefore( link_t *l, link_t *before );
-	void RemoveLink( link_t *l );
-	void ClearLink( link_t *l );
-
-	// AABB tree contsruction
-	areanode_t *CreateAreaNode( int depth, const vec3_t mins, const vec3_t maxs );
-	void RelinkFacet( mfacet_t *facet );
-	_inline areanode_t *GetHeadNode( void ) { return (has_tree) ? &areanodes[0] : NULL; }
 
 	// plane cache
 	uint AddPlaneToPool( const mplane_t *pl );

@@ -142,6 +142,9 @@ namespace rad
                 bool has_float64 = false;
                 int gather_f32_depth = 0;   // stack depth the cached kernel was built for
                 bool gather_f32_single_style = false;
+                int gather_pcf = 1;
+                int gather_f32_pcf = 1;
+                int gather_f32_fallback_pcf = 1;
                 VkPipeline gather_f32_fallback_pipeline = VK_NULL_HANDLE;
                 int gather_f32_fallback_depth = 0;
 
@@ -679,7 +682,8 @@ namespace rad
             bool create_compute_pipeline(const void *spirv, size_t spirv_size, uint32_t bindings,
                                          uint32_t push_size, const char *what,
                                          VkDescriptorSetLayout &set_layout,
-                                         VkPipelineLayout &pipeline_layout, VkPipeline &pipeline)
+                                         VkPipelineLayout &pipeline_layout, VkPipeline &pipeline,
+                                         int32_t pcf = 0)
             {
                 std::vector<VkDescriptorSetLayoutBinding> binding_desc(bindings);
                 for (uint32_t i = 0; i < bindings; i++)
@@ -728,6 +732,11 @@ namespace rad
                 cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
                 cpci.stage.module = module;
                 cpci.stage.pName = "main";
+                // Specialize away all tap loops in the default gather path.
+                const VkSpecializationMapEntry entry = {0, 0, sizeof(pcf)};
+                const VkSpecializationInfo spec = {1, &entry, sizeof(pcf), &pcf};
+                if (pcf > 0)
+                    cpci.stage.pSpecializationInfo = &spec;
                 cpci.layout = pipeline_layout;
                 if (g.fn.CreateComputePipelines(g.device, VK_NULL_HANDLE, 1, &cpci, nullptr,
                                                 &pipeline) != VK_SUCCESS)
@@ -776,7 +785,7 @@ namespace rad
                 return nullptr;
             }
 
-            bool ensure_gather_pipeline_locked(bool float_normalize, int tree_depth, bool single_style)
+            bool ensure_gather_pipeline_locked(bool float_normalize, int tree_depth, bool single_style, int32_t pcf)
             {
                 if (float_normalize)
                 {
@@ -794,16 +803,17 @@ namespace rad
                             + " exceeds the deepest kernel variant (192)";
                         return false;
                     }
-                    if (!g.gather_f32_pipeline || g.gather_f32_depth != v->depth || g.gather_f32_single_style != use_s1)
+                    if (!g.gather_f32_pipeline || g.gather_f32_depth != v->depth || g.gather_f32_single_style != use_s1 || g.gather_f32_pcf != pcf)
                     {
                         g.gather_f32_pipeline = VK_NULL_HANDLE;
                         g.gather_f32_depth = v->depth;
                         g.gather_f32_single_style = use_s1;
+                        g.gather_f32_pcf = pcf;
                         if (!ensure_descriptor_pool_locked()
                             || !create_compute_pipeline(v->spirv, v->size,
                                                         11, 32, v->name, g.gather_f32_set_layout,
                                                         g.gather_f32_pipeline_layout,
-                                                        g.gather_f32_pipeline))
+                                                        g.gather_f32_pipeline, pcf))
                             return false;
                     }
                     if (tree_depth > 32)
@@ -815,23 +825,26 @@ namespace rad
                                 + " exceeds the deepest kernel variant (192)";
                             return false;
                         }
-                        if (!g.gather_f32_fallback_pipeline || g.gather_f32_fallback_depth != fv->depth)
+                        if (!g.gather_f32_fallback_pipeline || g.gather_f32_fallback_depth != fv->depth || g.gather_f32_fallback_pcf != pcf)
                         {
                             g.gather_f32_fallback_pipeline = VK_NULL_HANDLE;
                             g.gather_f32_fallback_depth = fv->depth;
+                            g.gather_f32_fallback_pcf = pcf;
                             VkDescriptorSetLayout dummy_set = g.gather_f32_set_layout;
                             VkPipelineLayout dummy_pl = g.gather_f32_pipeline_layout;
                             if (!create_compute_pipeline(fv->spirv, fv->size,
                                                          11, 32, fv->name, dummy_set,
                                                          dummy_pl,
-                                                         g.gather_f32_fallback_pipeline))
+                                                         g.gather_f32_fallback_pipeline, pcf))
                                 return false;
                         }
                     }
                     return true;
                 }
-                if (g.gather_pipeline)
+                if (g.gather_pipeline && g.gather_pcf == pcf)
                     return true;
+                g.gather_pipeline = VK_NULL_HANDLE;
+                g.gather_pcf = pcf;
                 if (!g.has_float64)
                 {
                     g.error = "the fp64-parity gather kernel (SDHLT_GPU_FP64_NORMALIZE=1) "
@@ -841,7 +854,7 @@ namespace rad
                 return ensure_descriptor_pool_locked()
                     && create_compute_pipeline(g_gather_spirv, g_gather_spirv_size, 11, 32,
                                                "gather", g.gather_set_layout,
-                                               g.gather_pipeline_layout, g.gather_pipeline);
+                                               g.gather_pipeline_layout, g.gather_pipeline, pcf);
             }
 
             bool ensure_ff_pipeline_locked()
@@ -1258,8 +1271,7 @@ namespace rad
 
             void gather_end_locked()
             {
-                if (!gsess.active && !gsess.pool)
-                    return;
+                // Partial uploads also own buffers, even before pool allocation.
                 for (gpu_buffer &b : gsess.scene_bufs)
                     b.destroy();
                 gsess.item_buf.destroy();
@@ -1296,16 +1308,19 @@ namespace rad
         bool gather_begin(const gather_scene &scene,
                           const std::vector<uint32_t> &pvs_words,
                           uint32_t pvs_stride_words,
-                          uint32_t max_chunk_items)
+                          uint32_t max_chunk_items, bool same_scene)
         {
             std::lock_guard<std::mutex> lock(g_mutex);
-            gather_end_locked();
+            // Only the chunk scheduler opts in, between begin/end on a single
+            // immutable scene. gather_batch waits for its fence before returning.
+            const bool reuse = same_scene && gsess.active && max_chunk_items <= gsess.max_items;
+            if (!reuse) gather_end_locked();
             // float normalization is the default and matches the fp64 validation
             // results the environment variable enables fp64 comparison
             const char *fp64_env = std::getenv("SDHLT_GPU_FP64_NORMALIZE");
             const bool float_normalize = !(fp64_env && *fp64_env && *fp64_env != '0');
             if (max_chunk_items == 0 || scene.tnodes.empty() || scene.lightleafs.empty()
-                || scene.lights.empty() || pvs_words.empty())
+                || scene.lights.empty() || pvs_words.empty() || !pvs_stride_words || pvs_words.size() % pvs_stride_words)
             {
                 g.error = "gather_begin: empty input";
                 return false;
@@ -1329,7 +1344,7 @@ namespace rad
                     break;
                 }
             }
-            if (!ensure_device_locked() || !ensure_gather_pipeline_locked(float_normalize, depth, single_style))
+            if (!ensure_device_locked() || !ensure_gather_pipeline_locked(float_normalize, depth, single_style, scene.pcf))
                 return false;
 
             // per pvs row, the ascending list of lit leaf indices the row can
@@ -1368,6 +1383,36 @@ namespace rad
                                                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                                                    "gather scene upload");
             };
+
+            if (reuse)
+            {
+                // Geometry, light tables, readback buffers and the descriptor
+                // pool stay resident. Only these two PVS bindings change.
+                gsess.scene_bufs[5].destroy();
+                gsess.scene_bufs[7].destroy();
+                if (!upload(gsess.scene_bufs[5], vis_list.data(), vis_list.size() * sizeof(uint32_t))
+                    || !upload(gsess.scene_bufs[7], vis_range.data(), vis_range.size() * sizeof(uint32_t)))
+                {
+                    gather_end_locked();
+                    return false;
+                }
+                VkDescriptorBufferInfo info[2] = {
+                    {gsess.scene_bufs[5].buffer, 0, VK_WHOLE_SIZE},
+                    {gsess.scene_bufs[7].buffer, 0, VK_WHOLE_SIZE}
+                };
+                VkWriteDescriptorSet writes[2] = {};
+                for (int i = 0; i < 2; ++i)
+                {
+                    writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    writes[i].dstSet = gsess.set;
+                    writes[i].dstBinding = i ? 10 : 5;
+                    writes[i].descriptorCount = 1;
+                    writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                    writes[i].pBufferInfo = &info[i];
+                }
+                g.fn.UpdateDescriptorSets(g.device, 2, writes, 0, nullptr);
+                return true;
+            }
 
             gsess.max_items = max_chunk_items;
             gsess.max_near = max_chunk_items * 64u + 4096u;
@@ -2072,7 +2117,8 @@ namespace rad
                 bool active = false;
                 VkDescriptorPool pool = VK_NULL_HANDLE;
                 VkDescriptorSet set = VK_NULL_HANDLE;
-                gpu_buffer tnode_buf, normal_buf, sample_buf, out_buf, readback_buf;
+                gpu_buffer tnode_buf, normal_buf, sample_buf, out_buf, readback_buf, geometry_buf;
+                uint32_t studio_box_ofs = 0;
                 uint32_t max_samples = 0;
                 uint32_t num_normals = 0;
             };
@@ -2083,7 +2129,7 @@ namespace rad
                 if (g.ao_pipeline)
                     return true;
                 return ensure_descriptor_pool_locked()
-                    && create_compute_pipeline(g_ao_spirv, g_ao_spirv_size, 4, 24,
+                    && create_compute_pipeline(g_ao_spirv, g_ao_spirv_size, 5, 28,
                                                "ao", g.ao_set_layout,
                                                g.ao_pipeline_layout, g.ao_pipeline);
             }
@@ -2091,6 +2137,8 @@ namespace rad
             void ao_end_locked()
             {
                 aosess.tnode_buf.destroy();
+                aosess.geometry_buf.destroy();
+                aosess.studio_box_ofs = 0;
                 aosess.normal_buf.destroy();
                 aosess.sample_buf.destroy();
                 aosess.out_buf.destroy();
@@ -2107,7 +2155,7 @@ namespace rad
             }
         }
 
-        bool ao_begin(const std::vector<tnode_gpu> &tnodes,
+        bool ao_begin(const gather_scene &scene, bool use_models,
                       const std::vector<float> &ao_normals,
                       uint32_t max_samples)
         {
@@ -2115,6 +2163,7 @@ namespace rad
             ao_end_locked();
             if (!ensure_device_locked() || !ensure_ao_pipeline_locked())
                 return false;
+            const auto &tnodes = scene.tnodes;
             if (tnodes.empty() || ao_normals.empty() || max_samples == 0)
             {
                 g.error = "ao_begin: empty input";
@@ -2122,7 +2171,14 @@ namespace rad
             }
             const VkDeviceSize sample_size = (VkDeviceSize)max_samples * sizeof(ao_sample);
             const VkDeviceSize out_size = (VkDeviceSize)max_samples * sizeof(float);
-            bool ok = upload_device_buffer_locked(aosess.tnode_buf, tnodes.data(),
+            // Offsets in the packed BVH are absolute. Keep the original prefix and
+            // bind the same layout as gather.comp for the lifetime of the AO pass.
+            aosess.studio_box_ofs = use_models ? scene.studio_box_ofs : 0;
+            const size_t geometry_size = aosess.studio_box_ofs ? scene.face_gap.size() * sizeof(float) : 0;
+            bool ok = upload_device_buffer_locked(aosess.geometry_buf, scene.face_gap.data(),
+                                                  geometry_size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                                  "ao_begin geometry")
+                && upload_device_buffer_locked(aosess.tnode_buf, tnodes.data(),
                                                   tnodes.size() * sizeof(tnode_gpu),
                                                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                                                   "ao_begin tnodes")
@@ -2145,7 +2201,7 @@ namespace rad
             }
             VkDescriptorPoolSize pool_size = {};
             pool_size.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            pool_size.descriptorCount = 4;
+            pool_size.descriptorCount = 5;
             VkDescriptorPoolCreateInfo dpci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
             dpci.maxSets = 1;
             dpci.poolSizeCount = 1;
@@ -2166,14 +2222,15 @@ namespace rad
                 ao_end_locked();
                 return false;
             }
-            VkDescriptorBufferInfo infos[4] = {
+            VkDescriptorBufferInfo infos[5] = {
                 {aosess.tnode_buf.buffer, 0, VK_WHOLE_SIZE},
                 {aosess.normal_buf.buffer, 0, VK_WHOLE_SIZE},
                 {aosess.sample_buf.buffer, 0, VK_WHOLE_SIZE},
                 {aosess.out_buf.buffer, 0, VK_WHOLE_SIZE},
+                {aosess.geometry_buf.buffer, 0, VK_WHOLE_SIZE},
             };
-            VkWriteDescriptorSet writes[4] = {};
-            for (uint32_t i = 0; i < 4; i++)
+            VkWriteDescriptorSet writes[5] = {};
+            for (uint32_t i = 0; i < 5; i++)
             {
                 writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
                 writes[i].dstSet = aosess.set;
@@ -2182,14 +2239,14 @@ namespace rad
                 writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
                 writes[i].pBufferInfo = &infos[i];
             }
-            g.fn.UpdateDescriptorSets(g.device, 4, writes, 0, nullptr);
+            g.fn.UpdateDescriptorSets(g.device, 5, writes, 0, nullptr);
             aosess.max_samples = max_samples;
             aosess.num_normals = (uint32_t)(ao_normals.size() / 4);
             aosess.active = true;
             return true;
         }
 
-        bool ao_run(const ao_sample *samples, size_t count,
+        bool ao_run(const ao_sample *samples, size_t count, bool trace_models,
                     float ao_scale, float ao_gain, float ao_opacity, float ao_minweight,
                     std::vector<float> &alphas)
         {
@@ -2208,6 +2265,7 @@ namespace rad
                 float ao_gain;
                 float ao_opacity;
                 float ao_minweight;
+                uint32_t studio_box_ofs;
             } push = {
                 (uint32_t)count,
                 aosess.num_normals,
@@ -2215,8 +2273,9 @@ namespace rad
                 ao_gain,
                 ao_opacity,
                 ao_minweight,
+                trace_models ? aosess.studio_box_ofs : 0u,
             };
-            static_assert(sizeof(ao_push) == 24, "must match ao.comp Params");
+            static_assert(sizeof(ao_push) == 28, "must match ao.comp Params");
 
             const VkDeviceSize out_size = (VkDeviceSize)count * sizeof(float);
             std::memcpy(aosess.sample_buf.mapped, samples, count * sizeof(ao_sample));

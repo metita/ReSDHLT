@@ -2882,39 +2882,68 @@ static const pcfplane_t *GetPCFPlaneForFace (int facenum)
 	return &t_pcf_plane;
 }
 
-// Visible share of the taps; test returns true when a tap sees what it looks for
+// Marshal the exact brush-local projection used by the CPU. The first six
+// floats of each PCF face record are also the regular texlightgap basis.
+void RadGpuPCFPlane (int face, float *out)
+{
+	pcfplane_t p;
+	PCFPlaneForFace (face, &p);
+	for (int x = 0; x < 2; ++x)
+	{
+		for (int y = 0; y < 3; ++y)
+		{
+			out[3*x+y] = (float)p.textoworld[x][y];
+			out[6+3*x+y] = (float)p.worldtotex[x][y];
+		}
+		out[12+x] = (float)p.texshift[x];
+	}
+	for (int i = 0; i < 4; ++i)
+		out[14+i] = (float)p.texbounds[i];
+}
+
+// A sample sees many lights, but its grid, face bounds and paths from
+// the centre to the taps never change. Compute each tap only on first use,
+// keeping the four-corner early out cheap even for large grids.
+struct pcf_cache_t
+{
+	unsigned long long checked = 0, valid = 0;
+	vec3_t taps[MAX_PCF * MAX_PCF];
+};
+static_assert (MAX_PCF * MAX_PCF <= 64, "PCF validity mask overflow");
+
 template <typename Test>
-static float PCFVisibility (const vec3_t pos, const pcfplane_t *p, Test test)
+static float PCFVisibility (const vec3_t pos, const pcfplane_t *p, pcf_cache_t &cache, Test test)
 {
 	const int n = g_pcf;
 	const vec_t step = (vec_t)TEXTURE_STEP / n;
 	const vec_t start = -TEXTURE_STEP / 2.0 + step / 2.0;
-	const vec_t rot = 0.70710678118; // the grid is turned 45 degrees
+	const vec_t rot = 0.70710678118;
 
 	auto eval_tap = [&](int i, int j, int &tested_acc, int &visible_acc)
 	{
-		const vec_t raw_s = start + i * step;
-		const vec_t raw_t = start + j * step;
-		vec3_t tap;
-		VectorCopy (pos, tap);
-		VectorMA (tap, raw_s * rot - raw_t * rot, p->textoworld[0], tap);
-		VectorMA (tap, raw_s * rot + raw_t * rot, p->textoworld[1], tap);
-		const vec_t s = DotProduct (tap, p->worldtotex[0]) + p->texshift[0];
-		const vec_t t = DotProduct (tap, p->worldtotex[1]) + p->texshift[1];
-		if (s < p->texbounds[0] || s > p->texbounds[1] || t < p->texbounds[2] || t > p->texbounds[3])
+		const int index = i * n + j;
+		const unsigned long long bit = 1ULL << index;
+		vec3_t &tap = cache.taps[index];
+		if (!(cache.checked & bit))
 		{
-			return;
+			cache.checked |= bit;
+			const vec_t raw_s = start + i * step;
+			const vec_t raw_t = start + j * step;
+			VectorCopy (pos, tap);
+			VectorMA (tap, raw_s * rot - raw_t * rot, p->textoworld[0], tap);
+			VectorMA (tap, raw_s * rot + raw_t * rot, p->textoworld[1], tap);
+			const vec_t s = DotProduct (tap, p->worldtotex[0]) + p->texshift[0];
+			const vec_t t = DotProduct (tap, p->worldtotex[1]) + p->texshift[1];
+			if (s < p->texbounds[0] || s > p->texbounds[1] || t < p->texbounds[2] || t > p->texbounds[3])
+				return;
+			if (TestLine (pos, tap) == CONTENTS_EMPTY)
+				cache.valid |= bit;
 		}
-		// Reject taps that cross a perpendicular wall into solid or another room.
-		if (TestLine (pos, tap) != CONTENTS_EMPTY)
-		{
+		if (!(cache.valid & bit))
 			return;
-		}
 		tested_acc++;
 		if (test (tap))
-		{
 			visible_acc++;
-		}
 	};
 
 	int visible = 0;
@@ -2964,14 +2993,20 @@ static float PCFVisibility (const vec3_t pos, const pcfplane_t *p, Test test)
 	return (float)visible / (float)tested;
 }
 
-static float PCFShadowPoint (const vec3_t pos, const vec3_t target, const pcfplane_t *p)
+static float PCFShadowPoint (const vec3_t pos, const vec3_t target, const pcfplane_t *p, pcf_cache_t &cache)
 {
-	return PCFVisibility (pos, p, [&](const vec3_t tap) { return TestLine (tap, target) == CONTENTS_EMPTY; });
+	return PCFVisibility (pos, p, cache, [&](const vec3_t tap) { return TestLine (tap, target) == CONTENTS_EMPTY; });
 }
 
-static float PCFShadowSky (const vec3_t pos, const vec3_t skydir, const pcfplane_t *p)
+float RadGpuPCFNear (const vec3_t pos, const vec3_t target, int face)
 {
-	return PCFVisibility (pos, p, [&](const vec3_t tap)
+	pcf_cache_t cache;
+	return PCFShadowPoint (pos, target, GetPCFPlaneForFace (face), cache);
+}
+
+static float PCFShadowSky (const vec3_t pos, const vec3_t skydir, const pcfplane_t *p, pcf_cache_t &cache)
+{
+	return PCFVisibility (pos, p, cache, [&](const vec3_t tap)
 	{
 		vec3_t end;
 		VectorMA (tap, -BOGUS_RANGE, skydir, end);
@@ -3343,6 +3378,7 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 	// Scans every sky leaf, so only when a sky light asks: many maps have none.
 	int				sample_may_reach_sky = -1;
 	const bool		pcf = g_pcf > 1;
+	pcf_cache_t pcf_cache;
 	const pcfplane_t *pcfplane = pcf ? GetPCFPlaneForFace (texlightgap_surfacenum) : NULL;
 
 	// The block's lights only make sense for its own samples, and the shadow
@@ -3451,7 +3487,7 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 								{
 									continue;
 								}
-								skyvis = pcf? PCFShadowSky (pos, l->sunnormals[j], pcfplane): 1.0f;
+								skyvis = pcf? PCFShadowSky (pos, l->sunnormals[j], pcfplane, pcf_cache): 1.0f;
 								if (skyvis <= 0.0f)
 								{
 									continue;
@@ -3603,7 +3639,7 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 									{
 										continue;
 									}
-									skyvis = pcf? PCFShadowSky (pos, skynormals[j], pcfplane): 1.0f;
+									skyvis = pcf? PCFShadowSky (pos, skynormals[j], pcfplane, pcf_cache): 1.0f;
 									if (skyvis <= 0.0f)
 									{
 										continue;
@@ -3900,7 +3936,7 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 						float shadowvis = 1.0f;
 						if (pcf)
 						{
-							shadowvis = PCFShadowPoint (pos, testline_origin, pcfplane);
+							shadowvis = PCFShadowPoint (pos, testline_origin, pcfplane, pcf_cache);
 							if (shadowvis <= 0.0f)
 							{
 								continue;
@@ -5298,7 +5334,7 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 				else
 				{
 					vec_t gpu_alpha = 0;
-					if (GpuGatherApplyAO (&gpu_alpha))
+					if (GpuGatherApplyAO (&gpu_alpha, l->translucent_b ? 2 : 1))
 					{
 						l->lmcache_ao[i] = gpu_alpha;
 					}

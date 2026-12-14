@@ -1,8 +1,17 @@
 # Changelog
+
 All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## 0.26.0-beta.1
+
+- Accelerate CPU studio shadows with a 3D SAH BVH and cache rotated PCF samples.
+- Add Vulkan PCF and model-aware global AO with per-sample fallback. Reuse scene buffers between face batches.
+- Keep compatible transfer caches after light edits. Add checksummed global AO batch caching under -incremental.
+- Update Publicar and add Cine, an incremental toggle, diagnostics and an optional CPU model AO launcher.
+- Add procedural regression tests for PCF, transfer caching and AO reuse. See docs/FINAL_LIGHTING.md.
 
 ## [0.25.14] - 2026-12-07
 

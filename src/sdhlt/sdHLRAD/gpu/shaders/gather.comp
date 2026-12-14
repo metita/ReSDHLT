@@ -101,7 +101,7 @@ layout(std430, set = 0, binding = 3) readonly buffer SunNormalBuffer { float sun
 layout(std430, set = 0, binding = 4) readonly buffer SkyNormalBuffer { float skyNormals[]; }; // 4 floats per normal
 // per pvs row: the ascending lit leaf indices visible from that row
 layout(std430, set = 0, binding = 5) readonly buffer VisLeafListBuffer { uint visLeafList[]; };
-layout(std430, set = 0, binding = 6) readonly buffer FaceGapBuffer { float faceGap[]; }; // 6 floats per face
+layout(std430, set = 0, binding = 6) readonly buffer FaceGapBuffer { float faceGap[]; }; // 6 or 18 floats per face
 layout(std430, set = 0, binding = 7) readonly buffer WorkItemBuffer { WorkItem items[]; };
 layout(std430, set = 0, binding = 8) writeonly buffer ResultBuffer { GatherResult results[]; };
 layout(std430, set = 0, binding = 9) buffer NearBuffer
@@ -125,199 +125,82 @@ layout(push_constant) uniform Params
     uint numSkyNormals;  // of the active sky level
 };
 
-bool segHitsAABB(float sx, float sy, float sz, float ex, float ey, float ez, uint base)
+#include "studio_trace.glsl"
+
+// Constant across the pipeline, so the driver can discard PCF entirely
+// when disabled. The first six floats of each record are texlightgap axes.
+layout(constant_id = 0) const int pcf = 1;
+const int faceStride = (pcf > 1) ? 18 : 6;
+
+vec3 faceAxis(int offset)
 {
-    float minX = faceGap[base + 0u];
-    float minY = faceGap[base + 1u];
-    float minZ = faceGap[base + 2u];
-    float maxX = faceGap[base + 3u];
-    float maxY = faceGap[base + 4u];
-    float maxZ = faceGap[base + 5u];
-
-    float tmin = 0.0;
-    float tmax = 1.0;
-
-    float dx = ex - sx;
-    if (abs(dx) < 1e-8)
-    {
-        if (sx < minX || sx > maxX) return false;
-    }
-    else
-    {
-        float inv = 1.0 / dx;
-        float t0 = (minX - sx) * inv;
-        float t1 = (maxX - sx) * inv;
-        tmin = max(tmin, min(t0, t1));
-        tmax = min(tmax, max(t0, t1));
-        if (tmin > tmax) return false;
-    }
-
-    float dy = ey - sy;
-    if (abs(dy) < 1e-8)
-    {
-        if (sy < minY || sy > maxY) return false;
-    }
-    else
-    {
-        float inv = 1.0 / dy;
-        float t0 = (minY - sy) * inv;
-        float t1 = (maxY - sy) * inv;
-        tmin = max(tmin, min(t0, t1));
-        tmax = min(tmax, max(t0, t1));
-        if (tmin > tmax) return false;
-    }
-
-    float dz = ez - sz;
-    if (abs(dz) < 1e-8)
-    {
-        if (sz < minZ || sz > maxZ) return false;
-    }
-    else
-    {
-        float inv = 1.0 / dz;
-        float t0 = (minZ - sz) * inv;
-        float t1 = (maxZ - sz) * inv;
-        tmin = max(tmin, min(t0, t1));
-        tmax = min(tmax, max(t0, t1));
-        if (tmin > tmax) return false;
-    }
-    return true;
+    return vec3(faceGap[offset], faceGap[offset + 1], faceGap[offset + 2]);
 }
 
-const float STUDIO_BARY_EPSILON = 0.01;
-const float STUDIO_COPLANAR_EPSILON = 0.25;
-const float STUDIO_NEAR_SHADOW_EPSILON = 1.5;
-
-// Returns: 0 = clear, 1 = hit opaque studio triangle, -1 = hit alpha-tested model AABB (CPU fallback)
-int traceStudio(float sx, float sy, float sz, float ex, float ey, float ez)
+// Like the CPU, only the central ray tests models and opaque entities.
+// For sky the caller has already tested the center against the BSP too.
+float pcfVisibility(WorkItem item, vec3 target, bool sky, inout uvec2 checked,
+                    inout uvec2 valid, inout int overflow)
 {
-    if (studioBoxOfs == 0u)
-        return 0;
-    // Global union AABB early-out (at studioBoxOfs + 3)
-    if (!segHitsAABB(sx, sy, sz, ex, ey, ez, studioBoxOfs + 3u))
-        return 0;
-
-    float dx = ex - sx;
-    float dy = ey - sy;
-    float dz = ez - sz;
-    float traceDist = sqrt(dx * dx + dy * dy + dz * dz);
-    if (traceDist <= STUDIO_NEAR_SHADOW_EPSILON)
-        return 0;
-    float invDist = 1.0 / traceDist;
-    float rdx = dx * invDist;
-    float rdy = dy * invDist;
-    float rdz = dz * invDist;
-
-    uint nmodels = floatBitsToUint(faceGap[studioBoxOfs + 0u]);
-    uint nodesOfs = floatBitsToUint(faceGap[studioBoxOfs + 1u]);
-    uint trisOfs = floatBitsToUint(faceGap[studioBoxOfs + 2u]);
-
-    uint stack[24];
-    for (uint m = 0u; m < nmodels; m++)
+    int base = item.face * faceStride;
+    vec3 pos = vec3(item.px, item.py, item.pz);
+    vec3 axisS = faceAxis(base);
+    vec3 axisT = faceAxis(base + 3);
+    float spacing = 16.0 / float(pcf);
+    float start = -8.0 + spacing * 0.5;
+    int hits = 0, tested = 0, flags = 0;
+    float a, b, c;
+    for (int k = 0; k < 4 + pcf * pcf; ++k)
     {
-        uint mbase = studioBoxOfs + 9u + m * 12u;
-        if (!segHitsAABB(sx, sy, sz, ex, ey, ez, mbase))
-            continue;
-
-        float lsr2 = faceGap[mbase + 9u];
-        if (lsr2 > 0.0)
+        int i, j;
+        if (k < 4)
         {
-            float lsx = faceGap[mbase + 6u];
-            float lsy = faceGap[mbase + 7u];
-            float lsz = faceGap[mbase + 8u];
-            float dsx = sx - lsx, dsy = sy - lsy, dsz = sz - lsz;
-            float dex = ex - lsx, dey = ey - lsy, dez = ez - lsz;
-            if (dsx * dsx + dsy * dsy + dsz * dsz < lsr2 || dex * dex + dey * dey + dez * dez < lsr2)
+            i = (k >> 1) * (pcf - 1);
+            j = (k & 1) * (pcf - 1);
+        }
+        else
+        {
+            if (k == 4 && (pcf == 2 || (tested == 4 && (hits == 0 || hits == 4))))
+                break;
+            i = (k - 4) / pcf;
+            j = (k - 4) % pcf;
+            if ((i == 0 || i == pcf - 1) && (j == 0 || j == pcf - 1))
                 continue;
         }
-
-        uint rootNode = floatBitsToUint(faceGap[mbase + 10u]);
-        if (rootNode == 0xFFFFFFFEu)
+        int tapIndex = i * pcf + j;
+        int word = tapIndex >> 5;
+        uint bit = 1u << (tapIndex & 31);
+        if ((checked[word] & bit) != 0u && (valid[word] & bit) == 0u)
             continue;
-        if (rootNode == 0xFFFFFFFFu)
-            return -1;
-
-        int sp = 0;
-        stack[sp++] = rootNode;
-        while (sp > 0)
+        precise float u = (start + float(i) * spacing) * 0.70710678118;
+        precise float v = (start + float(j) * spacing) * 0.70710678118;
+        precise vec3 tap = pos + (u - v) * axisS + (u + v) * axisT;
+        if ((checked[word] & bit) == 0u)
         {
-            uint nidx = stack[--sp];
-            uint nbase = nodesOfs + nidx * 8u;
-            if (!segHitsAABB(sx, sy, sz, ex, ey, ez, nbase))
+            checked[word] |= bit;
+            precise float s = dot(tap, faceAxis(base + 6)) + faceGap[base + 12];
+            precise float t = dot(tap, faceAxis(base + 9)) + faceGap[base + 13];
+            if (s < faceGap[base + 14] || s > faceGap[base + 15] ||
+                t < faceGap[base + 16] || t > faceGap[base + 17])
                 continue;
-
-            uint raw6 = floatBitsToUint(faceGap[nbase + 6u]);
-            uint raw7 = floatBitsToUint(faceGap[nbase + 7u]);
-            if ((raw6 & 0x80000000u) != 0u)
-            {
-                uint firstTri = raw6 & 0x7FFFFFFFu;
-                for (uint t = firstTri; t < firstTri + raw7; t++)
-                {
-                    uint tbase = trisOfs + t * 10u;
-                    float v0x = faceGap[tbase + 0u], v0y = faceGap[tbase + 1u], v0z = faceGap[tbase + 2u];
-                    float e1x = faceGap[tbase + 3u], e1y = faceGap[tbase + 4u], e1z = faceGap[tbase + 5u];
-                    float e2x = faceGap[tbase + 6u], e2y = faceGap[tbase + 7u], e2z = faceGap[tbase + 8u];
-
-                    // pvec = cross(dir, e2)
-                    float px = rdy * e2z - rdz * e2y;
-                    float py = rdz * e2x - rdx * e2z;
-                    float pz = rdx * e2y - rdy * e2x;
-                    float det = e1x * px + e1y * py + e1z * pz;
-                    if (abs(det) < STUDIO_COPLANAR_EPSILON)
-                        continue;
-
-                    float invDet = 1.0 / det;
-                    float tx = sx - v0x;
-                    float ty = sy - v0y;
-                    float tz = sz - v0z;
-                    float u = (tx * px + ty * py + tz * pz) * invDet;
-                    if (u < -STUDIO_BARY_EPSILON || u > (1.0 + STUDIO_BARY_EPSILON))
-                        continue;
-
-                    // qvec = cross(tvec, e1)
-                    float qx = ty * e1z - tz * e1y;
-                    float qy = tz * e1x - tx * e1z;
-                    float qz = tx * e1y - ty * e1x;
-                    float v = (rdx * qx + rdy * qy + rdz * qz) * invDet;
-                    if (v < -STUDIO_BARY_EPSILON || (u + v) > (1.0 + STUDIO_BARY_EPSILON))
-                        continue;
-
-                    float depth = (e2x * qx + e2y * qy + e2z * qz) * invDet;
-                    if (depth > STUDIO_NEAR_SHADOW_EPSILON && depth < traceDist)
-                    {
-                        uint alphaMeta = floatBitsToUint(faceGap[tbase + 9u]);
-                        if (alphaMeta == 0u)
-                            return 1;
-                        if (u < -0.0001 || u > 1.0001 || v < -0.0001 || (u + v) > 1.0001)
-                            continue;
-                        float w = 1.0 - (u + v);
-                        float s = w * faceGap[alphaMeta + 0u] + u * faceGap[alphaMeta + 2u] + v * faceGap[alphaMeta + 4u];
-                        float tt = w * faceGap[alphaMeta + 1u] + u * faceGap[alphaMeta + 3u] + v * faceGap[alphaMeta + 5u];
-                        s = s - floor(s);
-                        tt = tt - floor(tt);
-                        int texW = int(floatBitsToUint(faceGap[alphaMeta + 6u]));
-                        int texH = int(floatBitsToUint(faceGap[alphaMeta + 7u]));
-                        uint bitsOfs = floatBitsToUint(faceGap[alphaMeta + 8u]);
-                        int is = clamp(int(s * float(texW)), 0, texW - 1);
-                        int it = clamp(int(tt * float(texH)), 0, texH - 1);
-                        uint pIdx = uint(it * texW + is);
-                        uint word = floatBitsToUint(faceGap[bitsOfs + (pIdx >> 5u)]);
-                        if ((word & (1u << (pIdx & 31u))) != 0u)
-                            return 1;
-                    }
-                }
-            }
-            else
-            {
-                if (sp + 2 <= 24)
-                {
-                    stack[sp++] = raw6;
-                    stack[sp++] = raw7;
-                }
-            }
+            if (traceLine(pos.x,pos.y,pos.z,tap.x,tap.y,tap.z,a,b,c,flags) != CONTENTS_EMPTY)
+                continue;
+            valid[word] |= bit;
         }
+        tested++;
+        precise vec3 endPt = sky ? tap - BOGUS_RANGE * target : target;
+        if (traceLine(tap.x,tap.y,tap.z,endPt.x,endPt.y,endPt.z,a,b,c,flags)
+            == (sky ? CONTENTS_SKY : CONTENTS_EMPTY))
+            hits++;
     }
-    return 0;
+    if (tested == 0)
+    {
+        tested = 1;
+        if (sky || traceLine(pos.x,pos.y,pos.z,target.x,target.y,target.z,a,b,c,flags) == CONTENTS_EMPTY)
+            hits = 1;
+    }
+    overflow |= (flags & TRACE_FLAG_STACK_OVERFLOW);
+    return float(hits) / float(tested);
 }
 
 #ifdef FLOAT_NORMALIZE
@@ -367,6 +250,7 @@ void main()
     bool diversify = (item.conePower != 1.0 || item.coneScale != 1.0);
     bool skyUsed = false;
     int anyOverflow = 0;
+    uvec2 checkedTaps = uvec2(0u), validTaps = uvec2(0u);
 
 #ifdef SINGLE_STYLE
     float adds0X = 0.0;
@@ -415,7 +299,7 @@ void main()
                 if (item.step == L.topatch
                     && (L.ix != 0.0 || L.iy != 0.0 || L.iz != 0.0))
                 {
-                    bool useProbe = (L.sunCount > 16);
+                    bool useProbe = (pcf == 1 && L.sunCount > 16);
                     int probeTested = 0;
                     int probeHits = 0;
                     bool probeAllSky = false;
@@ -484,6 +368,14 @@ void main()
                         if (diversify)
                             dot1 = item.coneScale * pow(dot1, item.conePower);
                         float scale = dot1 * weight;
+                        if (pcf > 1)
+                        {
+                            float visibility = pcfVisibility(item, vec3(snx, sny, snz), true,
+                                                             checkedTaps, validTaps, anyOverflow);
+                            if (visibility <= 0.0)
+                                continue;
+                            scale *= visibility;
+                        }
 #ifdef SINGLE_STYLE
                         adds0X += L.ix * scale;
                         adds0Y += L.iy * scale;
@@ -505,7 +397,7 @@ void main()
                          && abs(L.di2x) <= EQUAL_EPSILON && abs(L.di2y) <= EQUAL_EPSILON
                          && abs(L.di2z) <= EQUAL_EPSILON))
                 {
-                    bool useCoarse = (numSkyNormals > 258u);
+                    bool useCoarse = (pcf == 1 && numSkyNormals > 258u);
                     uint coarseSky[9];
                     uint coarseBlk[9];
                     if (useCoarse)
@@ -623,6 +515,14 @@ void main()
                         siz *= s2;
                         if (diversify)
                             dot1 = item.coneScale * pow(dot1, item.conePower);
+                        if (pcf > 1)
+                        {
+                            float visibility = pcfVisibility(item, vec3(snx, sny, snz), true,
+                                                             checkedTaps, validTaps, anyOverflow);
+                            if (visibility <= 0.0)
+                                continue;
+                            dot1 *= visibility;
+                        }
 #ifdef SINGLE_STYLE
                         adds0X += six * dot1;
                         adds0Y += siy * dot1;
@@ -682,12 +582,12 @@ void main()
                 float dot2 = -(dx * L.nx + dy * L.ny + dz * L.nz);
                 if (L.texlightgap > 0.0)
                 {
-                    float g0x = faceGap[item.face * 6 + 0];
-                    float g0y = faceGap[item.face * 6 + 1];
-                    float g0z = faceGap[item.face * 6 + 2];
-                    float g1x = faceGap[item.face * 6 + 3];
-                    float g1y = faceGap[item.face * 6 + 4];
-                    float g1z = faceGap[item.face * 6 + 5];
+                    float g0x = faceGap[item.face * faceStride + 0];
+                    float g0y = faceGap[item.face * faceStride + 1];
+                    float g0z = faceGap[item.face * faceStride + 2];
+                    float g1x = faceGap[item.face * faceStride + 3];
+                    float g1y = faceGap[item.face * faceStride + 4];
+                    float g1z = faceGap[item.face * faceStride + 5];
                     float test = dot2 * dist;
                     test -= L.texlightgap * abs(L.nx * g0x + L.ny * g0y + L.nz * g0z);
                     test -= L.texlightgap * abs(L.nx * g1x + L.ny * g1y + L.nz * g1z);
@@ -767,12 +667,25 @@ void main()
             if (max(max(addX, addY), addZ) < uintBitsToFloat(lightSkipBits))
                 continue;
 
-            int tf = 0;
-            int tr = traceLine(item.px, item.py, item.pz, L.ox, L.oy, L.oz,
-                               sink1, sink2, sink3, tf);
-            anyOverflow |= (tf & TRACE_FLAG_STACK_OVERFLOW);
-            if (tr != CONTENTS_EMPTY)
-                continue;
+            if (pcf > 1)
+            {
+                float visibility = pcfVisibility(item, vec3(L.ox, L.oy, L.oz), false,
+                                                 checkedTaps, validTaps, anyOverflow);
+                if (visibility <= 0.0)
+                    continue;
+                addX *= visibility;
+                addY *= visibility;
+                addZ *= visibility;
+            }
+            else
+            {
+                int tf = 0;
+                int tr = traceLine(item.px, item.py, item.pz, L.ox, L.oy, L.oz,
+                                   sink1, sink2, sink3, tf);
+                anyOverflow |= (tf & TRACE_FLAG_STACK_OVERFLOW);
+                if (tr != CONTENTS_EMPTY)
+                    continue;
+            }
             if (studioBoxOfs != 0u)
             {
                 int st = traceStudio(item.px, item.py, item.pz, L.ox, L.oy, L.oz);
