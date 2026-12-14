@@ -28,6 +28,7 @@ int             g_gpu_phase = 0;
 #include <vector>
 
 #include "gpu/gpu.h"
+#include "gpu/gui_pause.h"
 
 namespace
 {
@@ -49,6 +50,67 @@ namespace
     const size_t GATHER_CHUNK_START = 2048;
     const size_t GPU_AUTO_GATHER_LIGHTS = 400;
     const size_t GPU_AUTO_SKY_RAYS = 64;
+
+    // Only the compiler's process is affected. Queue priority inside a single
+    // Vulkan device does not give the desktop priority over that device.
+    void ConfigureDesktopPriority ()
+    {
+#ifdef _WIN32
+        if (!g_gpu_responsiveness) return;
+        HMODULE gdi = LoadLibraryW (L"gdi32.dll");
+        if (!gdi) return;
+        // D3DKMT_SCHEDULINGPRIORITYCLASS (d3dkmthk.h is optional).
+        using SetClass = LONG (WINAPI *)(HANDLE, int);
+        auto set_class = reinterpret_cast<SetClass> (GetProcAddress (gdi, "D3DKMTSetProcessSchedulingPriorityClass"));
+        const int idle = 0, below_normal = 1;
+        const int requested = g_gpu_responsiveness == 2 ? idle : below_normal;
+        const bool applied = set_class && set_class (GetCurrentProcess (), requested) >= 0;
+        Log ("  Windows GPU priority: %s\n", !applied ? "driver default" :
+             (requested == idle ? "idle" : "below normal"));
+        FreeLibrary (gdi);
+#endif
+    }
+
+    // This is a latency target, not a fixed item cap. Some maps take longer
+    // even for one workgroup. Never drop rays, lights or samples to meet it.
+    double DesktopTarget ()
+    {
+        if (!g_gpu_responsiveness) return GATHER_TARGET_SECONDS;
+        if (g_gpu_responsiveness == 2) return 0.025;
+#ifdef _WIN32
+        LASTINPUTINFO input = {sizeof (LASTINPUTINFO), 0};
+        if (GetLastInputInfo (&input))
+        {
+            DWORD idle = GetTickCount () - input.dwTime;
+            if (idle >= 8000) return GATHER_TARGET_SECONDS;
+            if (idle >= 2500) return 0.150;
+        }
+#endif
+        return 0.065;
+    }
+
+    struct DispatchStats
+    {
+        size_t histogram[1001] = {};
+        size_t interactive = 0;
+        double previous_target = 0;
+        void record (double elapsed, double target)
+        {
+            const size_t ms = size_t (elapsed * 1000 + 0.5);
+            ++histogram[ms < 1000 ? ms : 1000];
+            if (target < GATHER_TARGET_SECONDS) ++interactive;
+        }
+        size_t percentile (size_t count, size_t percent) const
+        {
+            size_t n = (count * percent + 99) / 100;
+            for (size_t i = 0; i < 1000; ++i)
+            {
+                if (histogram[i] >= n) return i;
+                n -= histogram[i];
+            }
+            return 1000;
+        }
+    };
 
     struct gpu_gather_data
     {
@@ -773,16 +835,25 @@ namespace
     bool DispatchChunk (gpu_chunk &c, size_t &chunk_hint,
                         std::vector< rad::gpu::near_pair > &near_pairs,
                         size_t &dispatches, double &spent, double &slowest,
-                        size_t &chunk_ceiling)
+                        size_t &chunk_ceiling, size_t hard_limit, DispatchStats &stats)
     {
         const bool partial = !c.dirty.empty ();
         const size_t total = partial ? c.dirty.size () : c.items.size ();
         std::vector<rad::gpu::work_item_gpu> compact;
-        const size_t hard_limit = GATHER_CHUNK_ITEMS / ((size_t)g_pcf * g_pcf);
+        const size_t minimum = GATHER_CHUNK_MIN;
+        // A single 64-lane workgroup leaves most SMs empty. On expensive
+        // PCF maps, fewer groups may cost almost the same time per submit.
+        // Probe conservatively, then keep several groups in flight per SM.
+        const size_t occupancy = g_gpu_responsiveness == 2 ? 640 : 1536;
         unsigned fast_batches = 0;
         for (size_t base = 0; base < total;)
         {
-            const size_t count = qmin (total - base, chunk_hint);
+            GuiPauseCheckpoint ();
+            const double target = DesktopTarget ();
+            if (target < stats.previous_target)
+                chunk_hint = qmin (chunk_hint, qmax (occupancy, size_t (chunk_hint * target / stats.previous_target)));
+            stats.previous_target = target;
+            const size_t count = qmin (total - base, qmin (chunk_hint, hard_limit));
             if (partial)
             {
                 compact.resize (count);
@@ -801,6 +872,7 @@ namespace
                          (int)c.items.size (), (int)count, elapsed);
                 return false;
             }
+            stats.record (elapsed, target);
             dispatches++;
             spent += elapsed;
             if (elapsed > slowest)
@@ -849,11 +921,14 @@ namespace
             }
             if (elapsed > 1e-6)
             {
-                double factor = GATHER_TARGET_SECONDS / elapsed;
+                double factor = target / elapsed;
+                if (g_gpu_responsiveness && count < occupancy * 2 &&
+                    elapsed < (g_gpu_responsiveness == 2 ? 0.100 : 0.220))
+                    factor = qmax (factor, (double)occupancy / count);
                 factor = qmax (0.25, qmin (factor, 1.5));  // creep up, shrink at once
                 const double next = (double)count * factor;
-                const size_t ceiling = qmin (chunk_ceiling, GATHER_CHUNK_ITEMS);
-                chunk_hint = next < (double)GATHER_CHUNK_MIN? GATHER_CHUNK_MIN
+                const size_t ceiling = qmin (chunk_ceiling, hard_limit);
+                chunk_hint = next < (double)minimum ? minimum
                            : (next > (double)ceiling? ceiling: (size_t)next);
             }
         }
@@ -1093,6 +1168,8 @@ namespace
             batch.reserve (ceiling);
             for (size_t base = 0; base < indices.size (); )
             {
+                GuiPauseCheckpoint ();
+                const double target = DesktopTarget ();
                 const size_t n = qmin (indices.size () - base, limit);
                 batch.resize (n);
                 for (size_t i = 0; i < n; i++)
@@ -1138,7 +1215,9 @@ namespace
                 }
                 base += n;
                 const double elapsed = I_FloatTime () - started;
-                if (elapsed < 0.030 && limit < ceiling)
+                if (elapsed > target * 1.3 && limit > 64 && target < GATHER_TARGET_SECONDS)
+                    limit = qmax (size_t (64), limit / 2);
+                else if (elapsed < qmin (0.030, target * 0.65) && limit < ceiling)
                     limit = qmin (limit * 2, ceiling);
                 else if (elapsed > 0.100 && limit > initial)
                     limit = qmax (limit / 2, initial);
@@ -1357,6 +1436,7 @@ bool GpuBuildFacelights ()
 
     // The face_gap table is needed by the CPU near-pair resolver as well as by
     // the kernel, so keep a copy; gather_begin only reads the scene.
+    ConfigureDesktopPriority ();
     g_face_gap = scene.face_gap;
     g_data->ordered_styles = g_data->compact_to_style;
     std::sort (g_data->ordered_styles.begin (), g_data->ordered_styles.end ());
@@ -1414,7 +1494,19 @@ bool GpuBuildFacelights ()
     // heavy sky chunks, then let observed dispatch latency drive the size.
     const size_t factor = (size_t)g_pcf * g_pcf;
     size_t chunk_hint = qmax (GATHER_CHUNK_MIN, GATHER_CHUNK_START / factor);
-    size_t chunk_ceiling = GATHER_CHUNK_ITEMS / factor;
+    // The near-pair allocation scales by 512 bytes per item. Plan once
+    // before creating the resident buffers so a low budget really saves VRAM.
+    const uint64_t free_mb = rad::gpu::memory_headroom_mb ();
+    size_t buffer_cap = GATHER_CHUNK_ITEMS;
+    if (g_gpu_responsiveness && free_mb < 512)
+        buffer_cap = free_mb < 128 ? 8192 : 32768;
+    if (free_mb != UINT64_MAX)
+        Log ("  Vulkan local budget remaining: %llu MiB, gather capacity: %zu items\n",
+             (unsigned long long)free_mb, buffer_cap);
+    const size_t hard_limit = qmin (buffer_cap, GATHER_CHUNK_ITEMS / factor);
+    size_t chunk_ceiling = hard_limit;
+    DispatchStats latency;
+    GuiPauseScope pause_scope;
     size_t totalsamples = 0;
     size_t totalstudio = 0;
     size_t direct_copies = 0;
@@ -1488,7 +1580,7 @@ bool GpuBuildFacelights ()
 #ifdef _WIN32
         // The thread pool keeps every core busy meanwhile; this thread feeds
         // the device and must not wait behind it.
-        SetThreadPriority (GetCurrentThread (), THREAD_PRIORITY_ABOVE_NORMAL);
+        if (!g_gpu_responsiveness) SetThreadPriority (GetCurrentThread (), THREAD_PRIORITY_ABOVE_NORMAL);
 #endif
         if (c.items.empty ())
         {
@@ -1504,14 +1596,14 @@ bool GpuBuildFacelights ()
         {
             memcpy (&pvs_words[r * stride_words], &c.pvs_rows[r][0], g_data->rowbytes);
         }
-        const size_t cap = qmin (c.items.size (), GATHER_CHUNK_ITEMS);
+        const size_t cap = qmin (c.items.size (), buffer_cap);
         if (!rad::gpu::gather_begin (scene, pvs_words, stride_words, (uint32_t)cap, true))
         {
             Warning ("-gpu: %s; using the CPU path", rad::gpu::last_error ().c_str ());
             return false;
         }
         const bool good = DispatchChunk (c, chunk_hint, c.nearpairs,
-                                         dispatches, spent, slowest, chunk_ceiling);
+                                         dispatches, spent, slowest, chunk_ceiling, hard_limit, latency);
         return good;
     };
 
@@ -1780,6 +1872,9 @@ bool GpuBuildFacelights ()
         return false;
     }
 
+    if (dispatches && (g_profile || g_gpu_responsiveness))
+        Log ("  Direct dispatch latency: median %zu ms, p95 %zu ms, %zu short-target batches\n",
+             latency.percentile (dispatches, 50), latency.percentile (dispatches, 95), latency.interactive);
     if (g_profile && direct_copies)
         Log ("  Direct gather: reused %zu identical work items\n", direct_copies);
     Log ("  %d samples, %d dispatches, %.2fs on the device (slowest %.3fs)\n",

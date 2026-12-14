@@ -57,6 +57,7 @@ namespace rad
                 PFN_vkGetPhysicalDeviceFeatures GetPhysicalDeviceFeatures = nullptr;
                 PFN_vkGetPhysicalDeviceQueueFamilyProperties GetPhysicalDeviceQueueFamilyProperties = nullptr;
                 PFN_vkGetPhysicalDeviceMemoryProperties GetPhysicalDeviceMemoryProperties = nullptr;
+                PFN_vkGetPhysicalDeviceMemoryProperties2KHR GetPhysicalDeviceMemoryProperties2KHR = nullptr;
                 PFN_vkCreateDevice CreateDevice = nullptr;
                 PFN_vkGetDeviceProcAddr GetDeviceProcAddr = nullptr;
 
@@ -202,6 +203,21 @@ namespace rad
                 return true;
             }
 
+            template<typename Enumerate>
+            bool advertises_extension(const char *name, Enumerate enumerate)
+            {
+                uint32_t count = 0;
+                if (enumerate(&count, nullptr) != VK_SUCCESS || !count)
+                    return false;
+                std::vector<VkExtensionProperties> extensions(count);
+                if (enumerate(&count, extensions.data()) != VK_SUCCESS)
+                    return false;
+                for (uint32_t i = 0; i < count; ++i)
+                    if (std::strcmp(extensions[i].extensionName, name) == 0)
+                        return true;
+                return false;
+            }
+
             bool init_device_locked()
             {
                 if (!open_loader())
@@ -221,6 +237,17 @@ namespace rad
 
                 VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
                 ici.pApplicationInfo = &app;
+                // Keep Vulkan 1.0 compatibility. The optional KHR entry point
+                // allows a physical device query for VK_EXT_memory_budget.
+                const char *properties2 = VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME;
+                auto instance_extensions = (PFN_vkEnumerateInstanceExtensionProperties)
+                    g.fn.GetInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties");
+                if (instance_extensions && advertises_extension(properties2,
+                    [&](uint32_t *n, VkExtensionProperties *out) { return instance_extensions(nullptr, n, out); }))
+                {
+                    ici.enabledExtensionCount = 1;
+                    ici.ppEnabledExtensionNames = &properties2;
+                }
                 const char *validation = "VK_LAYER_KHRONOS_validation";
                 if (env_flag("SDHLT_GPU_DEBUG"))
                 {
@@ -232,6 +259,12 @@ namespace rad
                 {
                     // validation layer not installed; retry without it
                     ici.enabledLayerCount = 0;
+                    res = g.fn.CreateInstance(&ici, nullptr, &g.instance);
+                }
+                if (res != VK_SUCCESS && ici.enabledExtensionCount)
+                {
+                    ici.enabledExtensionCount = 0;
+                    ici.ppEnabledExtensionNames = nullptr;
                     res = g.fn.CreateInstance(&ici, nullptr, &g.instance);
                 }
                 if (res != VK_SUCCESS)
@@ -330,6 +363,17 @@ namespace rad
                 }
                 g.name = best_props.deviceName;
                 g.fn.GetPhysicalDeviceMemoryProperties(g.physical, &g.memory_properties);
+                auto device_extensions = (PFN_vkEnumerateDeviceExtensionProperties)
+                    instance_fn("vkEnumerateDeviceExtensionProperties");
+                if (ici.enabledExtensionCount && device_extensions &&
+                    advertises_extension(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME,
+                        [&](uint32_t *n, VkExtensionProperties *out) {
+                            return device_extensions(g.physical, nullptr, n, out);
+                        }))
+                {
+                    g.fn.GetPhysicalDeviceMemoryProperties2KHR = (PFN_vkGetPhysicalDeviceMemoryProperties2KHR)
+                        instance_fn("vkGetPhysicalDeviceMemoryProperties2KHR");
+                }
 
                 float priority = 1.0f;
                 VkDeviceQueueCreateInfo qci = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -901,6 +945,32 @@ namespace rad
         {
             std::lock_guard<std::mutex> lock(g_mutex);
             return g.name;
+        }
+
+        uint64_t memory_headroom_mb()
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            if (!g.ok || !g.fn.GetPhysicalDeviceMemoryProperties2KHR)
+                return UINT64_MAX;
+
+            VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+            VkPhysicalDeviceMemoryProperties2 props = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2_KHR};
+            props.pNext = &budget;
+            g.fn.GetPhysicalDeviceMemoryProperties2KHR(g.physical, &props);
+
+            // Avoid counting a small host-visible BAR heap as additional VRAM.
+            const auto &mem = props.memoryProperties;
+            uint32_t main_heap = VK_MAX_MEMORY_HEAPS;
+            for (uint32_t i = 0; i < mem.memoryHeapCount; ++i)
+                if ((mem.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) &&
+                    (main_heap == VK_MAX_MEMORY_HEAPS || mem.memoryHeaps[i].size > mem.memoryHeaps[main_heap].size))
+                    main_heap = i;
+            if (main_heap == VK_MAX_MEMORY_HEAPS || !budget.heapBudget[main_heap])
+                return UINT64_MAX;
+            const VkDeviceSize limit = budget.heapBudget[main_heap];
+            const VkDeviceSize used = budget.heapUsage[main_heap];
+            return used >= limit ? 0 : (limit - used) >> 20;
         }
 
         std::string last_error()

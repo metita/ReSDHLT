@@ -12,12 +12,15 @@ namespace rad
 {
     namespace gpu
     {
-        // lazily creates the d3d12 device on first call prefers the
+        // lazily creates the Vulkan device on first call prefers the
         // high performance adapter (discrete over integrated); index overrides
         // via adapter_override (-1 = automatic)
         bool available();
         void set_adapter_override(int index);
         std::string device_name();
+        // Estimated remaining budget on the main device-local heap, in MiB.
+        // UINT64_MAX means the driver cannot report a budget.
+        uint64_t memory_headroom_mb();
         // last initialization or dispatch error, for the fallback warning
         std::string last_error();
 

@@ -23,9 +23,9 @@ use egui::{Align, Layout, RichText};
 use fs2::FileExt;
 
 use i18n::{n_, tr};
-use options::{always_rules, AoMode, Options, Preset, VisMatrix, VisQuality};
+use options::{always_rules, AoMode, Options, Preset, ResourceMode, VisMatrix, VisQuality};
 use projects::{FileEntry, FileKind, Library, Project};
-use runner::{CompilePlan, Job, LineKind, Msg, RunOutcome, Stage, STAGES};
+use runner::{CompilePlan, Job, LineKind, Msg, Pause, RunOutcome, Stage, STAGES};
 use theme::*;
 use update::Release;
 use widgets::*;
@@ -566,7 +566,18 @@ impl App {
                             self.log.drain(0..2000);
                         }
                     }
+                    Msg::Lighting(state) => {
+                        if !job.cancelling() {
+                            job.pause.set(state);
+                            self.status = if state == Pause::Paused {
+                                tr("Iluminación en pausa. Puedes reanudarla sin perder el progreso.").to_string()
+                            } else {
+                                tf!("{stage} en curso...", stage = Stage::Rad.name())
+                            };
+                        }
+                    }
                     Msg::StageStart(s) => {
+                        job.pause.set(Pause::Unavailable);
                         self.running_stage = Some(s);
                         self.stage_since = Some(Instant::now());
                         self.status = tf!("{stage} en curso...", stage = s.name());
@@ -2354,6 +2365,24 @@ impl App {
         }
     }
 
+    fn resource_picker(&mut self, ui: &mut egui::Ui, width: f32) {
+        egui::ComboBox::from_id_source("resource_mode")
+            .width(width)
+            .selected_text(self.opts.resource_mode.label())
+            .show_ui(ui, |ui| {
+                for mode in [
+                    ResourceMode::Smart,
+                    ResourceMode::Maximum,
+                    ResourceMode::Background,
+                ] {
+                    ui.selectable_value(&mut self.opts.resource_mode, mode, mode.label())
+                        .on_hover_text(mode.help());
+                }
+            })
+            .response
+            .on_hover_text(self.opts.resource_mode.help());
+    }
+
     fn ui_compile(&mut self, ui: &mut egui::Ui, m: &Metrics) {
         card(ui, tr("Archivos"), tr("qué compilar y con qué"), |ui| {
             row(
@@ -2690,25 +2719,18 @@ impl App {
             row(
                 ui,
                 m,
-                tr("Hilos"),
-                tr(
-                    "0 = usar todos los núcleos, que es lo que quieres. Este fork arregló \
-                 dos bugs por los que las tools corrían en un solo hilo. Pon un número \
-                 solo si quieres dejar CPU libre para otra cosa.",
-                ),
-                Some(tr("0 = automático")),
-                |ui| slider_u32(ui, m, &mut self.opts.threads, 0..=64, 0.0),
+                tr("Uso del equipo"),
+                tr("Elige cómo compartir la CPU y la GPU sin cambiar la calidad del mapa."),
+                None,
+                |ui| self.resource_picker(ui, m.ctrl_w),
             );
-            toggle_row(
+            row(
                 ui,
                 m,
-                tr("Prioridad baja"),
-                tr(
-                    "Corre las herramientas con prioridad baja para que la PC siga usable \
-                 mientras compila. Alarga un poco la compilación.",
-                ),
-                None,
-                &mut self.opts.low_priority,
+                tr("Hilos"),
+                tr("Deja 0 para detectar los hilos disponibles. El modo de uso del equipo respeta el límite que elijas."),
+                Some(tr("0 = automático")),
+                |ui| slider_u32(ui, m, &mut self.opts.threads, 0..=64, 0.0),
             );
             toggle_row(
                 ui,
@@ -4358,6 +4380,28 @@ impl App {
         ui.add(bar);
     }
 
+    fn pause_button(ui: &mut egui::Ui, job: &Job) {
+        let (label, enabled) = match job.pause.get() {
+            Pause::Unavailable => return,
+            Pause::Running => (tr("Pausar"), true),
+            Pause::Pausing => (tr("Pausando..."), false),
+            Pause::Paused => (tr("Reanudar"), true),
+            Pause::Resuming => (tr("Reanudando..."), false),
+        };
+        if ui
+            .add_enabled(
+                enabled,
+                egui::Button::new(label).min_size(egui::vec2(94.0, 36.0)),
+            )
+            .on_hover_text(tr(
+                "Pausa la iluminación GPU entre lotes. El tiempo total incluye la pausa.",
+            ))
+            .clicked()
+        {
+            job.toggle_pause();
+        }
+    }
+
     fn ui_header(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.set_min_height(40.0);
@@ -4395,18 +4439,19 @@ impl App {
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if self.job.is_some() {
+                if let Some(job) = &self.job {
                     let btn = egui::Button::new(RichText::new(tr("Cancelar")).strong())
-                        .min_size(egui::vec2(176.0, 40.0))
+                        .min_size(egui::vec2(100.0, 40.0))
                         .fill(ERR.linear_multiply(0.35))
                         .stroke(egui::Stroke::new(1.0_f32, ERR));
                     if ui.add(btn).on_hover_text("Esc").clicked() {
-                        if let Some(j) = &self.job {
-                            j.cancel();
-                        }
+                        job.cancel();
                         self.status = tr("Cancelando...").to_string();
                     }
-                    ui.spinner();
+                    Self::pause_button(ui, job);
+                    if job.pause.get() != Pause::Paused {
+                        ui.spinner();
+                    }
                 } else {
                     let enabled = self.can_run();
                     let btn = ui.add_enabled(

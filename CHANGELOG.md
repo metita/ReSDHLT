@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Add Smart, Maximum and Background resource modes independently of the map quality preset. Smart is the GUI default. Existing low-priority profiles migrate to Background.
+- Add below-normal CPU scheduling to the four compilation stages. On Windows, request lower graphics priority for RAD and adjust direct lighting and ambient occlusion batches. Limit scratch allocation when Vulkan reports a small remaining local memory budget.
+- Allow GPU lighting to pause and resume at batch boundaries. Report direct-light batch latency and add scheduling, pause, disconnect and BSP parity tests.
 - Resolve model paths relative to the source map when the GUI compiles to a separate output directory. Honor explicit RAD and game paths first. Show the detected path in the command preview and build log.
 - Reduce GPU ambient occlusion work for studio models by iterating candidate bits and reusing ray coefficients. Adapt the batch size on NVIDIA GPUs while retaining the initial probe and a bounded ray count. Cinema keeps PCF 4, AO level 5 and 16 bounces.
 - Allow direct lighting batches to grow gradually after a transient slowdown. Eight consecutive fast batches at the current limit are required for each increase.

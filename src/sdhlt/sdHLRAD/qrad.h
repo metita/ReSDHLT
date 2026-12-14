@@ -420,6 +420,7 @@ extern void     MakeShadowSplits();
 //==============================================
 
 extern bool		g_fastmode;
+extern int      g_gpu_responsiveness; // 0 = maximum, 1 = smart, 2 = background
 extern bool     g_extra;
 extern float    g_extraadapt;
 extern vec3_t   g_ambient;

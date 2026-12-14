@@ -566,7 +566,25 @@ impl App {
         });
         ui.add_space(1.);
         self.quality(ui);
-        ui.add_space(14.);
+        ui.add_space(8.);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(tr("Uso del equipo")).strong())
+                .on_hover_text(tr(
+                    "Elige cómo compartir la CPU y la GPU sin cambiar la calidad del mapa.",
+                ));
+            self.resource_picker(ui, 155.);
+            if ui.available_width() >= 480. {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(self.opts.resource_mode.help())
+                            .color(MUTED)
+                            .size(13.),
+                    )
+                    .wrap(),
+                );
+            }
+        });
+        ui.add_space(8.);
         Frame::none()
             .fill(CARD)
             .rounding(10.)
@@ -686,9 +704,12 @@ impl App {
                     ui.set_min_height(44.);
                     self.ui_header(ui);
                 } else if let Some(job) = &self.job {
-                    if ui.button(tr("Cancelar")).clicked() {
-                        job.cancel();
-                    }
+                    ui.horizontal_wrapped(|ui| {
+                        Self::pause_button(ui, job);
+                        if ui.button(tr("Cancelar")).clicked() {
+                            job.cancel();
+                        }
+                    });
                 } else if ui
                     .add_enabled(self.can_run(), egui::Button::new(tr("Compilar mapa")))
                     .clicked()

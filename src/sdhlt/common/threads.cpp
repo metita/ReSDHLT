@@ -123,6 +123,31 @@ void            ThreadSetDefault()
     }
 }
 
+const char*     ThreadPriorityName()
+{
+    switch (g_threadpriority)
+    {
+    case eThreadPriorityLow:         return "Low";
+    case eThreadPriorityBelowNormal: return "Below normal";
+    case eThreadPriorityHigh:        return "High";
+    default:                         return "Normal";
+    }
+}
+
+void            ThreadReadMapPriority(const char* value)
+{
+    // An explicit CLI choice takes precedence over info_compile_parameters.
+    if (g_threadpriority != DEFAULT_THREAD_PRIORITY)
+        return;
+    if (!strcmp(value, "1"))
+        g_threadpriority = eThreadPriorityHigh;
+    else if (!strcmp(value, "-1"))
+        g_threadpriority = eThreadPriorityLow;
+    else
+        return;
+    Log("%30s [ %-9s ]\n", "Thread Priority", ThreadPriorityName());
+}
+
 void            ThreadSetPriority(q_threadpriority type)
 {
     g_threadpriority = type;
@@ -134,6 +159,10 @@ void            ThreadSetPriority(q_threadpriority type)
 
     switch (g_threadpriority)
     {
+    case eThreadPriorityBelowNormal:
+        val = BELOW_NORMAL_PRIORITY_CLASS;
+        break;
+
     case eThreadPriorityLow:
         val = IDLE_PRIORITY_CLASS;
         break;
@@ -158,6 +187,10 @@ void            ThreadSetPriority(q_threadpriority type)
     // effectively a no-op unless running as root.
     switch (g_threadpriority)
     {
+    case eThreadPriorityBelowNormal:
+        val = 5;
+        break;
+
     case eThreadPriorityLow:
         val = PRIO_MAX;
         break;

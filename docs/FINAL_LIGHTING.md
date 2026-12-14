@@ -1,5 +1,23 @@
 # Final lighting 1.0.0
 
+## Desktop scheduling
+
+Select **Resource use** on the Compile screen. All three modes use the same sampling, lights, bounces and cache keys. Changing quality preserves the selected mode and thread limit. A build uses the options captured at launch.
+
+| Mode | CSG, BSP, VIS and RAD | Additional RAD option | Intended use |
+| --- | --- | --- | --- |
+| Smart (GUI default) | `-belowNormal` | `-responsive` | Editing maps or browsing during a build |
+| Maximum (CLI default) | Default priority | None | Dedicated builds and compatibility with older tool folders |
+| Background | `-low` | `-backgroundgpu` | Sharing the PC with other demanding applications |
+
+On Windows, Smart checks how long the session has been idle. It reads only the time of the last input event. It targets shorter GPU batches during interaction, relaxes after 2.5 seconds and returns to the normal batch target after 8 seconds of inactivity. Background keeps a short target throughout. On other platforms Smart uses the interactive target. Expensive rays, GPU occupancy and driver scheduling can all extend a batch. These targets are neither frame time guarantees nor GPU utilization limits.
+
+Windows graphics priority is requested for the RAD process only. A driver that declines the request leaves the batch controller active. CPU priority and GPU batch selection are independent on the command line. The Vulkan memory budget is optional and checked before allocating direct lighting buffers. In Smart and Background, less than 512 MiB of reported headroom limits capacity to 32,768 items. Less than 128 MiB limits it to 8,192. This affects scratch space, not the stored lighting.
+
+**Pause** appears while RAD can accept requests during GPU direct lighting and global ambient occlusion. A request waits for a safe batch boundary. A CPU task already in flight can finish while paused. **Resume** continues in memory. Closing the GUI cancels the build. The total time includes time spent paused. A full cache hit, CPU fallback or the bounce stage may have no pause button.
+
+Use `-profile` to compare median and p95 dispatch latency, slowest batch and total time on the same map. The latency histogram groups measurements of at least one second into the last bin. Compare cold runs separately from face-cache hits. Run `python tests/desktop_modes.py --tools-dir tools` on a Vulkan machine to verify pause, resume, pipe closure and identical BSP output.
+
 ## Finding studio models
 
 When no explicit `-moddir` or game directory is set, the GUI checks the original map directory and its parent for referenced model files. It checks each directory itself and its `cstrike`, `cstrike_downloads`, `cstrike_addon`, `valve` and `assets` subdirectories. The root with the most matching model paths wins. A separate output directory does not affect this lookup.

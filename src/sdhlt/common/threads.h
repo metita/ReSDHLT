@@ -15,7 +15,8 @@ typedef enum
 {
     eThreadPriorityLow = -1,
     eThreadPriorityNormal,
-    eThreadPriorityHigh
+    eThreadPriorityHigh,
+    eThreadPriorityBelowNormal
 }
 q_threadpriority;
 
@@ -33,6 +34,8 @@ extern int      g_numthreads;
 extern q_threadpriority g_threadpriority;
 
 extern void     ThreadSetPriority(q_threadpriority type);
+extern void     ThreadReadMapPriority(const char* value);
+extern const char* ThreadPriorityName();
 extern void     ThreadSetDefault();
 extern int      GetThreadWork();
 extern void     ThreadLock();

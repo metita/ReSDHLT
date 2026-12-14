@@ -121,17 +121,7 @@ void            GetParamsFromEnt(entity_t* mapent)
     }
     Log("%30s [ %-9s ]\n", "Estimate Compile Times", g_estimate ? "on" : "off");
 
-	// priority(choices) : "Priority Level" : 0 = [	0 : "Normal" 1 : "High"	-1 : "Low" ]
-	if (!strcmp(ValueForKey(mapent, "priority"), "1"))
-    {
-        g_threadpriority = eThreadPriorityHigh;
-        Log("%30s [ %-9s ]\n", "Thread Priority", "high");
-    }
-    else if (!strcmp(ValueForKey(mapent, "priority"), "-1"))
-    {
-        g_threadpriority = eThreadPriorityLow;
-        Log("%30s [ %-9s ]\n", "Thread Priority", "low");
-    }
+    ThreadReadMapPriority(ValueForKey(mapent, "priority"));
 
     /*
     hlbsp(choices) : "HLBSP" : 0 =
@@ -1471,7 +1461,8 @@ static void     Usage()
     Log("    -texdata #     : Alter maximum texture memory limit (in kb)\n");
     Log("    -lightdata #   : Alter maximum lighting memory limit (in kb)\n");
     Log("    -chart         : display bsp statitics\n");
-    Log("    -low | -high   : run program an altered priority level\n");
+    Log("    -low | -high   : Run the compiler at low or high CPU priority\n");
+    Log("    -belowNormal   : Yield CPU time to normal priority applications\n");
     Log("    -nolog         : don't generate the compile logfiles\n");
     Log("    -threads #     : manually specify the number of threads to run\n");
 #ifdef SYSTEM_WIN32
@@ -1501,7 +1492,6 @@ static void     Usage()
 // =====================================================================================
 static void     Settings()
 {
-    char*           tmp;
 
     if (!g_info)
         return;
@@ -1526,20 +1516,7 @@ static void     Settings()
     Log("estimate            [ %7s ] [ %7s ]\n", g_estimate ? "on" : "off", DEFAULT_ESTIMATE ? "on" : "off");
     Log("max texture memory  [ %7d ] [ %7d ]\n", g_max_map_miptex, DEFAULT_MAX_MAP_MIPTEX);
 
-    switch (g_threadpriority)
-    {
-    case eThreadPriorityNormal:
-    default:
-        tmp = "Normal";
-        break;
-    case eThreadPriorityLow:
-        tmp = "Low";
-        break;
-    case eThreadPriorityHigh:
-        tmp = "High";
-        break;
-    }
-    Log("priority            [ %7s ] [ %7s ]\n", tmp, "Normal");
+    Log("priority            [ %7s ] [ %7s ]\n", ThreadPriorityName(), "Normal");
     Log("\n");
 
     // HLBSP Specific Settings
@@ -1849,6 +1826,10 @@ int             main(const int argc_input, char** argv_input)
         else if (!strcasecmp(argv[i], "-chart"))
         {
             g_chart = true;
+        }
+        else if (!strcasecmp(argv[i], "-belowNormal"))
+        {
+            g_threadpriority = eThreadPriorityBelowNormal;
         }
         else if (!strcasecmp(argv[i], "-low"))
         {

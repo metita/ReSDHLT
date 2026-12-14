@@ -31,6 +31,8 @@ Each package contains `resdhlt-gui.exe` and the `tools/` folder (`sdHLCSG.exe`, 
 
 Drop a .map file, choose a quality preset and confirm the destination. F5 starts a build and Esc cancels. The log includes troubleshooting hints. Advanced options live in Settings.
 
+Choose **Smart** under **Resource use** to give other applications priority while compiling. **Maximum** keeps the original scheduling. **Background** favors interactive work even when it takes longer to finish. These controls preserve the lighting preset and thread count. The **Pause** button appears during GPU light gathering. See [desktop scheduling](docs/FINAL_LIGHTING.md#desktop-scheduling) for the command-line equivalents.
+
 ![ReSDHLT workspace](media/workspace.png)
 
 ## Final lighting (1.0.0)

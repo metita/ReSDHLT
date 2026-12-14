@@ -41,6 +41,7 @@
  * every surface must be divided into at least two g_patches each axis
  */
 
+int             g_gpu_responsiveness = 0;
 bool            g_pre25update = DEFAULT_PRE25UPDATE;
 bool			g_fastmode = DEFAULT_FASTMODE;
 bool g_studioshadow = DEFAULT_STUDIOSHADOW;
@@ -414,17 +415,7 @@ void            GetParamsFromEnt(entity_t* mapent)
     }
     Log("%30s [ %-9s ]\n", "Estimate Compile Times", g_estimate ? "on" : "off");
 
-	// priority(choices) : "Priority Level" : 0 = [	0 : "Normal" 1 : "High"	-1 : "Low" ]
-	if (!strcmp(ValueForKey(mapent, "priority"), "1"))
-    {
-        g_threadpriority = eThreadPriorityHigh;
-        Log("%30s [ %-9s ]\n", "Thread Priority", "high");
-    }
-    else if (!strcmp(ValueForKey(mapent, "priority"), "-1"))
-    {
-        g_threadpriority = eThreadPriorityLow;
-        Log("%30s [ %-9s ]\n", "Thread Priority", "low");
-    }
+    ThreadReadMapPriority(ValueForKey(mapent, "priority"));
 
     // bounce(integer) : "Number of radiosity bounces" : 0 
     iTmp = IntForKey(mapent, "bounce");
@@ -3546,6 +3537,8 @@ static void     Usage()
 	Log("    -noallocblockcheck: Compile even when the map overflows the engine's lightmap atlas\n");
 	Log("    -gpu            : Force compatible gather and transfer work onto Vulkan\n");
 	Log("    -gpuauto        : Use Vulkan only when the phase workload is large enough\n");
+	Log("    -responsive     : Adapt Vulkan batches to keep the desktop responsive\n");
+	Log("    -backgroundgpu  : Favor interactivity during Vulkan lighting\n");
 	Log("    -gpu-gather     : Enable only the direct-light gather GPU phase\n");
 	Log("    -gpu-transfers  : Enable only the Sparse form-factor GPU phase\n");
 	Log("    -nogpu-gather   : Disable gather when combined with -gpu or -gpuauto\n");
@@ -3577,7 +3570,8 @@ static void     Usage()
     Log("    -lightdata #    : Alter maximum lighting memory limit (in kb)\n"); //lightdata
     Log("    -chart          : display bsp statitics\n");
     Log("    -profile         : report where RAD spends its time\n");
-    Log("    -low | -high    : run program an altered priority level\n");
+    Log("    -low | -high    : Run the compiler at low or high CPU priority\n");
+    Log("    -belowNormal    : Yield CPU time to normal priority applications\n");
     Log("    -nolog          : Do not generate the compile logfiles\n");
     Log("    -threads #      : manually specify the number of threads to run\n");
 #ifdef SYSTEM_WIN32
@@ -3661,7 +3655,6 @@ static const char* AOArg(int& i, const int argc, char** argv)
 
 static void     Settings()
 {
-    char*           tmp;
     char            buf1[1024];
     char            buf2[1024];
 
@@ -3692,20 +3685,7 @@ static void     Settings()
     Log("max texture memory   [ %17d ] [ %17d ]\n", g_max_map_miptex, DEFAULT_MAX_MAP_MIPTEX);
 		Log("max lighting memory  [ %17d ] [ %17d ]\n", g_max_map_lightdata, DEFAULT_MAX_MAP_LIGHTDATA); //lightdata
 
-    switch (g_threadpriority)
-    {
-    case eThreadPriorityNormal:
-    default:
-        tmp = "Normal";
-        break;
-    case eThreadPriorityLow:
-        tmp = "Low";
-        break;
-    case eThreadPriorityHigh:
-        tmp = "High";
-        break;
-    }
-    Log("priority             [ %17s ] [ %17s ]\n", tmp, "Normal");
+    Log("priority             [ %17s ] [ %17s ]\n", ThreadPriorityName(), "Normal");
     Log("\n");
 
 	Log("fast rad             [ %17s ] [ %17s ]\n", g_fastmode? "on": "off", DEFAULT_FASTMODE? "on": "off");
@@ -3727,6 +3707,8 @@ static void     Settings()
 	if (g_gpu)
 	{
 		Log("gpu policy           [ %17s ] [ %17s ]\n", g_gpu_auto? "automatic": "forced", "off");
+		Log("gpu scheduling       [ %17s ] [ %17s ]\n",
+			g_gpu_responsiveness == 2 ? "background" : g_gpu_responsiveness == 1 ? "smart" : "maximum", "maximum");
 		Log("gpu gather           [ %17s ] [ %17s ]\n", g_gpu_gather? "on": "off", "off");
 		Log("gpu transfers        [ %17s ] [ %17s ]\n", g_gpu_transfers? "on": "off", "off");
 		Log("gpu device           [ %17s ] [ %17s ]\n",
@@ -4422,6 +4404,11 @@ int             main(const int argc, char** argv)
         {
             g_chart = true;
         }
+        else if (!strcasecmp(argv[i], "-belowNormal"))
+        {
+            g_threadpriority = eThreadPriorityBelowNormal;
+            g_cli_overrides.priority = true;
+        }
         else if (!strcasecmp(argv[i], "-low"))
         {
             g_threadpriority = eThreadPriorityLow;
@@ -4826,6 +4813,14 @@ int             main(const int argc, char** argv)
 		{
 			gpu_all_requested = true;
             gpu_auto_requested = true;
+		}
+		else if (!strcasecmp(argv[i], "-responsive"))
+		{
+			g_gpu_responsiveness = 1;
+		}
+		else if (!strcasecmp(argv[i], "-backgroundgpu"))
+		{
+			g_gpu_responsiveness = 2;
 		}
 		else if (!strcasecmp(argv[i], "-gpu-gather"))
 		{

@@ -161,6 +161,46 @@ impl VisQuality {
     }
 }
 
+/// Scheduling is independent of the quality preset and worker count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ResourceMode {
+    Smart,
+    Maximum,
+    Background,
+}
+
+impl ResourceMode {
+    fn read<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Stored {
+            Mode(ResourceMode),
+            LowPriority(bool),
+        }
+        Ok(match Stored::deserialize(input)? {
+            Stored::Mode(mode) => mode,
+            Stored::LowPriority(true) => Self::Background,
+            Stored::LowPriority(false) => Self::Smart,
+        })
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Smart => tr("Inteligente"),
+            Self::Maximum => tr("Máximo"),
+            Self::Background => tr("Segundo plano"),
+        }
+    }
+
+    pub fn help(self) -> &'static str {
+        match self {
+            Self::Smart => tr("Reduce la prioridad de CPU y adapta el uso de la GPU mientras usas la PC."),
+            Self::Maximum => tr("Usa la prioridad normal y los lotes de GPU habituales. El escritorio puede responder más lento."),
+            Self::Background => tr("Da preferencia a otras aplicaciones en la CPU y limita los lotes de GPU. Puede tardar más."),
+        }
+    }
+}
+
 /// Everything the UI can set. Serialised as the saved profile.
 ///
 /// `PartialEq` is what the project auto-save watches: the options are compared
@@ -190,7 +230,8 @@ pub struct Options {
     pub threads: u32, // 0 = autodetect
     pub chart: bool,
     pub verbose: bool,
-    pub low_priority: bool,
+    #[serde(alias = "low_priority", deserialize_with = "ResourceMode::read")]
+    pub resource_mode: ResourceMode,
 
     // ---- CSG ----
     pub run_csg: bool,
@@ -305,7 +346,7 @@ impl Default for Options {
             threads: 0,
             chart: true,
             verbose: false,
-            low_priority: false,
+            resource_mode: ResourceMode::Smart,
 
             run_csg: true,
             // On by default: a map whose textures are embedded works for everyone,
@@ -439,7 +480,7 @@ impl Preset {
         expected == *o
     }
 
-    /// Applies the preset, preserving paths and thread count.
+    /// Applies the preset, preserving paths and scheduling preferences.
     pub fn apply(self, o: &mut Options) {
         let map = o.map_path.clone();
         let tools = o.tools_dir.clone();
@@ -447,6 +488,7 @@ impl Preset {
         let wad = o.wad_dir.clone();
         let rewrite = o.auto_wads;
         let threads = o.threads;
+        let resource_mode = o.resource_mode;
         let scale = o.ui_scale;
         let organize = o.organize_output;
         let project = o.project_name.clone();
@@ -461,6 +503,7 @@ impl Preset {
         o.wad_dir = wad;
         o.auto_wads = rewrite;
         o.threads = threads;
+        o.resource_mode = resource_mode;
 
         match self {
             Preset::Draft => {
@@ -838,8 +881,10 @@ impl Options {
         if self.verbose {
             args.push("-verbose".to_string());
         }
-        if self.low_priority {
-            args.push("-low".to_string());
+        match self.resource_mode {
+            ResourceMode::Smart => args.push("-belowNormal".to_string()),
+            ResourceMode::Maximum => {}
+            ResourceMode::Background => args.push("-low".to_string()),
         }
     }
 
@@ -940,6 +985,11 @@ impl Options {
     pub fn rad_args(&self) -> Vec<String> {
         let mut a = Vec::new();
         self.shared(&mut a);
+        match self.resource_mode {
+            ResourceMode::Smart => a.push("-responsive".to_string()),
+            ResourceMode::Maximum => {}
+            ResourceMode::Background => a.push("-backgroundgpu".to_string()),
+        }
         // Only RAD understands -waddir; CSG reads its WAD list from the map's
         // worldspawn key, which is why the map gets rewritten instead.
         if !self.wad_dir.trim().is_empty() {
@@ -1274,6 +1324,72 @@ impl Options {
 #[cfg(test)]
 mod final_quality_tests {
     use super::*;
+
+    #[test]
+    fn resource_modes_upgrade_saved_profiles_and_preserve_low_priority() {
+        for (json, expected) in [
+            ("{}", ResourceMode::Smart),
+            (r#"{"low_priority":false}"#, ResourceMode::Smart),
+            (r#"{"low_priority":true}"#, ResourceMode::Background),
+            (r#"{"resource_mode":"Maximum"}"#, ResourceMode::Maximum),
+        ] {
+            let options: Options = serde_json::from_str(json).unwrap();
+            assert_eq!(options.resource_mode, expected);
+            let saved = serde_json::to_string(&options).unwrap();
+            assert!(!saved.contains("low_priority"));
+            assert_eq!(serde_json::from_str::<Options>(&saved).unwrap(), options);
+        }
+    }
+
+    #[test]
+    fn resource_modes_only_change_scheduling_flags_across_presets() {
+        for preset in [
+            Preset::Draft,
+            Preset::Recommended,
+            Preset::Release,
+            Preset::Cinematic,
+        ] {
+            let mut options = Options {
+                threads: 7,
+                ..Options::default()
+            };
+            preset.apply(&mut options);
+            for (mode, cpu, gpu) in [
+                (ResourceMode::Maximum, None, None),
+                (
+                    ResourceMode::Smart,
+                    Some("-belowNormal"),
+                    Some("-responsive"),
+                ),
+                (
+                    ResourceMode::Background,
+                    Some("-low"),
+                    Some("-backgroundgpu"),
+                ),
+            ] {
+                options.resource_mode = mode;
+                assert!(preset.is_active(&options));
+                preset.apply(&mut options);
+                assert_eq!(options.resource_mode, mode);
+                for (i, args) in [
+                    options.csg_args(),
+                    options.bsp_args(),
+                    options.vis_args(),
+                    options.rad_args(),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    assert!(args.windows(2).any(|w| w == ["-threads", "7"]));
+                    for flag in ["-belowNormal", "-low", "-responsive", "-backgroundgpu"] {
+                        let expected = cpu == Some(flag) || (i == 3 && gpu == Some(flag));
+                        assert_eq!(args.iter().any(|a| a == flag), expected, "{args:?}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn legacy_projects_keep_cache_settings_and_only_final_presets_enable_face_cache() {
         let mut options: Options = serde_json::from_str(r#"{"incremental":true}"#).unwrap();

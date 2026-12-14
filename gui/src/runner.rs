@@ -1,5 +1,6 @@
 //! Runs the four compile stages in a worker thread and streams their output.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -68,6 +69,7 @@ pub enum LineKind {
 #[derive(Debug)]
 pub enum Msg {
     Line(LineKind, String),
+    Lighting(Pause),
     StageStart(Stage),
     /// Stage finished: seconds taken, and whether it succeeded.
     StageDone(Stage, f64, bool),
@@ -82,14 +84,41 @@ pub enum RunOutcome {
     Cancelled,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pause {
+    Unavailable,
+    Running,
+    Pausing,
+    Paused,
+    Resuming,
+}
+
 pub struct Job {
     pub rx: Receiver<Msg>,
     cancel: Arc<AtomicBool>,
+    control: Sender<u8>,
+    pub pause: Cell<Pause>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl Job {
+    pub fn cancelling(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+
+    pub fn toggle_pause(&self) {
+        let (byte, pending) = match self.pause.get() {
+            Pause::Running => (b'P', Pause::Pausing),
+            Pause::Paused => (b'R', Pause::Resuming),
+            _ => return,
+        };
+        if !self.cancelling() && self.control.send(byte).is_ok() {
+            self.pause.set(pending);
+        }
+    }
+
     pub fn cancel(&self) {
+        self.pause.set(Pause::Unavailable);
         self.cancel.store(true, Ordering::SeqCst);
     }
 
@@ -127,7 +156,7 @@ fn classify(line: &str) -> LineKind {
 /// returns. Reading with a normal line iterator would hold all of that in a
 /// single enormous "line" until the stage ended, so the log would sit empty and
 /// then dump everything at once.
-fn pump<R: Read>(reader: R, tx: &Sender<Msg>) {
+fn pump<R: Read>(reader: R, tx: &Sender<Msg>, control: bool) {
     let mut reader = BufReader::new(reader);
     let mut buf = [0u8; 4096];
     let mut line: Vec<u8> = Vec::with_capacity(256);
@@ -142,7 +171,19 @@ fn pump<R: Read>(reader: R, tx: &Sender<Msg>) {
             if b == b'\n' || b == b'\r' {
                 if !line.is_empty() {
                     let text = String::from_utf8_lossy(&line).trim_end().to_string();
-                    if !text.is_empty() {
+                    let state = if control {
+                        match text.as_str() {
+                            "[ReSDHLT] ready" | "[ReSDHLT] resumed" => Some(Pause::Running),
+                            "[ReSDHLT] paused" => Some(Pause::Paused),
+                            "[ReSDHLT] done" => Some(Pause::Unavailable),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(state) = state {
+                        let _ = tx.send(Msg::Lighting(state));
+                    } else if !text.is_empty() {
                         let _ = tx.send(Msg::Line(classify(&text), text));
                     }
                     line.clear();
@@ -1165,6 +1206,7 @@ fn seed_previous_bsp(opts: &Options, map: &Path) -> Result<(), String> {
 /// Spawns the compile. Returns immediately; progress arrives on the channel.
 pub fn start(plan: CompilePlan) -> Job {
     let (tx, rx) = channel();
+    let (control, commands_rx) = channel::<u8>();
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_thread = cancel.clone();
 
@@ -1291,6 +1333,11 @@ pub fn start(plan: CompilePlan) -> Job {
                 .arg(&command.target)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
+            if stage == Stage::Rad {
+                // Only a supporting GPU kernel advertises pause readiness.
+                // Older binaries and CPU fallback never show a dead button.
+                cmd.env("RESDHLT_GUI_PAUSE", "1").stdin(Stdio::piped());
+            }
             if let Some(dir) = &command.work_dir {
                 cmd.current_dir(dir);
             }
@@ -1319,20 +1366,32 @@ pub fn start(plan: CompilePlan) -> Job {
             let err = child.stderr.take();
             let tx_out = tx.clone();
             let tx_err = tx.clone();
-            let h_out = out.map(move |s| thread::spawn(move || pump(s, &tx_out)));
-            let h_err = err.map(move |s| thread::spawn(move || pump(s, &tx_err)));
+            let h_out = out.map(move |s| thread::spawn(move || pump(s, &tx_out, false)));
+            let h_err =
+                err.map(move |s| thread::spawn(move || pump(s, &tx_err, stage == Stage::Rad)));
 
             let status = loop {
                 if cancel_thread.load(Ordering::SeqCst) {
                     kill_process_tree(&mut child);
                     cancelled = true;
+                } else if let Ok(byte) = commands_rx.try_recv() {
+                    if let Some(input) = child.stdin.as_mut() {
+                        if input.write_all(&[byte]).is_err() {
+                            child.stdin.take();
+                            let _ = tx.send(Msg::Lighting(Pause::Unavailable));
+                        }
+                    }
                 }
                 match child.try_wait() {
                     Ok(Some(st)) => break Some(st),
                     Ok(None) => thread::sleep(std::time::Duration::from_millis(40)),
-                    Err(_) => break None,
+                    Err(_) => {
+                        kill_process_tree(&mut child);
+                        break None;
+                    }
                 }
             };
+            child.stdin.take();
 
             if let Some(h) = h_out {
                 let _ = h.join();
@@ -1428,6 +1487,8 @@ pub fn start(plan: CompilePlan) -> Job {
     Job {
         rx,
         cancel,
+        control,
+        pause: Cell::new(Pause::Unavailable),
         worker: Some(worker),
     }
 }
@@ -1436,6 +1497,45 @@ pub fn start(plan: CompilePlan) -> Job {
 #[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_pause_requires_ack_and_preserves_cancel() {
+        let (tx, rx) = channel();
+        let (control, commands) = channel();
+        let job = Job {
+            rx,
+            control,
+            pause: Cell::new(Pause::Unavailable),
+            cancel: Arc::new(AtomicBool::new(false)),
+            worker: None,
+        };
+        job.toggle_pause();
+        assert!(commands.try_recv().is_err());
+        let update = |event: &str| {
+            pump(event.as_bytes(), &tx, true);
+            let Msg::Lighting(mode) = job.rx.try_recv().unwrap() else {
+                panic!("missing GPU acknowledgement")
+            };
+            job.pause.set(mode);
+        };
+        update("[ReSDHLT] ready\r\n");
+        job.toggle_pause();
+        job.toggle_pause();
+        assert_eq!(commands.try_recv().unwrap(), b'P');
+        assert!(commands.try_recv().is_err());
+        assert_eq!(job.pause.get(), Pause::Pausing);
+        update("[ReSDHLT] paused\n");
+        job.toggle_pause();
+        assert_eq!(commands.try_recv().unwrap(), b'R');
+        update("[ReSDHLT] resumed\n");
+        assert_eq!(job.pause.get(), Pause::Running);
+        update("[ReSDHLT] done\n");
+        assert_eq!(job.pause.get(), Pause::Unavailable);
+        job.cancel();
+        assert!(job.cancel.load(Ordering::SeqCst));
+        pump(b"[ReSDHLT] ready\n".as_slice(), &tx, false);
+        assert!(matches!(job.rx.try_recv(), Ok(Msg::Line(_, _))));
+    }
 
     #[test]
     fn validation_rejects_an_empty_pipeline_and_missing_tools() {

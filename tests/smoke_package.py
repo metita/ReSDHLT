@@ -129,6 +129,19 @@ def main() -> int:
             fail(f"{name} rejected an option injected by settings.txt", result.stdout)
         print(f"ok: packaged {name} starts with settings.txt")
 
+    # A missing map should lead to ordinary usage even with the GUI's new
+    # scheduling flags. Detect mismatched GUI/tool bundles before release.
+    for name in ("sdHLCSG", "sdHLBSP", "sdHLVIS", "sdHLRAD"):
+        options = ["-belowNormal"]
+        if name == "sdHLRAD":
+            options.extend(("-responsive", "-backgroundgpu"))
+        for option in options:
+            result = run(tools[name], option)
+            if (result.returncode != 1 or "Unknown option" in result.stdout
+                    or option not in result.stdout):
+                fail(f"{name} should accept and document {option}", result.stdout)
+        print(f"ok: {name} accepts scheduling flags")
+
     for name, options in VALUE_OPTIONS.items():
         tool = tools[name]
         for option in options:
