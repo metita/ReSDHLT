@@ -5,12 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 1.0.0
+## [1.0.0] - 2026-12-14
 
 - Redesign the bilingual desktop workspace around map selection, quality, destination and progress. Add Ctrl+O and diagnostic hints.
 - Merge identical direct queries, overlap Vulkan AO with CPU work and group form factors by geometry before restoring their original order.
-
-- Reuse filtered face samples, global AO and patch lighting with -facecache. Skip position maps on full hits. Publicar and Cine enable this for compatible Vulkan runs.
+- Reuse filtered face samples, global AO and patch lighting with -facecache. Skip position maps on full hits. Release and Cinema enable this for compatible Vulkan runs.
 - Compact lightmap scratch storage by active styles and precompute filter weights and wall masks.
 - Deduplicate identical AO queries and accelerate model traversal and BSP classification on Vulkan.
 - Batch sparse visibility across leaves and build ordered emitter rows for CPU transfers.
@@ -28,7 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Accelerate CPU studio shadows with a 3D SAH BVH and cache rotated PCF samples.
 - Add Vulkan PCF and model-aware global AO with per-sample fallback. Reuse scene buffers between face batches.
 - Keep compatible transfer caches after light edits. Add checksummed global AO batch caching under -incremental.
-- Update Publicar and add Cine, an incremental toggle, diagnostics and an optional CPU model AO launcher.
+- Update Release and add Cinema, an incremental toggle, diagnostics and an optional CPU model AO launcher.
 - Add procedural regression tests for PCF, transfer caching and AO reuse. See docs/FINAL_LIGHTING.md.
 
 ## [0.25.14] - 2026-12-07
@@ -137,12 +136,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - **GUI (Tuned Presets):**
-  - *Recomendado / Recommended* (startup default): now enables `-lmoptimize`,
+  - *Recommended* (startup default): now enables `-lmoptimize`,
     `-blurclamp 1`, `-gpuauto`, and `ao_level = 2` for the best quality/speed
     sweet spot out of the box.
-  - *Publicar / Release*: now adds `-aoall -aolevel 2`, `-studioshadowall`, and
+  - *Release*: now adds `-aoall -aolevel 2`, `-studioshadowall`, and
     `-gridsubdivide` (replacing the wasteful `-skylevel 7` override).
-  - *Borrador / Draft*: explicitly disables `-lmoptimize`, `-gridsubdivide`,
+  - *Draft*: explicitly disables `-lmoptimize`, `-gridsubdivide`,
     `-ao`, and `-blurclamp` for fastest iteration.
 
 ## [0.25.8] - 2026-12-07
@@ -439,7 +438,7 @@ eleven maps measured, among them de_inferno, de_aztec and three ZE maps.
   In the game it reads `<mod>_addon`, `<mod>`, `<mod>_downloads` and `valve`,
   like the engine. A map compiled outside the game no longer loses the shadows
   of its models.
-- GUI: RAD gets `-moddir` from the game folder set for "Probar en el juego".
+- GUI: RAD gets `-moddir` from the game folder set for "Try it in the game".
 
 ### Fixed
 - RAD: player spawns and other `info_`, `light` and `path_` entities no longer
@@ -470,7 +469,7 @@ eleven maps measured, among them de_inferno, de_aztec and three ZE maps.
 - RAD: a warning for every `.mdl` the game will draw black because no lightmap
   is found along that line, saying when the origin is inside a solid. The log
   counts how many models the game lights with the sun, with a texel and black.
-- GUI: "Sombras de todos los modelos" and "Dejar que el modelo tape su luz" in
+- GUI: "Shadows from every model" and "Let the model block its own light" in
   the RAD tab.
 
 ## [0.18.0] - 2026-10-04
@@ -504,14 +503,14 @@ eleven maps measured, among them de_inferno, de_aztec and three ZE maps.
   504 on average and from 1090 to 999 in the worst leaf. Off by default, and
   without it BSP writes the same file as 0.17.2. It ignores `-subdivide`. Not
   checked in the game yet: try the map before publishing it.
-- GUI: "Subdividir por celdas de luz" in the BSP tab turns `-gridsubdivide` on.
-- GUI: "Probar en el juego" in the Compilar tab. Give it the folder with hl.exe
+- GUI: "Subdivide by light cells" in the BSP tab turns `-gridsubdivide` on.
+- GUI: "Try it in the game" in the Compile tab. Give it the folder with hl.exe
   or cstrike.exe and it can copy the `.bsp` to `cstrike/maps` after every
-  successful compile, open the game on the map, or both; "Probar ahora" and
-  "Solo copiar" do it by hand with the last compiled map. The folder and the
+  successful compile, open the game on the map, or both; "Try now" and
+  "Copy only" do it by hand with the last compiled map. The folder and the
   switches are global, not per project.
 - GUI: when a compile ends and the window is not in front, its taskbar button
-  asks for attention. "Avisar al terminar" turns it off.
+  asks for attention. "Notify when done" turns it off.
 
 ### Changed
 - RAD: each bounce is 2.4 times faster. Checking that a transfer is finite went
@@ -627,7 +626,7 @@ the .bsp is byte for byte the one 0.14.0 wrote.
 - RAD: GatherSampleLight gets the lights a PVS can see from a per-thread list
   instead of walking every leaf of the map for every sample, and only checks
   the sky leaves when a sky light asks. Same lights, same order.
-- GUI: "Vismatrix" defaults to automatic and "Aceleración GPU" defaults to on,
+- GUI: "Vismatrix" defaults to automatic and "GPU acceleration" defaults to on,
   with the automatic CPU/GPU choice per phase. Projects saved with the old
   defaults move to the new ones once; a value changed by hand stays.
 
@@ -650,22 +649,21 @@ ideas that did not make it.
   func_illusionary; the five real test maps have no such face.
 
 ### Fixed
-- Análisis tab and `hiddenfaces.py`: func_illusionary no longer counts as
+- Analysis tab and `hiddenfaces.py`: func_illusionary no longer counts as
   covering what is behind it. It is not solid, so a player can walk into a bush
   and see the floor under it; NULLing that floor would show the void.
-- Análisis tab and `holecheck.py`: a spot covered by a static func_wall is not a
+- Analysis tab and `holecheck.py`: a spot covered by a static func_wall is not a
   hole, and rays no longer start inside one. With `-autonull` the removed faces
   showed up as holes seen from inside the func_wall.
 
 ## [0.13.0] - 2026-09-25
 
 ### Added
-- GUI: every flag this fork adds now has a control. CSG gets "Brushes
-  deformados" (`-noconvexfix`, `-convexgap`); RAD gets "Sombras y oclusión"
+- GUI: every flag this fork adds now has a control. CSG gets "Deformed brushes" (`-noconvexfix`, `-convexgap`); RAD gets "Shadows and occlusion"
   with ambient occlusion (`-ao` or `-aoall`, scale, opacity, gain, rays, minimum
   weight and color), soft shadows (`-pcf`) and `-blurclamp`. All off by
   default, and left off the command line while they sit at the tool default.
-- GUI: an "Análisis" tab that checks a compiled `.bsp` in Rust, without Python:
+- GUI: an "Analysis" tab that checks a compiled `.bsp` in Rust, without Python:
   see-through holes (aimed at the project's `.map` faces when it matches),
   wpoly per area, faces covered by static entities or buried in world brushes,
   and broken geometry. It runs by itself after every successful compile; each
@@ -1094,7 +1092,7 @@ Fork of seedee/SDHLT focused on compile performance and map FPS for Counter-Stri
 - `SDHLT_ARCH=avx2` produced `/arch:avx2`, which MSVC ignores with "command line
   warning D9002": every release so far was built without the vectorisation it
   claimed. The flag is upper-cased now
-- `gui/`: "Carpeta por proyecto" did nothing when no output folder was set, and
+- `gui/`: "Folder per project" did nothing when no output folder was set, and
   the hint explaining the layout was hidden in that case, so the toggle looked
   active while every intermediate still landed next to the .map. With no output
   folder the layout now applies where the map lives: no per-project subfolder
@@ -1104,8 +1102,8 @@ Fork of seedee/SDHLT focused on compile performance and map FPS for Counter-Stri
   and kept reporting 0.1.0 in the file properties no matter what was released.
   `build.rs` now generates the whole resource script from `CARGO_PKG_VERSION`
 - `gui/`: toolbar buttons pinned to the right edge of a row were drawn on top of
-  the ones next to them once the panel got narrow ("Limpiar intermedios" over
-  "Actualizar", the delete button over the project actions, the status line
+  the ones next to them once the panel got narrow ("Clean intermediate files" over
+  "Refresh", the delete button over the project actions, the status line
   under the footer buttons). A label that truncates claims the whole row, so
   everything now shares one left-to-right flow that wraps instead
 - Linux builds no longer compile single-threaded by default. `DEFAULT_NUMTHREADS`
@@ -1123,7 +1121,7 @@ Fork of seedee/SDHLT focused on compile performance and map FPS for Counter-Stri
 - CI ran `ctest` with no registered tests and always failed that step
 
 ### Added
-- `gui/`: `-texchart` has a toggle under CSG, "Informe de coste de texturas",
+- `gui/`: `-texchart` has a toggle under CSG, "Texture cost report",
   with the explanation aimed at the decision rather than the mechanism: what
   the `oversampled` column means and what to do at each value (4x or more,
   halve it; around 1x, leave it; below 1x, it tiles and halving will show).

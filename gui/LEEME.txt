@@ -1,35 +1,75 @@
 ReSDHLT 1.0.0  |  Windows x64
 
-INICIO
-Abre resdhlt-gui.exe con la carpeta tools al lado. Arrastra un archivo .map o usa Ctrl+O. Elige la calidad y confirma la carpeta de destino. Compilar mapa inicia el proceso. F5 compila y Esc cancela. Al terminar usa Abrir carpeta para encontrar el .bsp.
+GETTING STARTED
 
-Publicar y Cine activan Caché de caras. Los proyectos guardados conservan sus opciones. Ajustes reúne las rutas, los parámetros del juego y las opciones avanzadas de cada etapa. Registro incluye filtros, mensajes del compilador y sugerencias ante fallos.
+Keep the tools folder next to resdhlt-gui.exe. Open the app and drop a .map
+file onto the window or press Ctrl+O. Choose a quality preset, check the
+output folder and click Compile map or press F5. Press Esc to cancel.
+When the build finishes, click Open folder to find your .bsp.
 
-PARA EDITAR LUCES
-Activa Caché incremental, GPU, Gather directo y Caché de caras. Con un solo estilo y muestreo fijo puedes cambiar gamma, escala o rebotes sin repetir la iluminación directa. Al variar la intensidad o el color de una lámpara compatible, RAD reutiliza las caras que no dependen de ella y conserva la oclusión global. Busca “Face cache” en el registro.
+Release and Cinema enable Face cache. Saved projects keep their settings.
+Open Settings for paths, game arguments and advanced options for each stage.
+Use Log to filter compiler messages and find troubleshooting tips.
 
-También puedes activar Caché de luces por separado. Usa oclusión global o desactívala. Conserva el nombre del mapa y la carpeta de salida. Busca “Direct cache” en el registro para saber cuántas muestras reutilizó RAD. Si el modo automático elige CPU en un mapa pequeño, la caché de luz directa queda inactiva. Se puede forzar Vulkan quitando Selección automática.
+EDITING LIGHTS
 
-La caché de luces funciona con un solo estilo y muestreo fijo. Guarda resultados por muestra y marca las luces puntuales o focos que pueden afectar a cada una. Un cambio de color o intensidad puede dejar intacta una parte del mapa. Mover luces, cambiar geometría o editar el cielo puede invalidar toda la iluminación directa. Con Sombras adaptativas activado, cambiar la energía de una luz obliga a recalcular la iluminación directa.
+Enable Incremental cache, GPU, Direct gather and Face cache. Apply ambient
+occlusion (AO) to all lighting or turn it off. Keep the map name and output
+folder unchanged. Both direct lighting caches require Vulkan. If Automatic
+selection picks the CPU for a small map, turn it off to request Vulkan.
 
-Se crean archivos locales .inc, .bsp.aocache, .bsp.facecache y, si se activa, .bsp.lightcache. En Musicbox la caché de caras ocupa 8,6 MB. Deja espacio para las copias temporales. Se pueden eliminar con RAD cerrado. No se envían al servidor ni a FastDL.
+With a single light style and fixed sampling, you can change gamma, scale
+or bounce count without recalculating direct lighting. When you change the
+color or intensity of a compatible point light or spotlight, RAD reuses
+unaffected faces and preserves all-light AO. Search Log for "Face cache".
 
-PARA REDUCIR EL TIEMPO DE SOMBRAS
-Prueba Sombras adaptativas con PCF 2 o superior. En el cielo difuso de nivel 5 o superior también reduce el filtrado redundante. Verifica sombras de rejas, ramas, aberturas estrechas y objetos pequeños. Si necesitas reproducir los resultados anteriores, deja esta opción, Rebotes GPU y Convergencia desactivadas.
+You can also enable Light cache independently. It tracks which point lights
+and spotlights affect each sample. Search Log for "Direct cache" to see how
+many samples RAD reused. The same style and sampling limits apply.
 
-Rebotes GPU usa Vulkan para escenas compatibles y vuelve a CPU en otros casos. Convergencia detiene los rebotes si el cambio máximo de energía por canal llega a 0,01 o menos. Para probar la estabilización exacta por línea de comandos usa -converge 0. En Musicbox no se observó una ventaja clara con los rebotes GPU. Conviene medir cada mapa.
+Moving lights or changing geometry or the sky can invalidate all direct
+lighting. With Adaptive shadows enabled, changing a light's energy also
+triggers a full direct lighting pass.
 
-Para mantener en CPU solo la oclusión ambiental cercana a modelos, cierra la interfaz y abre ReSDHLT-AO-CPU.cmd. Para una referencia íntegramente en CPU desactiva GPU, Caché incremental, Sombras adaptativas y Convergencia.
+Local cache files include .inc, .bsp.aocache, .bsp.facecache and optionally
+.bsp.lightcache. The Musicbox face cache takes 8.6 MB. Allow extra space for
+temporary copies. You can delete the caches when RAD is closed. Keep them
+off the game server and FastDL.
 
-RESULTADOS DE MUSICBOX
+SPEEDING UP SHADOWS
 
-Tiempo interno de RAD, sin CSG, BSP ni VIS. Ryzen 5 5600G, GTX 1060 de 3 GB, AVX2, PCF 2, AO global 3, 12 rebotes, muestreo extra, cielo 6, seis modelos con sombra y filtrado normal. La escala 0,315 procede del mapa. Se usaron -profile, -incremental y -lightcache. La versión 1.0.0 añadió -facecache.
+Try Adaptive shadows with PCF 2 or higher. At diffuse sky level 5 or above,
+it also reduces redundant filtering. Check shadows around grates, branches,
+narrow gaps and small objects. To reproduce earlier results, leave Adaptive
+shadows, GPU bounces and Convergence off.
 
-                                     En frío   Repetición
-0.27.0-beta.1 con 4 hilos             54,26 s      24,05 s
-1.0.0 con 4 hilos                     23,21 s      2,52 s
-1.0.0 con 12 hilos                    16,56 s       2,32 s
+GPU bounces uses Vulkan for compatible scenes and falls back to the CPU.
+Musicbox showed no clear speedup from GPU bounces, so time your own map.
+Convergence stops bounces when the largest energy change in any channel
+falls to 0.01 or less. Use -converge 0 for exact stability.
 
-Ejecuciones individuales con carga variable. Las repeticiones reutilizaron 10.413 caras. Los BSP coincidieron byte por byte. El mapa cargó en GoldClient en una partida local. Se revisó visualmente el punto de aparición. El modelo del gato instalado en el juego difería del usado al compilar.
+To use the CPU only for AO near models, close the app and launch
+ReSDHLT-AO-CPU.cmd. For a CPU baseline, turn off GPU, Incremental cache,
+Adaptive shadows and Convergence.
 
-La meta de 8 a 15 segundos en frío sigue pendiente. Una edición de luz puede requerir más tiempo que una repetición. Consulta docs/FINAL_LIGHTING.md para reproducir las pruebas.
+MUSICBOX BENCHMARK
+
+RAD time only, excluding CSG, BSP and VIS. Ryzen 5 5600G, GTX 1060 3 GB,
+AVX2, PCF 2, all-light AO level 3, 12 bounces, extra sampling, sky level 6,
+six shadow-casting models and standard filtering. The map set scale to 0.315.
+Both versions used -profile -incremental -lightcache. Version 1.0.0 also
+used -facecache.
+
+Version          Threads       Cold      Repeat
+0.27.0-beta.1          4     54.26 s     24.05 s
+1.0.0                  4     23.21 s      2.52 s
+1.0.0                 12     16.56 s      2.32 s
+
+Each time comes from one run under varying system load. The 1.0.0 repeat
+runs reused 10,413 faces. The BSP files matched byte for byte. The map
+loaded in a local GoldClient game. Visual inspection covered the spawn
+area. The installed cat model differed from the one used during compilation.
+
+Cold builds still exceed the 8 to 15 second target. Editing a light can take
+longer than repeating an unchanged build. See docs/FINAL_LIGHTING.md for
+instructions to reproduce these results.

@@ -2,7 +2,7 @@
 
 ## Filtered faces
 
-Use -facecache -incremental for fixed sampling on single-style Vulkan gather with global AO or AO disabled. Publicar and Cine enable this for new presets. A saved project keeps its own settings. If automatic selection chooses CPU the face cache is inactive.
+Use -facecache -incremental for fixed sampling on single-style Vulkan gather with global AO or AO disabled. Release and Cinema enable this for new presets. A saved project keeps its own settings. If automatic selection chooses CPU the face cache is inactive.
 
 The .bsp.facecache file holds filtered positions, direct light, global AO, patch contributions and dependency masks. It is separate from the optional per-sample -lightcache. Full hits skip sample placement, tracing and filtering. RAD still computes indirect light, interpolation and output encoding. Gamma, exposure and bounce count can change. Point or spot energy edits retrace affected faces and retain global AO. Shared mask bits can increase the work. Adaptive shadows and patch-only lights invalidate the full entry on energy edits. Changes to geometry, blur, sampling, sky, device or model data can also invalidate it. The cache is local, checksummed and disposable. Keep space for a temporary copy. Files over 512 MiB are skipped.
 
