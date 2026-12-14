@@ -2223,7 +2223,45 @@ namespace rad
             // bind the same layout as gather.comp for the lifetime of the AO pass.
             aosess.studio_box_ofs = use_models ? scene.studio_box_ofs : 0;
             const size_t geometry_size = aosess.studio_box_ofs ? scene.face_gap.size() * sizeof(float) : 0;
-            bool ok = upload_device_buffer_locked(aosess.geometry_buf, scene.face_gap.data(),
+            // ExportStudioBVH emits each tree in preorder. AO visits the same
+            // tree for hundreds of directions per point. In its private copy,
+            // replace internal left-child links (always i+1) with escape links
+            // to the first node following the subtree. No traversal stack or
+            // changes to the gather buffers are required. Leaves stay intact.
+            std::vector<float> ao_geometry;
+            if (geometry_size)
+            {
+                ao_geometry = scene.face_gap;
+                auto word = [&](size_t i) {
+                    uint32_t v;
+                    std::memcpy(&v, &ao_geometry[i], sizeof(v));
+                    return v;
+                };
+                const size_t nodes = word(aosess.studio_box_ofs + 1u);
+                const size_t tris = word(aosess.studio_box_ofs + 2u);
+                if (nodes > tris || tris > ao_geometry.size() || (tris - nodes) % 8u)
+                {
+                    g.error = "ao_begin: invalid packed BVH offsets";
+                    return false;
+                }
+                const size_t count = (tris - nodes) / 8u;
+                for (size_t i = count; i-- > 0; )
+                {
+                    const size_t at = nodes + 8u * i + 6u;
+                    const uint32_t left = word(at);
+                    if (left & 0x80000000u) continue;
+                    const uint32_t right = word(at + 1u);
+                    if (left != i + 1u || right <= left || right >= count)
+                    {
+                        g.error = "ao_begin: invalid packed BVH order";
+                        return false;
+                    }
+                    const uint32_t link = word(nodes + right * 8u + 6u);
+                    const uint32_t escape = (link & 0x80000000u) ? right + 1u : link;
+                    std::memcpy(&ao_geometry[at], &escape, sizeof(escape));
+                }
+            }
+            bool ok = upload_device_buffer_locked(aosess.geometry_buf, ao_geometry.data(),
                                                   geometry_size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                                                   "ao_begin geometry")
                 && upload_device_buffer_locked(aosess.tnode_buf, tnodes.data(),

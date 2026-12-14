@@ -7,6 +7,22 @@
 #include <algorithm>
 #include <atomic>
 #include <vector>
+#include <cstdint>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
+
+// Precondition: bits is nonzero.
+static inline unsigned FirstSetBit(uint32_t bits)
+{
+#ifdef _MSC_VER
+    unsigned long bit;
+    _BitScanForward(&bit, bits);
+    return (unsigned)bit;
+#else
+    return (unsigned)__builtin_ctz(bits);
+#endif
+}
 
 #ifdef SDHLT_GPU
 #include <cmath>
@@ -35,6 +51,12 @@ sparse_column_t;
 sparse_column_t* s_vismatrix;
 static std::vector< std::vector<unsigned> > s_patches_by_leaf;
 static std::vector< std::vector<int> > s_faces_by_leaf;      // faces with a patch in each leaf, ascending
+struct sparse_plane_t
+{
+    vec3_t normal;
+    vec_t dist;
+};
+static std::vector<sparse_plane_t> s_sparse_planes;
 static std::atomic<uint64_t> s_sparse_source_patches(0);
 static std::atomic<uint64_t> s_sparse_candidate_faces(0);
 static std::atomic<uint64_t> s_sparse_visible_pairs(0);
@@ -167,7 +189,8 @@ static size_t SetVisColumn(int patchnum, std::vector<unsigned>& visible_patches)
 	// TestPatchToFace normally emits indices in face/patch order, but sorting
 	// here makes the compact row byte-for-byte equivalent to the old full-array
 	// scan even if patch allocation order changes in the future.
-	std::sort(visible_patches.begin(), visible_patches.end());
+	if (!std::is_sorted(visible_patches.begin(), visible_patches.end()))
+        std::sort(visible_patches.begin(), visible_patches.end());
 	visible_patches.erase(std::unique(visible_patches.begin(), visible_patches.end()),
 	                      visible_patches.end());
 
@@ -287,12 +310,12 @@ static void     TestPatchToFace(const unsigned patchnum, const int facenum, cons
 
     if (patch2)
     {
-        const dplane_t* plane2 = getPlaneFromFaceNumber(facenum);
+        const sparse_plane_t* plane2 = &s_sparse_planes[facenum];
 
-		if (DotProduct (patch->origin, plane2->normal) > PatchPlaneDist (patch2) + ON_EPSILON - patch->emitter_range)
+		if (DotProduct (patch->origin, plane2->normal) > plane2->dist + ON_EPSILON - patch->emitter_range)
         {
             // we need to do a real test
-            const dplane_t* plane = getPlaneFromFaceNumber(patch->faceNumber);
+            const sparse_plane_t* plane = &s_sparse_planes[patch->faceNumber];
 
             for (; patch2; patch2 = patch2->next)
             {
@@ -324,7 +347,7 @@ static void     TestPatchToFace(const unsigned patchnum, const int facenum, cons
 					{
 						VectorCopy (patch2->origin, origin2);
 					}
-					if (DotProduct (origin2, plane->normal) <= PatchPlaneDist (patch) + MINIMUM_PATCH_DISTANCE)
+					if (DotProduct (origin2, plane->normal) <= plane->dist + MINIMUM_PATCH_DISTANCE)
 					{
 						continue;
 					}
@@ -336,7 +359,7 @@ static void     TestPatchToFace(const unsigned patchnum, const int facenum, cons
 					{
 						VectorCopy (patch->origin, origin1);
 					}
-					if (DotProduct (origin1, plane2->normal) <= PatchPlaneDist (patch2) + MINIMUM_PATCH_DISTANCE)
+					if (DotProduct (origin1, plane2->normal) <= plane2->dist + MINIMUM_PATCH_DISTANCE)
 					{
 						continue;
 					}
@@ -419,6 +442,7 @@ static void     BuildVisLeafs(int threadnum)
 	std::vector<uint32_t> visible_generation(g_num_patches, 0);
 	std::vector<unsigned> visible_patches;
 	std::vector<int> candidate_faces;
+    std::vector<uint32_t> face_bits(((size_t)g_numfaces + 31) / 32, 0);
 	std::vector<signed char> proofs;
 	std::vector<const patch_t*> group;
 	double groupbox[8][3];
@@ -434,7 +458,22 @@ static void     BuildVisLeafs(int threadnum)
 	if (s_sparse_vis_gpu)
 	{
 		pending.reserve(SPARSE_GPU_BATCH);
-	}
+    }
+
+    // Each source patch belongs to exactly one BSP leaf, hence to one
+    // worker. Keep its visibility list alive across leaf boundaries until
+    // enough rays have accumulated to amortize Vulkan queue submissions.
+    std::vector<unsigned> batch_patches;
+    auto finish_batch = [&]()
+    {
+        FlushSparseVisRays(pending, segs, results, leaf_visible);
+        for (size_t k = 0; k < batch_patches.size(); ++k)
+        {
+            local_visible_pairs += SetVisColumn((int)batch_patches[k], leaf_visible[k]);
+            leaf_visible[k].clear();
+        }
+        batch_patches.clear();
+    };
 #endif
 
     while (1)
@@ -449,6 +488,9 @@ static void     BuildVisLeafs(int threadnum)
             break;
         }
         i++;                                               // skip leaf 0
+        const std::vector<unsigned>& source_patches = s_patches_by_leaf[i];
+        if (source_patches.empty())
+            continue;
         srcleaf = &g_dleafs[i];
         if (!g_visdatasize)
 		{
@@ -465,31 +507,31 @@ static void     BuildVisLeafs(int threadnum)
 		}
         head = 0;
 
-		// Build the PVS-compatible target face list once per source leaf, from
-		// the faces of the leaves the PVS lists rather than by scanning every
-		// face of the map: a few hundred visible leaves against thousands of
-		// faces, for each of thousands of source leaves.
-		candidate_faces.clear();
-		for (int leaf = 1; leaf <= g_dmodels[0].visleafs; ++leaf)
-		{
-			if (pvs[(leaf - 1) >> 3] & (1 << ((leaf - 1) & 7)))
-			{
-				candidate_faces.insert(candidate_faces.end(), s_faces_by_leaf[leaf].begin(), s_faces_by_leaf[leaf].end());
-			}
-		}
-		std::sort(candidate_faces.begin(), candidate_faces.end());
-		candidate_faces.erase(std::unique(candidate_faces.begin(), candidate_faces.end()), candidate_faces.end());
-
-		const std::vector<unsigned>& source_patches = s_patches_by_leaf[i];
+        // Merge sorted leaf-face sets with a bitset. A face may span
+        // several visible leaves. Emit it once in ascending face order,
+        // preserving the original candidate and proof traversal order.
+        candidate_faces.clear();
+        for (int leaf = 1; leaf <= g_dmodels[0].visleafs; ++leaf)
+        {
+            if (!(pvs[(leaf - 1) >> 3] & (1 << ((leaf - 1) & 7))))
+                continue;
+            for (int f : s_faces_by_leaf[leaf])
+                face_bits[f >> 5] |= 1u << (f & 31);
+        }
+        for (size_t w = 0; w < face_bits.size(); ++w)
+        {
+            for (uint32_t bits = face_bits[w]; bits; bits &= bits - 1)
+                candidate_faces.push_back((int)(32 * w + FirstSetBit(bits)));
+            face_bits[w] = 0;
+        }
 #ifdef SDHLT_GPU
-		if (s_sparse_vis_gpu)
-		{
-			leaf_visible.resize(source_patches.size());
-			for (size_t s = 0; s < source_patches.size(); s++)
-			{
-				leaf_visible[s].clear();
-			}
-		}
+        const size_t batch_start = batch_patches.size();
+        if (s_sparse_vis_gpu)
+        {
+            batch_patches.insert(batch_patches.end(), source_patches.begin(), source_patches.end());
+            if (leaf_visible.size() < batch_patches.size())
+                leaf_visible.resize(batch_patches.size());
+        }
 #endif
 		for (size_t source = 0; source < source_patches.size(); ++source)
 		{
@@ -526,9 +568,9 @@ static void     BuildVisLeafs(int threadnum)
 				TestPatchToFace(patchnum, *target, head, pvs,
 				                visible_generation.data(), generation,
 #ifdef SDHLT_GPU
-				                s_sparse_vis_gpu ? leaf_visible[source] : visible_patches,
+				                s_sparse_vis_gpu ? leaf_visible[batch_start + source] : visible_patches,
 				                groupbox, &proof,
-				                (unsigned)source,
+				                (unsigned)(batch_start + source),
 				                s_sparse_vis_gpu ? &pending : NULL, &segs, &results, &leaf_visible);
 #else
 				                visible_patches, groupbox, &proof);
@@ -544,23 +586,14 @@ static void     BuildVisLeafs(int threadnum)
 #endif
 		}
 #ifdef SDHLT_GPU
-		if (s_sparse_vis_gpu)
-		{
-			FlushSparseVisRays(pending, segs, results, leaf_visible);
-			for (size_t source = 0; source < source_patches.size(); ++source)
-			{
-				std::vector<unsigned>& vp = leaf_visible[source];
-				if (vp.size() > 1)
-				{
-					std::sort(vp.begin(), vp.end());
-					vp.erase(std::unique(vp.begin(), vp.end()), vp.end());
-				}
-				local_visible_pairs += SetVisColumn((int)source_patches[source], vp);
-			}
-		}
+        if (s_sparse_vis_gpu && (pending.size() >= SPARSE_GPU_BATCH / 2 || batch_patches.size() >= 128))
+            finish_batch();
 #endif
-
     }
+#ifdef SDHLT_GPU
+    if (s_sparse_vis_gpu)
+        finish_batch();
+#endif
 	s_sparse_source_patches.fetch_add(local_source_patches, std::memory_order_relaxed);
 	s_sparse_candidate_faces.fetch_add(local_candidate_faces, std::memory_order_relaxed);
 	s_sparse_visible_pairs.fetch_add(local_visible_pairs, std::memory_order_relaxed);
@@ -587,11 +620,19 @@ static void     BuildVisMatrix()
 
 	s_patches_by_leaf.clear();
 	s_patches_by_leaf.resize((size_t)g_dmodels[0].visleafs + 1);
-	s_faces_by_leaf.clear();
+	s_sparse_planes.resize(g_numfaces);
+    s_faces_by_leaf.clear();
 	s_faces_by_leaf.resize((size_t)g_dmodels[0].visleafs + 1);
 	for (int facenum = 0; facenum < g_numfaces; ++facenum)
 	{
-		for (patch_t* patch = g_face_patches[facenum]; patch; patch = patch->next)
+		// Offset-adjusted plane distance is constant for the whole face.
+        if (g_face_patches[facenum])
+        {
+            const dplane_t* plane = getPlaneFromFaceNumber(facenum);
+            VectorCopy(plane->normal, s_sparse_planes[facenum].normal);
+            s_sparse_planes[facenum].dist = PatchPlaneDist(g_face_patches[facenum]);
+        }
+        for (patch_t* patch = g_face_patches[facenum]; patch; patch = patch->next)
 		{
 			if (patch->leafnum > 0 && patch->leafnum <= g_dmodels[0].visleafs)
 			{
@@ -637,7 +678,8 @@ static void     BuildVisMatrix()
 		s_sparse_candidate_faces.load(std::memory_order_relaxed) / 1000000.0,
 		s_sparse_visible_pairs.load(std::memory_order_relaxed) / 1000000.0,
 		I_FloatTime() - started);
-	std::vector< std::vector<unsigned> >().swap(s_patches_by_leaf);
+	std::vector<sparse_plane_t>().swap(s_sparse_planes);
+    std::vector< std::vector<unsigned> >().swap(s_patches_by_leaf);
 	std::vector< std::vector<int> >().swap(s_faces_by_leaf);
 }
 
@@ -688,6 +730,74 @@ static void     DumpVismatrixInfo()
     Log("%-20s: %5.1f megs\n", "visibility matrix", total_vismatrix_memory / (1024 * 1024.0));
 }
 
+namespace
+{
+    template <typename Visitor>
+    void VisitSparsePairs(Visitor visit)
+    {
+        for (unsigned x = 0; x < g_num_patches; x++)
+        {
+            const sparse_column_t& column = s_vismatrix[x];
+            for (int r = 0; r < column.count; r++)
+            {
+                const sparse_row_t& row = column.row[r];
+                const unsigned base = row.offset * 8u;
+                unsigned bits = row.values;
+                while (bits)
+                {
+                    const unsigned bit = FirstSetBit(bits);
+                    bits &= bits - 1;
+                    const unsigned y = base + bit;
+                    if (y < g_num_patches && y > x)
+                    {
+                        visit(x, y);
+                    }
+                }
+            }
+        }
+    }
+
+    // CPU transfers need both directions, in ascending emitter order.
+    // Keep the original lookup path for dense maps to cap temporary memory.
+    std::vector<unsigned> s_cpu_offsets, s_cpu_emitters;
+
+    void BuildSparseCpuRows()
+    {
+        const uint64_t pairs = s_sparse_visible_pairs.load(std::memory_order_relaxed);
+        if (pairs > (128u * 1024u * 1024u) / (2 * sizeof(unsigned)))
+            return;
+
+        s_cpu_offsets.assign(g_num_patches + 1, 0);
+        VisitSparsePairs([](unsigned x, unsigned y)
+        {
+            ++s_cpu_offsets[x + 1];
+            ++s_cpu_offsets[y + 1];
+        });
+        for (unsigned i = 0; i < g_num_patches; ++i)
+            s_cpu_offsets[i + 1] += s_cpu_offsets[i];
+
+        s_cpu_emitters.resize(s_cpu_offsets.back());
+        std::vector<unsigned> cursor = s_cpu_offsets;
+        VisitSparsePairs([&](unsigned x, unsigned y)
+        {
+            s_cpu_emitters[cursor[x]++] = y;
+            s_cpu_emitters[cursor[y]++] = x;
+        });
+    }
+}
+
+bool SparseEmitterRow(unsigned receiver, const unsigned*& emitters, unsigned& count)
+{
+    // A translucent patch may also collect from the back, outside the matrix.
+    if (s_cpu_offsets.empty() || g_patches[receiver].translucent_b)
+        return false;
+
+    const unsigned first = s_cpu_offsets[receiver];
+    count = s_cpu_offsets[receiver + 1] - first;
+    emitters = count ? s_cpu_emitters.data() + first : nullptr;
+    return true;
+}
+
 #ifdef SDHLT_GPU
 namespace
 {
@@ -712,35 +822,6 @@ namespace
             }
         }
         return std::max(requested, largest_row);
-    }
-
-    template <typename Visitor>
-    void VisitSparsePairs(Visitor visit)
-    {
-        for (unsigned x = 0; x < g_num_patches; x++)
-        {
-            const sparse_column_t& column = s_vismatrix[x];
-            for (int r = 0; r < column.count; r++)
-            {
-                const sparse_row_t& row = column.row[r];
-                const unsigned base = row.offset * 8u;
-                unsigned bits = row.values;
-                while (bits)
-                {
-                    unsigned bit = 0;
-                    while ((bits & (1u << bit)) == 0)
-                    {
-                        bit++;
-                    }
-                    bits &= ~(1u << bit);
-                    const unsigned y = base + bit;
-                    if (y < g_num_patches && y > x)
-                    {
-                        visit(x, y);
-                    }
-                }
-            }
-        }
     }
 
     bool MarshalFormFactorScene(rad::gpu::formfactor_scene& scene)
@@ -1048,10 +1129,20 @@ void            MakeScalesSparseVismatrix()
 
         CreateFinalTransparencyArrays("custom shadow array");
         
-	if(g_rgb_transfers)
-		{NamedRunThreadsOn(g_num_patches, g_estimate, MakeRGBScales);}
-	else if (!MakeScalesSparseGpu())
-		{NamedRunThreadsOn(g_num_patches, g_estimate, MakeScales);}
+        if (g_rgb_transfers || !MakeScalesSparseGpu())
+        {
+            BuildSparseCpuRows();
+            if (g_rgb_transfers)
+            {
+                NamedRunThreadsOn(g_num_patches, g_estimate, MakeRGBScales);
+            }
+            else
+            {
+                NamedRunThreadsOn(g_num_patches, g_estimate, MakeScales);
+            }
+            std::vector<unsigned>().swap(s_cpu_offsets);
+            std::vector<unsigned>().swap(s_cpu_emitters);
+        }
         FreeVisMatrix();
         FreeTransparencyArrays();
 

@@ -1,6 +1,14 @@
-# Final lighting beta 0.27.0-beta.1
+# Final lighting 1.0.0
 
-All four new options are off by default. The direct cache preserves accumulation order. The other controls can affect the output, so compare in-game before publishing.
+## Filtered faces
+
+Use -facecache -incremental for fixed sampling on single-style Vulkan gather with global AO or AO disabled. Publicar and Cine enable this for new presets. A saved project keeps its own settings. If automatic selection chooses CPU the face cache is inactive.
+
+The .bsp.facecache file holds filtered positions, direct light, global AO, patch contributions and dependency masks. It is separate from the optional per-sample -lightcache. Full hits skip sample placement, tracing and filtering. RAD still computes indirect light, interpolation and output encoding. Gamma, exposure and bounce count can change. Point or spot energy edits retrace affected faces and retain global AO. Shared mask bits can increase the work. Adaptive shadows and patch-only lights invalidate the full entry on energy edits. Changes to geometry, blur, sampling, sky, device or model data can also invalidate it. The cache is local, checksummed and disposable. Keep space for a temporary copy. Files over 512 MiB are skipped.
+
+## Additional controls
+
+Direct sample caching, adaptive shadows, GPU multi-bounce and convergence are off by default. The direct cache preserves accumulation order. The other controls can affect the output, so compare in-game before publishing.
 
 ## Direct sample cache
 
@@ -30,19 +38,25 @@ The Windows build uses x64 and AVX2 for RAD. The GPU backend uses Vulkan compute
 - Vulkan AO includes the packed studio and opaque brush geometry. Unsupported intersections and stack overflow request a CPU retry. Batch limits depend on the number of directions. The log separates GPU BSP, GPU model and CPU work.
 - Consecutive gather chunks keep geometry, lights and staging resources resident when capacity is sufficient. Only the two visibility tables are replaced. Buffers are released at the end of the phase.
 - Automatic selection accounts for PCF and for heavy AO even with few direct lights. With at least 512 faces, global AO level 4 or 5, or level 3 with shadow models, can select Vulkan. Direct-only AO still uses CPU gathering.
-- GPU precision and edge handling can affect lighting. Compare in the target game before adopting the beta. The measured deltas for one BSP are not guarantees for another map or device.
+- GPU precision and edge handling can affect lighting. Compare in the target game when changing backends. The measured deltas for one BSP are not guarantees for another map or device.
 
 ## Caching and diagnosis
 
 Use `-incremental` and keep the map path stable. CSG preserves the .inc graph. The new schema includes shadow geometry, model files, masked texture data, device and settings, and excludes ordinary light energy keys. Dynamic opaque styles bypass graph reuse. Earlier transfer files are rejected.
 
-Vulkan global AO writes a separate .bsp.aocache file. Each batch must match the scene fingerprint, AO parameters, positions, normals, ordering and backend, with an intact checksum. On a mismatch the remaining batches are computed again. A completed temporary file replaces the cache after the gather phase. These files are disposable and do not ship with the map. Disable incremental mode to bypass caches. Without -lightcache, direct lighting and bounce accumulation still run after a light edit.
+Vulkan global AO writes a separate .bsp.aocache file. Each batch must match the scene fingerprint, AO parameters, positions, normals, ordering and backend, with an intact checksum. On a mismatch the remaining batches are computed again. A completed temporary file replaces the cache after the gather phase. These files are disposable and do not ship with the map. Disable incremental mode to bypass caches. Without -lightcache or -facecache, direct lighting and bounce accumulation still run after a light edit.
 
 Use -profile for per-batch AO costs. Wall times for GPU dispatch, AO and CPU work can overlap. Do not add the reported phase timers to derive total elapsed time.
 
 - SDHLT_GPU_AO_MODELS=0 keeps AO near models on the CPU, while compatible GPU work stays enabled. The optional ReSDHLT-AO-CPU.cmd launcher sets this for the child GUI only.
 - SDHLT_GPU_PCF=0 forces CPU direct gathering when PCF is active.
 - For a CPU-only reference, omit GPU flags and disable the incremental cache.
+
+## Musicbox measurements
+
+RAD internal elapsed times on a Ryzen 5 5600G with a GTX 1060 3 GB, four workers, fixed extra sampling, global AO and incremental transfer and light caches. Single runs under variable load. PCF 2, AO 3 and 12 bounces without adaptive shadows took 54.26 s cold and 24.05 s warm in 0.27.0-beta.1. With the additional face cache in 1.0.0 these took 39.03 s and 2.56 s. The three BSPs (previous cold, new cold and new warm) shared SHA-256 58bbb811d1252225745ad860cff06d52b4e00dd51b59f343c4b8258865acce37.
+
+With PCF 1, AO 4 and 8 bounces, editing one lamp reused 4,959 of 10,413 faces in 11.91 s. A repeat took 2.13 s. Performance varies with scene and hardware.
 
 ## Reproduction
 
@@ -51,6 +65,7 @@ Build the five tools, then run the following from the source root, adjusting the
     python tests/incremental_rad.py --tools-dir build/local/bin
     python tests/pcf_gpu.py --tools-dir build/local/bin
     python tests/ao_cache.py --tools-dir build/local/bin
+    python tests/face_cache.py --tools-dir build/local/bin
     python tests/direct_cache.py --tools-dir build/local/bin
     python tests/adaptive_shadows.py --tools-dir build/local/bin
     python tests/gpu_bounces.py --tools-dir build/local/bin
@@ -58,6 +73,6 @@ Build the five tools, then run the following from the source root, adjusting the
 
 On Musicbox, use an isolated copy of the BSP and its matching texture lights, WAD, .ext and model assets. The comparison used the map's custom exposure. This setting triggers the existing warning for -scale other than 2 and is specific to the test. It is not a recommended default.
 
-    sdHLRAD -threads 4 -gpu -profile -extra -aoall -aolevel 4 -aoopacity 0.7 -aoscale 96 -chop 64 -texchop 32 -bounce 8 -scale 0.315 -ambient 0.07 0.083 0.117 -moddir assets -incremental musicbox
+    sdHLRAD -threads 4 -gpuauto -lightcache -facecache -profile -extra -aoall -aolevel 4 -aoopacity 0.7 -aoscale 96 -chop 64 -texchop 32 -bounce 8 -scale 0.315 -ambient 0.07 0.083 0.117 -moddir assets -incremental musicbox
 
-Restore the same input BSP for each run. Clear the two disposable cache files for a cold run. Keep them for the repeat. Compare BSP lump 8 for lighting and all other lumps separately. The reference run used SDHLT_GPU_AO_MODELS=0 and omitted -incremental. The PCF benchmark replaced the settings with PCF 2, AO 3 and 12 bounces. No level geometry, textures or model assets are included in the repository.
+Restore the same input BSP for each run. Clear the disposable .inc, .bsp.aocache, .bsp.lightcache and .bsp.facecache files for a cold run. Keep them for the repeat. Compare BSP lump 8 for lighting and all other lumps separately. For a fresh solve omit -incremental, -lightcache and -facecache. The PCF benchmark replaced the settings with PCF 2, AO 3 and 12 bounces. No level geometry, textures or model assets are included in the repository.

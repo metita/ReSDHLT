@@ -86,9 +86,15 @@ int traceStudio(float sx, float sy, float sz, float ex, float ey, float ez)
     uint nodesOfs = floatBitsToUint(faceGap[studioBoxOfs + 1u]);
     uint trisOfs = floatBitsToUint(faceGap[studioBoxOfs + 2u]);
 
+#ifndef AO_THREADED_BVH
     uint stack[24];
+#endif
     for (uint m = 0u; m < nmodels; m++)
     {
+#ifdef AO_THREADED_BVH
+        if (m < 32u && (aoModelMask & (1u << (m & 31u))) == 0u)
+            continue;
+#endif
         uint mbase = studioBoxOfs + 9u + m * 12u;
         if (!segHitsAABB(sx, sy, sz, ex, ey, ez, mbase))
             continue;
@@ -114,6 +120,22 @@ int traceStudio(float sx, float sy, float sz, float ex, float ey, float ez)
         if (rootNode == 0xFFFFFFFFu)
             return -1;
 
+#ifdef AO_THREADED_BVH
+        uint rootLink = floatBitsToUint(faceGap[nodesOfs + rootNode * 8u + 6u]);
+        uint endNode = (rootLink & 0x80000000u) != 0u ? rootNode + 1u : rootLink;
+        uint cursor = rootNode;
+        while (cursor < endNode)
+        {
+            uint nbase = nodesOfs + cursor * 8u;
+            uint raw6 = floatBitsToUint(faceGap[nbase + 6u]);
+            bool leaf = (raw6 & 0x80000000u) != 0u;
+            ++cursor;
+            if (!segHitsAABB(sx, sy, sz, ex, ey, ez, nbase))
+            {
+                if (!leaf) cursor = raw6;
+                continue;
+            }
+#else
         int sp = 0;
         stack[sp++] = rootNode;
         while (sp > 0)
@@ -124,6 +146,7 @@ int traceStudio(float sx, float sy, float sz, float ex, float ey, float ez)
                 continue;
 
             uint raw6 = floatBitsToUint(faceGap[nbase + 6u]);
+#endif
             uint raw7 = floatBitsToUint(faceGap[nbase + 7u]);
             if ((raw6 & 0x80000000u) != 0u)
             {
@@ -184,6 +207,7 @@ int traceStudio(float sx, float sy, float sz, float ex, float ey, float ez)
                     }
                 }
             }
+#ifndef AO_THREADED_BVH
             else
             {
                 if (sp + 2 > 24)
@@ -191,6 +215,7 @@ int traceStudio(float sx, float sy, float sz, float ex, float ey, float ez)
                 stack[sp++] = raw6;
                 stack[sp++] = raw7;
             }
+#endif
         }
     }
     return 0;

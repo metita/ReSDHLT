@@ -30,7 +30,7 @@
 #define PLATFORM_VERSIONSTRING "???"
 #endif
 
-#define SDHLT_VERSION "v0.27.0-beta.1"
+#define SDHLT_VERSION "v1.0.0"
 #define SDHLT_VERSIONSTRING SDHLT_VERSION "-" PLATFORM_VERSIONSTRING
 
 //=====================================================================

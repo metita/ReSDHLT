@@ -564,7 +564,9 @@ typedef struct
 	int				lmcache_density; // shared by both s and t direction
 	int				lmcache_offset; // shared by both s and t direction
 	int				lmcache_side;
-	vec3_t			(*lmcache)[ALLSTYLES]; // lm: short for lightmap // don't forget to free!
+	vec3_t          *lmcache;
+	int             lmcache_stride;
+	vec3_t *cell (int i) const { return lmcache + (size_t)i * lmcache_stride; }
 	vec3_t			*lmcache_normal; // record the phong normals
 	int				*lmcache_wallflags; // wallflag_t
 	vec_t			*lmcache_ao; // -aoall: AO blend factor of each point, NULL otherwise
@@ -598,6 +600,8 @@ static const char* TextureNameFromFace(const dface_t* const f)
 //      Fills in s->texmins[] and s->texsize[]
 //      also sets exactmins[] and exactmaxs[]
 // =====================================================================================
+static int g_lmcache_stride = ALLSTYLES;
+
 static void     CalcFaceExtents(lightinfo_t* l)
 {
     const int       facenum = l->surfnum;
@@ -704,13 +708,17 @@ static void     CalcFaceExtents(lightinfo_t* l)
 		l->lmcachewidth = l->texsize[0] * l->lmcache_density + 1 + 2 * l->lmcache_side;
 		l->lmcacheheight = l->texsize[1] * l->lmcache_density + 1 + 2 * l->lmcache_side;
 		const size_t ncells = (size_t)l->lmcachewidth * (size_t)l->lmcacheheight;
+		l->lmcache_stride = g_lmcache_stride;
+		if (g_face_patches[l->surfnum] && (unsigned)g_face_patches[l->surfnum]->emitstyle >= ALLSTYLES)
+			l->lmcache_stride = ALLSTYLES;
 		if (g_gpu_phase == 0)
 		{
 			// Reuse thread-local buffers across faces to avoid ~3 GB of VirtualAlloc/free churn
 			struct tls_lm_buf_t
 			{
 				size_t cap = 0;
-				vec3_t (*lmcache)[ALLSTYLES] = NULL;
+				vec3_t *lmcache = NULL;
+				int stride = 0;
 				vec3_t *normal = NULL;
 				int *wallflags = NULL;
 				~tls_lm_buf_t() { free(lmcache); free(normal); free(wallflags); }
@@ -718,13 +726,14 @@ static void     CalcFaceExtents(lightinfo_t* l)
 			static thread_local tls_lm_buf_t tls;
 			static thread_local vec3_t tls_surfpt_pos[MAX_SINGLEMAP];
 			static thread_local int tls_surfpt_surf[MAX_SINGLEMAP];
-			if (tls.cap < ncells)
+			if (tls.cap < ncells || tls.stride != l->lmcache_stride)
 			{
-				size_t newcap = (ncells > tls.cap * 2) ? ncells : tls.cap * 2;
+				size_t newcap = (tls.stride != l->lmcache_stride || ncells > tls.cap * 2) ? ncells : tls.cap * 2;
+				tls.stride = l->lmcache_stride;
 				free(tls.lmcache);
 				free(tls.normal);
 				free(tls.wallflags);
-				tls.lmcache = (vec3_t (*)[ALLSTYLES])malloc(newcap * sizeof(vec3_t[ALLSTYLES]));
+				tls.lmcache = (vec3_t *)malloc(newcap * l->lmcache_stride * sizeof(vec3_t));
 				tls.normal = (vec3_t *)malloc(newcap * sizeof(vec3_t));
 				tls.wallflags = (int *)malloc(newcap * sizeof(int));
 				hlassume(tls.lmcache != NULL && tls.normal != NULL && tls.wallflags != NULL, assume_NoMemory);
@@ -738,14 +747,15 @@ static void     CalcFaceExtents(lightinfo_t* l)
 		}
 		else
 		{
-			l->lmcache = (vec3_t (*)[ALLSTYLES])malloc (ncells * sizeof (vec3_t [ALLSTYLES]));
+			l->lmcache = (vec3_t *)malloc (ncells * l->lmcache_stride * sizeof (vec3_t));
 			hlassume (l->lmcache != NULL, assume_NoMemory);
 			l->lmcache_normal = (vec3_t *)malloc (ncells * sizeof (vec3_t));
 			hlassume (l->lmcache_normal != NULL, assume_NoMemory);
 			l->lmcache_wallflags = (int *)malloc (ncells * sizeof (int));
 			hlassume (l->lmcache_wallflags != NULL, assume_NoMemory);
-			l->surfpt_position = (vec3_t *)malloc (MAX_SINGLEMAP * sizeof (vec3_t));
-			l->surfpt_surface = (int *)malloc (MAX_SINGLEMAP * sizeof (int));
+			const size_t luxels = (size_t)(l->texsize[0] + 1) * (l->texsize[1] + 1);
+			l->surfpt_position = (vec3_t *)malloc (luxels * sizeof (vec3_t));
+			l->surfpt_surface = (int *)malloc (luxels * sizeof (int));
 			hlassume (l->surfpt_position != NULL && l->surfpt_surface != NULL, assume_NoMemory);
 		}
 		l->lmcache_ao = NULL;
@@ -1601,6 +1611,11 @@ static void		CalcPoints(lightinfo_t* l)
 											l, us, ut,
 											square,
 											lightmode);
+			// Save the original nudge even when propagation later supplies a
+			// neighbour's position. The dense pass uses this flag at centers.
+			const int center = s * l->lmcache_density + l->lmcache_offset
+				+ (t * l->lmcache_density + l->lmcache_offset) * l->lmcachewidth;
+			l->lmcache_wallflags[center] = nudged ? WALLFLAG_NUDGED : WALLFLAG_NONE;
 		}
 	}
     {
@@ -1660,7 +1675,7 @@ static void		CalcPoints(lightinfo_t* l)
 				break;
 		}
 	}
-	for (int i = 0; i < MAX_SINGLEMAP; i++)
+	for (int i = 0; i < l->numsurfpt; i++)
 	{
 		l->surfpt_lightoutside[i] = (LuxelFlags[i] == LightOutside);
 	}
@@ -1726,6 +1741,7 @@ void            RadGpuResetFace(int facenum)
 	}
 }
 
+#include "face_cache.inl"
 
 // =====================================================================================
 //  CreateDirectLights
@@ -2453,15 +2469,30 @@ void            CreateDirectLights()
 		}
 	}
 
+	// Gather stores dense slots in first-seen order, never raw style IDs.
+	// Bound their count by the union of emitters, style zero, and any
+	// shadow styles that can remap light during tracing.
+	g_lmcache_stride = numstyles;
+	auto reserve_style = [&](int style)
+	{
+		if (style >= 0 && style < ALLSTYLES && !styleused[style])
+		{
+			styleused[style] = true;
+			++g_lmcache_stride;
+		}
+	};
+	for (unsigned oi = 0; oi < g_opaque_face_count; ++oi)
+		reserve_style (g_opaque_face_list[oi].style);
+
 	g_has_step1_lights = false;
-	for (int leaf_i = 0; leaf_i < 1 + g_dmodels[0].visleafs && !g_has_step1_lights; leaf_i++)
+	for (int leaf_i = 0; leaf_i < 1 + g_dmodels[0].visleafs; leaf_i++)
 	{
 		for (directlight_t* dl_chk = directlights[leaf_i]; dl_chk; dl_chk = dl_chk->next)
 		{
+			reserve_style (dl_chk->style);
 			if (dl_chk->topatch || (dl_chk->type == emit_skylight && (g_softsky || g_fastmode)))
 			{
 				g_has_step1_lights = true;
-				break;
 			}
 		}
 	}
@@ -4373,7 +4404,7 @@ const vec3_t    s_circuscolors[] = {
 // The split exists because of what this loop costs. Per lmcache point it works
 // out the sample position, nudges it off walls, gets its phong normal and
 // decompresses its PVS - and then calls GatherSampleLight, which writes
-// straight into l->lmcache[i]. Everything before the gather is the expensive
+// straight into l->cell (i). Everything before the gather is the expensive
 // part; everything after it is a blend and a store.
 //
 // So LM_COLLECT runs the expensive part once, records the gather calls for the
@@ -4453,28 +4484,28 @@ static void BuildAdaptiveRefineMask (const lightinfo_t *l, unsigned char *lmflag
 			if (!hot && u < nu)
 			{
 				const int r = (v * d + off) * w + ((u + 1) * d + off);
-				if (!AdaptiveSamplesClose (l->lmcache[c], l->lmcache[r], styles, thresh)
+				if (!AdaptiveSamplesClose (l->cell (c), l->cell (r), styles, thresh)
 					|| (check_ao && fabs (l->lmcache_ao[c] - l->lmcache_ao[r]) > 0.05))
 					hot = true;
 			}
 			if (!hot && u > 0)
 			{
 				const int lf = (v * d + off) * w + ((u - 1) * d + off);
-				if (!AdaptiveSamplesClose (l->lmcache[c], l->lmcache[lf], styles, thresh)
+				if (!AdaptiveSamplesClose (l->cell (c), l->cell (lf), styles, thresh)
 					|| (check_ao && fabs (l->lmcache_ao[c] - l->lmcache_ao[lf]) > 0.05))
 					hot = true;
 			}
 			if (!hot && v < nv)
 			{
 				const int dn = ((v + 1) * d + off) * w + (u * d + off);
-				if (!AdaptiveSamplesClose (l->lmcache[c], l->lmcache[dn], styles, thresh)
+				if (!AdaptiveSamplesClose (l->cell (c), l->cell (dn), styles, thresh)
 					|| (check_ao && fabs (l->lmcache_ao[c] - l->lmcache_ao[dn]) > 0.05))
 					hot = true;
 			}
 			if (!hot && v > 0)
 			{
 				const int up = ((v - 1) * d + off) * w + (u * d + off);
-				if (!AdaptiveSamplesClose (l->lmcache[c], l->lmcache[up], styles, thresh)
+				if (!AdaptiveSamplesClose (l->cell (c), l->cell (up), styles, thresh)
 					|| (check_ao && fabs (l->lmcache_ao[c] - l->lmcache_ao[up]) > 0.05))
 					hot = true;
 			}
@@ -4597,10 +4628,10 @@ static void FillAdaptiveInterpolated (lightinfo_t *l, const unsigned char *lmfla
 			{
 				for (int c = 0; c < 3; c++)
 				{
-					l->lmcache[idx][s][c] = w00 * l->lmcache[c00][s][c]
-						+ w10 * l->lmcache[c10][s][c]
-						+ w01 * l->lmcache[c01][s][c]
-						+ w11 * l->lmcache[c11][s][c];
+					l->cell (idx)[s][c] = w00 * l->cell (c00)[s][c]
+						+ w10 * l->cell (c10)[s][c]
+						+ w01 * l->cell (c01)[s][c]
+						+ w11 * l->cell (c11)[s][c];
 				}
 			}
 			if (g_ao_enable && g_ao_all && l->lmcache_ao != NULL)
@@ -4908,7 +4939,7 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 	facenum = l->surfnum;
 	if (pass != LM_APPLY_ADAPT_REFINE && pass != LM_APPLY_ADAPT_FINAL)
 	{
-		memset (l->lmcache, 0, numpoints * sizeof (vec3_t [ALLSTYLES]));
+		memset (l->lmcache, 0, (size_t)numpoints * l->lmcache_stride * sizeof (vec3_t));
 	}
 
 	const bool need_prep = (pass == LM_NORMAL || pass == LM_COLLECT || pass == LM_COLLECT_ADAPT_BASE);
@@ -4991,7 +5022,19 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 		{
 			{
 				p.blocked = false;
-				if (SetSampleFromST (
+				// At integer centers with radius < 1 the ceil/floor bounds above
+				// are exactly CalcPoints' +/- TEXTURE_STEP. It also performed
+				// the same outside-position fallback to the nearest luxel.
+				if (l->lmcache_side < l->lmcache_density && s == nearest_s && t == nearest_t)
+				{
+					j = nearest_s + (l->texsize[0] + 1) * nearest_t;
+					p.nudged = (*wallflags_out & WALLFLAG_NUDGED) != 0;
+					p.blocked = l->surfpt_lightoutside[j];
+					VectorCopy (l->surfpt[j], surfpt);
+					VectorCopy (l->surfpt_position[j], p.spot);
+					p.surface = l->surfpt_surface[j];
+				}
+				else if (SetSampleFromST (
 									surfpt, p.spot, &p.surface,
 									&p.nudged,
 									l, s_vec, t_vec,
@@ -5088,7 +5131,7 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 					continue;
 				if ((lmflags[i] & 1) == 0)
 				{
-					GpuGatherApply (l->lmcache[i], styles);
+					GpuGatherApply (l->cell (i), styles);
 					if (apply_ao_all)
 					{
 						vec_t gpu_alpha = 0;
@@ -5133,7 +5176,7 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 						lastoffset = thisoffset;
 					}
 				}
-				GatherSampleLight (p->spot, pvs, p->pointnormal, l->lmcache[i], styles, 0, l->miptex, p->surface, NULL, NULL);
+				GatherSampleLight (p->spot, pvs, p->pointnormal, l->cell (i), styles, 0, l->miptex, p->surface, NULL, NULL);
 			}
 			free (saved);
 			*prep_store = NULL;
@@ -5153,7 +5196,7 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 			{
 				if (!(lmflags[i] & 8) || (lmflags[i] & 1))
 					continue;
-				GpuGatherApply (l->lmcache[i], styles);
+				GpuGatherApply (l->cell (i), styles);
 				if (apply_ao_all)
 				{
 					vec_t gpu_alpha = 0;
@@ -5197,7 +5240,7 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 			if (apass == 1 && !(lmflags[i] & 8))
 				continue;
 		}
-		vec3_t *sampled = l->lmcache[i];
+		vec3_t *sampled = l->cell (i);
 		bool blocked;
 		bool nudged;
 		lmsample_t *p = pass != LM_APPLY? &prep[i]: NULL;
@@ -5480,6 +5523,63 @@ static bool     BuildFacelights_Begin(const int facenum, facebuild_t *fb, int pa
 	return true;
 }
 
+// All luxels in a face have the same filter footprint. With up to 7x7
+// taps, each of the two wall tests fits in one mask of nudged positions.
+// Larger user-selected radii use the same path walker directly.
+template<class Visit>
+static inline void WalkBlurPath (int ds, int dt, int side, Visit visit)
+{
+	const int coord[2] = {ds, dt};
+	const int axis = abs(ds) >= abs(dt) ? 0 : 1;
+	const int sign = coord[axis] >= 0 ? 1 : -1;
+	const int width = 2 * side + 1;
+	for (int dist = 1; dist < abs(coord[axis]); ++dist)
+	{
+		int a[2], b[2];
+		a[axis] = b[axis] = sign * dist;
+		const double intercept = (double)coord[1-axis] * (double)a[axis] / (double)coord[axis];
+		a[1-axis] = (int)floor (intercept + 0.01);
+		b[1-axis] = (int)ceil (intercept - 0.01);
+		visit ((a[0] + side) + width * (a[1] + side), (b[0] + side) + width * (b[1] + side));
+	}
+}
+
+struct BlurTap
+{
+	vec_t weight;
+	unsigned long long lower, upper;
+	int flags;
+};
+
+static BlurTap *BlurKernel (int side, vec_t half)
+{
+	static thread_local int last_side = -1;
+	static thread_local vec_t last_half = 0;
+	static thread_local std::vector<BlurTap> taps;
+	if (last_side != side || last_half != half)
+	{
+		const int width = 2 * side + 1;
+		taps.resize ((size_t)width * width);
+		for (int ds = -side; ds <= side; ++ds)
+		for (int dt = -side; dt <= side; ++dt)
+		{
+			BlurTap &tap = taps[(ds + side) + width * (dt + side)];
+			tap.weight = (qmin (0.5, half - ds) - qmax (-0.5, -half - ds))
+				* (qmin (0.5, half - dt) - qmax (-0.5, -half - dt));
+			tap.lower = tap.upper = 0;
+			if (side <= 3)
+				WalkBlurPath (ds, dt, side, [&](int a, int b)
+				{
+					tap.lower |= 1ULL << a;
+					tap.upper |= 1ULL << b;
+				});
+		}
+		last_side = side;
+		last_half = half;
+	}
+	return taps.data ();
+}
+
 static void     BuildFacelights_End(const int facenum, facebuild_t *fb, int pass)
 {
     dface_t*        f = &g_dfaces[facenum];
@@ -5503,7 +5603,6 @@ static void     BuildFacelights_End(const int facenum, facebuild_t *fb, int pass
 	byte			pvs2[(MAX_MAP_LEAFS + 7) / 8];
 	int				thisoffset2 = -1, lastoffset2 = -1;
 
-	int				*sample_wallflags;
 
 	(void)plane;
 
@@ -5542,9 +5641,8 @@ static void     BuildFacelights_End(const int facenum, facebuild_t *fb, int pass
 		}
 	}
 	vec_t *fl_ao = NULL; // -aoall: blended the same way as the light
-	if (l.lmcache_ao)
+	if (l.lmcache_ao && !facelight[facenum].ao)
 	{
-		free (facelight[facenum].ao);
 		fl_ao = facelight[facenum].ao = (vec_t *)calloc (l.numsurfpt, sizeof (vec_t));
 		hlassume (fl_ao != NULL, assume_NoMemory);
 	}
@@ -5586,7 +5684,9 @@ static void     BuildFacelights_End(const int facenum, facebuild_t *fb, int pass
 		patch->totalstyle_all[0] = 0;
 	}
 
-	sample_wallflags = (int *)malloc ((2 * l.lmcache_side + 1) * (2 * l.lmcache_side + 1) * sizeof (int));
+	const int side = l.lmcache_side;
+	const int width = 2 * side + 1;
+	BlurTap *taps = BlurKernel (side, 0.5 * g_blur * l.lmcache_density);
     spot = l.surfpt[0];
     for (i = 0; i < l.numsurfpt; i++, spot += 3)
     {
@@ -5599,14 +5699,12 @@ static void     BuildFacelights_End(const int facenum, facebuild_t *fb, int pass
 
 		int s, t, pos;
 		int s_center, t_center;
-		vec_t sizehalf;
 		vec_t weighting, subsamples;
 		vec3_t centernormal;
 		vec_t weighting_correction;
 		int pass;
 		s_center = (i % lightmapwidth) * l.lmcache_density + l.lmcache_offset;
 		t_center = (i / lightmapwidth) * l.lmcache_density + l.lmcache_offset;
-		sizehalf = 0.5 * g_blur * l.lmcache_density;
 		subsamples = 0.0;
 		VectorCopy (l.lmcache_normal[s_center + l.lmcachewidth * t_center], centernormal);
 		// -blurclamp (bilateral blur, ported from seedee/SDHLT, FIXXOR's work): a
@@ -5619,65 +5717,42 @@ static void     BuildFacelights_End(const int facenum, facebuild_t *fb, int pass
 		{
 			for (j = 0; j < ALLSTYLES && f_styles[j] != 255; j++)
 			{
-				center_maxlight[j] = VectorMaximum (l.lmcache[s_center + l.lmcachewidth * t_center][j]);
+				center_maxlight[j] = VectorMaximum (l.cell (s_center + l.lmcachewidth * t_center)[j]);
 				style_subsamples[j] = 0.0;
 			}
 		}
 		if (g_bleedfix && !g_drawnudge)
 		{
-			int s_origin = s_center;
-			int t_origin = t_center;
-			bool any_nudged = false;
-			for (s = s_center - l.lmcache_side; s <= s_center + l.lmcache_side; s++)
+			unsigned long long nudged = 0;
+			for (int dt = -side; dt <= side; ++dt)
+			for (int ds = -side; ds <= side; ++ds)
 			{
-				for (t = t_center - l.lmcache_side; t <= t_center + l.lmcache_side; t++)
-				{
-					int wf = l.lmcache_wallflags[s + l.lmcachewidth * t];
-					sample_wallflags[(s - s_center + l.lmcache_side) + (2 * l.lmcache_side + 1) * (t - t_center + l.lmcache_side)] = wf;
-					if (wf & WALLFLAG_NUDGED)
-						any_nudged = true;
-				}
+				const int index = (ds + side) + width * (dt + side);
+				const int wf = l.lmcache_wallflags[s_center + ds + l.lmcachewidth * (t_center + dt)];
+				taps[index].flags = wf;
+				if (wf & WALLFLAG_NUDGED)
+					nudged |= side <= 3 ? (1ULL << index) : 1ULL;
 			}
-			// project the "shadow" from the origin point (only if any neighbor is nudged!)
-			if (any_nudged)
-			for (s = s_center - l.lmcache_side; s <= s_center + l.lmcache_side; s++)
+			if (nudged)
 			{
-				for (t = t_center - l.lmcache_side; t <= t_center + l.lmcache_side; t++)
+				for (int index = 0; index < width * width; ++index)
 				{
-					int *pwallflags = &sample_wallflags[(s - s_center + l.lmcache_side) + (2 * l.lmcache_side + 1) * (t - t_center + l.lmcache_side)];
-					int coord[2] = {s - s_origin, t - t_origin};
-					int axis = abs(coord[0]) >= abs(coord[1])? 0: 1;
-					int sign = coord[axis] >= 0? 1: -1;
-					bool blocked1 = false;
-					bool blocked2 = false;
-					for (int dist = 1; dist < abs (coord[axis]); dist++)
+					BlurTap &tap = taps[index];
+					if (side <= 3)
 					{
-						int test1[2];
-						int test2[2];
-						test1[axis] = test2[axis] = sign * dist;
-						double intercept = (double)coord[1-axis] * (double)test1[axis] / (double)coord[axis];
-						test1[1-axis] = (int)floor (intercept + 0.01);
-						test2[1-axis] = (int)ceil (intercept - 0.01);
-						if (abs (test1[0] + s_origin - s_center) > l.lmcache_side || abs (test1[1] + t_origin - t_center) > l.lmcache_side ||
-							abs (test2[0] + s_origin - s_center) > l.lmcache_side || abs (test2[1] + t_origin - t_center) > l.lmcache_side )
-						{
-							Warning ("HLRAD_AVOIDWALLBLEED: internal error. Contact vluzacn@163.com concerning this issue.");
-							continue;
-						}
-						int wallflags1 = sample_wallflags[(test1[0] + s_origin - s_center + l.lmcache_side) + (2 * l.lmcache_side + 1) * (test1[1] + t_origin - t_center + l.lmcache_side)];
-						int wallflags2 = sample_wallflags[(test2[0] + s_origin - s_center + l.lmcache_side) + (2 * l.lmcache_side + 1) * (test2[1] + t_origin - t_center + l.lmcache_side)];
-						if (wallflags1 & WALLFLAG_NUDGED)
-						{
-							blocked1 = true;
-						}
-						if (wallflags2 & WALLFLAG_NUDGED)
-						{
-							blocked2 = true;
-						}
+						if ((tap.lower & nudged) && (tap.upper & nudged))
+							tap.flags |= WALLFLAG_SHADOWED;
 					}
-					if (blocked1 && blocked2)
+					else
 					{
-						*pwallflags |= WALLFLAG_SHADOWED;
+						bool lower = false, upper = false;
+						WalkBlurPath (index % width - side, index / width - side, side, [&](int a, int b)
+						{
+							lower |= (taps[a].flags & WALLFLAG_NUDGED) != 0;
+							upper |= (taps[b].flags & WALLFLAG_NUDGED) != 0;
+						});
+						if (lower && upper)
+							tap.flags |= WALLFLAG_SHADOWED;
 					}
 				}
 			}
@@ -5688,11 +5763,11 @@ static void     BuildFacelights_End(const int facenum, facebuild_t *fb, int pass
 		{
 			for (t = t_center - l.lmcache_side; t <= t_center + l.lmcache_side; t++)
 			{
-				weighting = (qmin (0.5, sizehalf - (s - s_center)) - qmax (-0.5, -sizehalf - (s - s_center)))
-					* (qmin (0.5, sizehalf - (t - t_center)) - qmax (-0.5, -sizehalf - (t - t_center)));
+				const BlurTap &tap = taps[(s - s_center + side) + width * (t - t_center + side)];
+				weighting = tap.weight;
 				if (g_bleedfix && !g_drawnudge)
 				{
-					int wallflags = sample_wallflags[(s - s_center + l.lmcache_side) + (2 * l.lmcache_side + 1) * (t - t_center + l.lmcache_side)];
+					int wallflags = tap.flags;
 					if (wallflags & (WALLFLAG_BLOCKED | WALLFLAG_SHADOWED))
 					{
 						continue;
@@ -5719,18 +5794,18 @@ static void     BuildFacelights_End(const int facenum, facebuild_t *fb, int pass
 					if (blurclamp)
 					{
 						vec_t style_weighting = weighting;
-						const vec_t sample_maxlight = VectorMaximum (l.lmcache[pos][j]);
+						const vec_t sample_maxlight = VectorMaximum (l.cell (pos)[j]);
 						if (sample_maxlight > 0.0 && sample_maxlight > center_maxlight[j])
 						{
 							const vec_t natural_weight = qmax (center_maxlight[j], (vec_t)0.0) / sample_maxlight;
 							style_weighting *= qmax (natural_weight, (vec_t)(1.0 - g_blurclamp_strength));
 						}
-						VectorMA (fl_samples[j][i].light, style_weighting, l.lmcache[pos][j], fl_samples[j][i].light);
+						VectorMA (fl_samples[j][i].light, style_weighting, l.cell (pos)[j], fl_samples[j][i].light);
 						style_subsamples[j] += style_weighting;
 					}
 					else
 					{
-						VectorMA (fl_samples[j][i].light, weighting, l.lmcache[pos][j], fl_samples[j][i].light);
+						VectorMA (fl_samples[j][i].light, weighting, l.cell (pos)[j], fl_samples[j][i].light);
 					}
 				}
 				if (fl_ao)
@@ -5784,7 +5859,6 @@ static void     BuildFacelights_End(const int facenum, facebuild_t *fb, int pass
 			}
 		}
     } // end of i loop
-	free (sample_wallflags);
 
     // average up the direct light on each patch for radiosity
 	AddSamplesToPatches ((const sample_t **)fl_samples, f_styles, facenum, &l);
@@ -6247,6 +6321,7 @@ void            RadGpuFaceAbandon(void *state)
 	fb->lmflags = NULL;
 	free (fb->l.lmcache);
 	free (fb->l.lmcache_normal);
+	free (fb->l.lmcache_ao);
 	free (fb->l.lmcache_wallflags);
 	free (fb->l.surfpt_position);
 	free (fb->l.surfpt_surface);
@@ -6258,8 +6333,8 @@ size_t          RadGpuFaceStateSize()
 }
 
 // Roughly what one face's kept state costs, so the chunk loop can bound how
-// many it holds at once. The lmcache dominates: one vec3_t per light style per
-// lmcache point, which with -extra is megabytes on a large face.
+// many it holds at once. Keep the ALLSTYLES upper bound for the chunk
+// budget so compact lightmaps don't increase peak GPU staging allocations.
 size_t          RadGpuFaceStateBytes(void *state)
 {
 	facebuild_t *fb = (facebuild_t *)state;

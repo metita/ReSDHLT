@@ -2,6 +2,8 @@
 
 funcCheckVisBit g_CheckVisBit = NULL;
 
+extern bool SparseEmitterRow(unsigned receiver, const unsigned*& emitters, unsigned& count);
+
 size_t          g_total_transfer = 0;
 size_t          g_transfer_index_bytes = 0;
 size_t          g_transfer_data_bytes = 0;
@@ -275,8 +277,14 @@ void            MakeScales(const int threadnum)
         // from patch
 		// HLRAD_NOSWAP: patch collect light from patch2
 
-        for (j = 0, patch2 = g_patches; j < g_num_patches; j++, patch2++)
+        const unsigned* emitters = nullptr;
+        unsigned candidates = g_num_patches;
+        const bool sparse = SparseEmitterRow(i, emitters, candidates);
+        const bool lookup = !sparse || g_customshadow_with_bouncelight;
+        for (unsigned k = 0; k < candidates; ++k)
         {
+            j = sparse ? emitters[k] : k;
+            patch2 = g_patches + j;
             vec_t           dot1;
             vec_t           dot2;
 
@@ -284,10 +292,10 @@ void            MakeScales(const int threadnum)
 			bool useback;
 			useback = false;
 
-            if (!g_CheckVisBit(i, j
+            if ((lookup && !g_CheckVisBit(i, j
 				, transparency
 				, fastfind_index
-				) || (i == j))
+				)) || (i == j))
             {
 				if (patch->translucent_b)
 				{
@@ -514,18 +522,24 @@ void            MakeRGBScales(const int threadnum)
         // from patch
 		// HLRAD_NOSWAP: patch collect light from patch2
 
-        for (j = 0, patch2 = g_patches; j < g_num_patches; j++, patch2++)
+        const unsigned* emitters = nullptr;
+        unsigned candidates = g_num_patches;
+        const bool sparse = SparseEmitterRow(i, emitters, candidates);
+        const bool lookup = !sparse || g_customshadow_with_bouncelight;
+        for (unsigned k = 0; k < candidates; ++k)
         {
+            j = sparse ? emitters[k] : k;
+            patch2 = g_patches + j;
             vec_t           dot1;
             vec_t           dot2;
             vec3_t          transparency = {1.0,1.0,1.0};
 			bool useback;
 			useback = false;
 
-            if (!g_CheckVisBit(i, j
+            if ((lookup && !g_CheckVisBit(i, j
 				, transparency
 				, fastfind_index
-				) || (i == j))
+				)) || (i == j))
             {
 				if (patch->translucent_b)
 				{

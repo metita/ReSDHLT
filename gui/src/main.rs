@@ -3581,6 +3581,9 @@ impl App {
             |ui| {
                 let cache = self.opts.can_cache_lights();
                 ui.add_enabled_ui(cache, |ui| {
+                    toggle_row(ui, m, tr("Caché de caras"),
+                        tr("Reutiliza la iluminación directa de caras y parches aunque cambies la gamma, la escala o los rebotes. Al editar luces puntuales o focos compatibles, omite las caras sin cambios. Requiere Vulkan y un solo estilo de luz."),
+                        Some("-facecache"), &mut self.opts.face_cache);
                     toggle_row(ui, m, tr("Caché de luces"),
                         tr("Reutiliza iluminación directa al editar luces puntuales o focos en mapas con un solo estilo de luz. RAD comprueba si los datos siguen siendo válidos. Requiere que la iluminación directa se ejecute en Vulkan."),
                         Some("-lightcache"), &mut self.opts.light_cache);

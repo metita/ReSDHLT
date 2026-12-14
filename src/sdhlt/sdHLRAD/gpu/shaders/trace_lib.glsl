@@ -77,7 +77,11 @@ int traceLine(float segSX, float segSY, float segSZ,
     float stackEZ[TRACE_STACK_SIZE];
     int top = 0;
 
+#ifdef AO_TRACE_ROOT
+    int node = aoTraceRoot;
+#else
     int node = 0;
+#endif
     precise float curStartX = segSX;
     precise float curStartY = segSY;
     precise float curStartZ = segSZ;

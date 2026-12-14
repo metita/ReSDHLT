@@ -36,10 +36,10 @@ class DirectCache
         if (input) fclose (input);
         input = nullptr;
     }
-public:
-    void begin (const rad::gpu::gather_scene &s)
+    #include "face_store.inl"
+    void begin (const rad::gpu::gather_scene &s, bool gpu)
     {
-        if (!g_lightcache) return;
+        if (!g_lightcache && !g_facecache) return;
         if (!g_incremental || g_data->compact_to_style.size () != 1 || g_extraadapt > 0 || g_drawnudge)
         {
             Log ("Direct cache bypassed: requires -incremental, one style and fixed sampling\n");
@@ -65,12 +65,12 @@ public:
         // Any edit except point/spot energy invalidates the whole scene.
         // The adaptive shadow budget can couple lights, so include energy
         // in the scene key for that opt-in path as well.
-        std::vector<uint64_t> energy (s.lights.size (), 0);
+        energy.assign (s.lights.size (), 0);
         for (size_t i = 0; i < s.lights.size (); ++i)
         {
             auto light = s.lights[i];
             const directlight_t &cpu = *g_flatlights[i];
-            if (!g_adaptive_shadows && (light.type == emit_point || light.type == emit_spotlight))
+            if (!g_adaptive_shadows && !cpu.topatch && (light.type == emit_point || light.type == emit_spotlight))
             {
                 add (energy[i], cpu.intensity);
                 memset (light.intensity, 0, sizeof light.intensity);
@@ -78,6 +78,7 @@ public:
             else add (scene, cpu.intensity);
             add (scene, light);
         }
+        if (load_faces (gpu) || !g_lightcache) return;
         const size_t bytes = energy.size () * sizeof (uint64_t);
         const uint64_t header[] = {scene, hash (scene, energy.data (), bytes)};
         path = std::string (g_source) + ".lightcache";

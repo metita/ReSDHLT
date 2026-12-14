@@ -65,6 +65,7 @@ namespace
         // consume
         std::vector< rad::gpu::work_item_gpu > items;       // flat, face major
         std::vector< int > face_first;
+        std::vector<byte> cached;
         std::vector< int > face_cursor;
         std::vector< rad::gpu::gather_result_gpu > results;
         int style_to_compact[ALLSTYLES];
@@ -690,6 +691,7 @@ namespace
     {
         gpu_chunk &c = *g_active_chunk;
         void *state = &c.state[(size_t)i * RadGpuFaceStateSize ()];
+        if (!g_data->cached.empty () && g_data->cached[c.base + i]) return;
         c.live[i] = RadGpuFaceBegin (c.base + i, state)? 1: 0;
     }
 
@@ -955,6 +957,14 @@ namespace
         std::vector< uint32_t > gpu_indices, model_indices;
         g_ao_cpu_items.clear ();
         gpu_indices.reserve (c.items.size ());
+        // Adjacent faces and nudged edge samples often share exactly the same
+        // position and normal. AO depends on neither the face nor the PVS.
+        // Hash collisions may evict a candidate but never reuse a different ray.
+        size_t slot_count = 1;
+        while (slot_count < c.items.size () && slot_count < (1u << 20))
+            slot_count *= 2;
+        std::vector<uint32_t> slots (slot_count, UINT32_MAX);
+        std::vector<std::pair<uint32_t, uint32_t>> duplicates;
         for (size_t k = 0; k < c.items.size (); k++)
         {
             const rad::gpu::work_item_gpu &item = c.items[k];
@@ -962,6 +972,22 @@ namespace
             {
                 continue;
             }
+            uint32_t key = 0;
+            for (unsigned axis = 0; axis < 3; ++axis)
+            {
+                uint32_t bits;
+                memcpy (&bits, &item.pos[axis], sizeof bits);
+                key = (key ^ bits) * 2654435761u;
+            }
+            uint32_t &slot = slots[(key ^ (key >> 16)) & (slot_count - 1)];
+            if (slot != UINT32_MAX &&
+                !memcmp (c.items[slot].pos, item.pos, sizeof item.pos) &&
+                !memcmp (c.items[slot].normal, item.normal, sizeof item.normal))
+            {
+                duplicates.emplace_back ((uint32_t)k, slot);
+                continue;
+            }
+            slot = (uint32_t)k;
             vec3_t pos;
             VectorCopy (item.pos, pos);
             if (!ao_gpu_active)
@@ -1044,6 +1070,10 @@ namespace
             g_ao_chunk = NULL;
             g_ao_cpu_items.clear ();
         }
+        for (const auto &copy : duplicates)
+            c.ao_alphas[copy.first] = c.ao_alphas[copy.second];
+        if (!duplicates.empty ())
+            Log ("  AO: reused %zu identical position/normal pairs\n", duplicates.size ());
     }
 }
 
@@ -1053,6 +1083,8 @@ namespace
 #endif
 
 extern uint64_t RadSceneFingerprint ();
+extern bool RadPackFaces (std::vector<byte> &);
+extern bool RadUnpackFaces (const byte *, const byte *, const std::vector<byte> &);
 extern bool g_profile;
 
 namespace
@@ -1269,9 +1301,17 @@ bool GpuBuildFacelights ()
     }
 
     DirectCache direct_cache;
-    direct_cache.begin (scene);
+    direct_cache.begin (scene, ao_gpu_active);
+    if (!g_data->cached.empty () && std::find (g_data->cached.begin (), g_data->cached.end (), 0) == g_data->cached.end ())
+    {
+        rad::gpu::gather_end ();
+        if (g_ao_enable && g_ao_all) rad::gpu::ao_end ();
+        GpuGatherFinish ();
+        return true;
+    }
+    RadEnsurePositionMaps ();
     AoCache ao_cache;
-    ao_cache.begin (ao_gpu_active, g_data->ao_models);
+    if (g_data->cached.empty ()) ao_cache.begin (ao_gpu_active, g_data->ao_models);
     const size_t statesize = RadGpuFaceStateSize ();
     int chunkfaces = CHUNK_FACES_START;
     size_t dispatches = 0;
@@ -1572,10 +1612,11 @@ bool GpuBuildFacelights ()
         t_studio += I_FloatTime () - ts;
 
         direct_cache.save (*cur);
+        direct_cache.record_faces (*cur);
 
         // -aoall: retry unsupported samples on the CPU.
         double tao = I_FloatTime ();
-        ao_cache.run (*cur, ao_gpu_active);
+        if (g_data->cached.empty ()) ao_cache.run (*cur, ao_gpu_active);
         t_ao += I_FloatTime () - tao;
 
         // Second half: the blur, the patch accumulation and the lightmap
@@ -1602,6 +1643,7 @@ bool GpuBuildFacelights ()
     }
 
     rad::gpu::gather_end ();
+    if (ok) direct_cache.save_faces (ao_gpu_active);
     direct_cache.finish (ok);
     ao_cache.finish (ok);
     if (g_ao_enable && g_ao_all)

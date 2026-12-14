@@ -155,6 +155,7 @@ char            g_vismatfile[_MAX_PATH] = "";
 bool            g_incremental = DEFAULT_INCREMENTAL;
 bool            g_adaptive_shadows = false;
 bool            g_lightcache = false;
+bool            g_facecache = false;
 static bool     g_gpu_bounces = false;
 static float    g_converge = -1.0f;
 float           g_indirect_sun = DEFAULT_INDIRECT_SUN;
@@ -3232,6 +3233,14 @@ static void ExtendLightmapBuffer ()
 // =====================================================================================
 //  RadWorld
 // =====================================================================================
+static bool position_maps_ready = false;
+void RadEnsurePositionMaps ()
+{
+    if (position_maps_ready) return;
+    NamedRunThreadsOnIndividual(g_numfaces, g_estimate, FindFacePositions);
+    position_maps_ready = true;
+}
+
 static void     RadWorld()
 {
     unsigned        i;
@@ -3341,8 +3350,7 @@ static void     RadWorld()
             pt1 - pt0, pt2 - pt1, pt3 - pt2, pt4 - pt3);
     Log("\n");
 	
-	// generate a position map for each face
-	NamedRunThreadsOnIndividual(g_numfaces, g_estimate, FindFacePositions);
+	// Generate position maps lazily so a full cache hit skips placement.
 
     // build initial facelights
 	//
@@ -3359,6 +3367,7 @@ static void     RadWorld()
     }
 	if (!(g_gpu && g_gpu_gather && GpuBuildFacelights()))
 	{
+		RadEnsurePositionMaps ();
 		NamedRunThreadsOnIndividual(g_numfaces, g_estimate, BuildFacelights);
 	}
     if (g_workbench)
@@ -3373,7 +3382,8 @@ static void     RadWorld()
         RayBenchRun();
     }
 
-	FreePositionMaps ();
+	if (position_maps_ready) FreePositionMaps ();
+	position_maps_ready = false;
 
     // free up the direct lights now that we have facelights
     DeleteDirectLights();
@@ -3557,6 +3567,7 @@ static void     Usage()
     Log("    -lights file    : Manually specify a lights.rad file to use\n");
     Log("    -noskyfix       : Disable light_environment being global\n");
     Log("    -adaptshadows   : Enable adaptive shadow sampling (approximate)\n");
+    Log("    -facecache      : Reuse filtered faces and patch lights (single-style incremental GPU gather)\n");
     Log("    -lightcache     : Reuse direct lighting (requires -incremental and Vulkan gather)\n");
     Log("    -gpubounces     : Enable compatible multi-bounce Vulkan accumulation with GPU transfers\n");
     Log("    -converge #     : Stop style-0 bounces at max patch delta, 0 to 1 (0 = unchanged)\n");
@@ -4372,6 +4383,8 @@ int             main(const int argc, char** argv)
             g_adaptive_shadows = true;
         else if (!strcasecmp(argv[i], "-lightcache"))
             g_lightcache = true;
+        else if (!strcasecmp(argv[i], "-facecache"))
+            g_facecache = true;
         else if (!strcasecmp(argv[i], "-gpubounces"))
             g_gpu_bounces = true;
         else if (!strcasecmp(argv[i], "-converge"))

@@ -9,6 +9,8 @@ layout(local_size_x = 64) in;
 
 #extension GL_GOOGLE_include_directive : require
 #define TRACE_TNODE_BINDING 0
+#define AO_TRACE_ROOT
+int aoTraceRoot;
 #include "trace_lib.glsl"
 
 const float AO_SATURATION_EPSILON = 0.001;
@@ -36,7 +38,69 @@ layout(push_constant) uniform Params
     uint studioBoxOfs;
 };
 
+#define AO_THREADED_BVH
+uint aoModelMask;
 #include "studio_trace.glsl"
+
+// All AO endpoints lie inside the same cube. Skip strictly one-sided
+// ancestors before tracing any ray. The extra unit covers float roundoff
+// throughout the GoldSrc coordinate range, including the coplanar band.
+int commonRoot(vec3 p, float extent)
+{
+    int node = 0;
+    while (node >= 0)
+    {
+        Tnode tn = tnodes[node];
+        vec3 n = vec3(tn.normalX, tn.normalY, tn.normalZ);
+        float d = (tn.type < 3 ? p[tn.type] : dot(n, p)) - tn.dist;
+        float limit = tn.type < 3 ? extent : dot(abs(n), vec3(extent)) + 1.0;
+        if (abs(d) <= limit) break;
+        node = d > 0.0 ? tn.child0 : tn.child1;
+    }
+    return node;
+}
+
+// Large combined MDLs often span the whole map even though their triangles
+// only occupy a few corners. Cull a model only if its entire hierarchy
+// excludes the ray envelope. Keep unsupported brushes for CPU fallback.
+uint candidateModels(vec3 p, float extent)
+{
+    uint count = floatBitsToUint(faceGap[studioBoxOfs]);
+    uint nodes = floatBitsToUint(faceGap[studioBoxOfs + 1u]);
+    if (count > 32u) return 0xffffffffu;
+    uint mask = 0u;
+    for (uint m = 0u; m < count; ++m)
+    {
+        uint header = studioBoxOfs + 9u + 12u * m;
+        uint i = floatBitsToUint(faceGap[header + 10u]);
+        if (i == 0xffffffffu || floatBitsToUint(faceGap[header + 11u]) != 0u)
+        {
+            mask |= 1u << m;
+            continue;
+        }
+        if (i == 0xfffffffeu) continue;
+        uint link = floatBitsToUint(faceGap[nodes + i * 8u + 6u]);
+        uint endNode = (link & 0x80000000u) != 0u ? i + 1u : link;
+        while (i < endNode)
+        {
+            uint b = nodes + i * 8u;
+            uint skip = floatBitsToUint(faceGap[b + 6u]);
+            bool leaf = (skip & 0x80000000u) != 0u;
+            vec3 lo = vec3(faceGap[b], faceGap[b+1u], faceGap[b+2u]);
+            vec3 hi = vec3(faceGap[b+3u], faceGap[b+4u], faceGap[b+5u]);
+            if (any(lessThan(p + extent, lo)) || any(greaterThan(p - extent, hi)))
+                i = leaf ? i + 1u : skip;
+            else if (!leaf)
+                ++i;
+            else
+            {
+                mask |= 1u << m;
+                break;
+            }
+        }
+    }
+    return mask;
+}
 
 void main()
 {
@@ -45,6 +109,14 @@ void main()
         return;
 
     AoSample s = samples[idx];
+    vec3 center = vec3(s.px, s.py, s.pz);
+    aoTraceRoot = commonRoot(center, aoScale + 1.0);
+    aoModelMask = studioBoxOfs == 0u ? 0u : candidateModels(center, aoScale + 1.0);
+    if (aoTraceRoot < 0 && aoTraceRoot != CONTENTS_SOLID && aoModelMask == 0u)
+    {
+        outAlpha[idx] = 0.0;
+        return;
+    }
     float totalWeight = 0.0;
     int numAccepted = 0;
 
@@ -91,7 +163,7 @@ void main()
         int tr = traceLine(s.px, s.py, s.pz, dx, dy, dz, sink1, sink2, sink3, tf);
         anyOverflow |= (tf & TRACE_FLAG_STACK_OVERFLOW);
         bool hit = tr == CONTENTS_SOLID;
-        if (!hit && studioBoxOfs != 0u)
+        if (!hit && aoModelMask != 0u)
         {
             int st = traceStudio(s.px, s.py, s.pz, dx, dy, dz);
             if (st < 0)

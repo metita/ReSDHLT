@@ -27,11 +27,13 @@ Each package contains `resdhlt-gui.exe` and the `tools/` folder (`sdHLCSG.exe`, 
 
 ---
 
-## Final lighting beta (0.27.0-beta.1)
+## Final lighting (1.0.0)
+
+For repeated edits, use -incremental -facecache with fixed sampling and single-style Vulkan gathering. RAD can reuse filtered faces and patch lighting across gamma, scale and bounce changes. Publicar and Cine enable this cache automatically.
 
 The RAD panel adds opt-in direct sample caching (-lightcache), adaptive PCF (-adaptshadows), resident Vulkan multi-bounce lighting (-gpubounces) and early stopping (-converge). These four controls are off by default.
 
-The **Publicar** preset uses PCF 2, AO level 3, model shadows, 12 bounces and incremental caching. **Cine** raises these settings to PCF 4, AO level 5 and 16 bounces. Existing saved projects keep their own settings. See [the beta notes](docs/FINAL_LIGHTING.md) for the cache rules, test commands and compatibility switches.
+The **Publicar** preset uses PCF 2, AO level 3, model shadows, 12 bounces and incremental caching. **Cine** raises these settings to PCF 4, AO level 5 and 16 bounces. Existing saved projects keep their own settings. See [the lighting guide](docs/FINAL_LIGHTING.md) for the cache rules, test commands and compatibility switches.
 
 ## Performance
 

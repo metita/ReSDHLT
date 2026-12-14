@@ -257,6 +257,7 @@ pub struct Options {
     pub nostudiolightspot: bool,
     pub profile: bool,
     pub incremental: bool,
+    pub face_cache: bool,
     // All four accelerators require explicit consent even on final presets.
     pub light_cache: bool,
     pub adaptive_shadows: bool,
@@ -364,6 +365,7 @@ impl Default for Options {
             nostudiolightspot: false,
             profile: false,
             incremental: false,
+            face_cache: false,
             light_cache: false,
             adaptive_shadows: false,
             gpu_bounces: false,
@@ -478,6 +480,7 @@ impl Preset {
                 o.gridsubdivide = true;
                 o.ao = AoMode::All;
                 o.incremental = true;
+                o.face_cache = true;
                 o.ao_level = 3;
                 o.pcf = 2;
                 if self == Preset::Cinematic {
@@ -994,8 +997,13 @@ impl Options {
         if self.incremental {
             a.push("-incremental".to_string());
         }
-        if self.light_cache && self.can_cache_lights() {
-            a.push("-lightcache".to_string());
+        if self.can_cache_lights() {
+            if self.face_cache {
+                a.push("-facecache".to_string());
+            }
+            if self.light_cache {
+                a.push("-lightcache".to_string());
+            }
         }
         if self.adaptive_shadows && self.can_adapt_shadows() {
             a.push("-adaptshadows".to_string());
@@ -1267,8 +1275,10 @@ impl Options {
 mod final_quality_tests {
     use super::*;
     #[test]
-    fn accelerators_are_opt_in_for_legacy_projects_and_presets() {
+    fn legacy_projects_keep_cache_settings_and_only_final_presets_enable_face_cache() {
         let mut options: Options = serde_json::from_str(r#"{"incremental":true}"#).unwrap();
+        assert!(!options.face_cache);
+        assert!(!options.rad_args().iter().any(|v| v == "-facecache"));
         let flags = ["-lightcache", "-adaptshadows", "-gpubounces", "-converge"];
         assert!(options
             .rad_args()
@@ -1280,11 +1290,16 @@ mod final_quality_tests {
             Preset::Release,
             Preset::Cinematic,
         ] {
+            options.face_cache = true;
             options.light_cache = true;
             options.adaptive_shadows = true;
             options.gpu_bounces = true;
             options.early_convergence = true;
             preset.apply(&mut options);
+            assert_eq!(
+                options.face_cache,
+                matches!(preset, Preset::Release | Preset::Cinematic)
+            );
             assert!(options
                 .rad_args()
                 .iter()
@@ -1296,6 +1311,7 @@ mod final_quality_tests {
     fn accelerators_round_trip_and_follow_their_dependencies() {
         let opts = Options {
             incremental: true,
+            face_cache: true,
             light_cache: true,
             adaptive_shadows: true,
             pcf: 2,
@@ -1307,7 +1323,7 @@ mod final_quality_tests {
             serde_json::from_str(&serde_json::to_string(&opts).unwrap()).unwrap();
         assert_eq!(saved, opts);
         let has = |o: &Options, flag: &str| o.rad_args().iter().any(|a| a == flag);
-        for flag in ["-lightcache", "-adaptshadows", "-gpubounces"] {
+        for flag in ["-facecache", "-lightcache", "-adaptshadows", "-gpubounces"] {
             assert!(has(&saved, flag));
         }
         assert!(saved
@@ -1315,18 +1331,22 @@ mod final_quality_tests {
             .windows(2)
             .any(|w| w == ["-converge", "0.01"]));
         saved.incremental = false;
+        assert!(!has(&saved, "-facecache"));
         assert!(!has(&saved, "-lightcache"));
         saved.incremental = true;
         saved.gpu_gather = false;
+        assert!(!has(&saved, "-facecache"));
         assert!(!has(&saved, "-lightcache"));
         saved.gpu_gather = true;
         saved.ao = AoMode::Direct;
+        assert!(!has(&saved, "-facecache"));
         assert!(!has(&saved, "-lightcache"));
         saved.ao = AoMode::All;
         saved.gpu_transfers = false;
         assert!(!has(&saved, "-gpubounces"));
         saved.gpu_transfers = true;
         saved.gpu = false;
+        assert!(!has(&saved, "-facecache"));
         assert!(!has(&saved, "-lightcache") && !has(&saved, "-gpubounces"));
         assert!(has(&saved, "-adaptshadows") && has(&saved, "-converge"));
         saved.gpu = true;
@@ -1354,6 +1374,7 @@ mod final_quality_tests {
                 "-gpuauto",
                 "-aoall",
                 "-incremental",
+                "-facecache",
                 "-extra",
                 "-studioshadowall",
             ] {
