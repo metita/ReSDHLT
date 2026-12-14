@@ -1,5 +1,11 @@
 # Final lighting 1.0.0
 
+## Finding studio models
+
+When no explicit `-moddir` or game directory is set, the GUI checks the original map directory and its parent for referenced model files. It checks each directory itself and its `cstrike`, `cstrike_downloads`, `cstrike_addon`, `valve` and `assets` subdirectories. The root with the most matching model paths wins. A separate output directory does not affect this lookup.
+
+For example, a map at `project/fuente/example.map` can use `project/cstrike/models/props.mdl`. Check the RAD command preview for `-moddir` and the build log for the opaque studio model count. Missing files can still produce a successful BSP without the expected shadows.
+
 ## Filtered faces
 
 Use -facecache -incremental for fixed sampling on single-style Vulkan gather with global AO or AO disabled. Release and Cinema enable this for new presets. A saved project keeps its own settings. If automatic selection chooses CPU the face cache is inactive.

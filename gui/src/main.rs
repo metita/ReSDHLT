@@ -86,6 +86,7 @@ struct Checks {
     plan_key: String,
     plan_errors: Vec<String>,
     checked_at: Option<Instant>,
+    preview: Option<(Options, Option<PathBuf>, String)>,
     /// The tools folder in use is not the one shipped beside this executable,
     /// and the shipped one is newer. Updating the app does not touch a folder
     /// the user pointed somewhere else, so the compile would silently keep
@@ -1292,6 +1293,7 @@ impl App {
         }
         if periodic {
             self.checks.checked_at = Some(Instant::now());
+            self.checks.preview = None;
         }
     }
 
@@ -2762,8 +2764,21 @@ impl App {
                 ui.checkbox(&mut self.show_command, tr("Mostrar"));
                 if self.show_command {
                     ui.add_space(4.0);
-                    let mut text =
-                        CompilePlan::preview(&self.opts, self.lib.game.mod_dir().as_deref());
+                    // Preview can read entity references from the source map.
+                    // Avoid scanning it on every frame while the panel is open.
+                    let game = self.lib.game.mod_dir();
+                    let mut text = if let Some((_, _, cached)) = self
+                        .checks
+                        .preview
+                        .as_ref()
+                        .filter(|(o, g, _)| o == &self.opts && g == &game)
+                    {
+                        cached.clone()
+                    } else {
+                        let preview = CompilePlan::preview(&self.opts, game.as_deref());
+                        self.checks.preview = Some((self.opts.clone(), game, preview.clone()));
+                        preview
+                    };
                     if text.is_empty() {
                         text = tr("(ninguna etapa seleccionada)").to_string();
                     }
@@ -3550,7 +3565,7 @@ impl App {
                  QUÉ CAMBIA: árboles, cajas y estatuas oscurecen el piso y las paredes \
                  como un sólido. Quedan afuera los modelos transparentes o aditivos \
                  (rendermode), y uno puntual se excluye con zhlt_studioshadow 0.\n\n\
-                 Los .mdl se buscan en la carpeta del juego, un nivel arriba de maps\\. \
+                 Sin -moddir ni carpeta de juego, se buscan los .mdl junto al mapa fuente y en carpetas del proyecto como cstrike/models. \
                  Trazar las mallas es caro: con muchos modelos, el compilado tarda más.",
                 ),
                 None,

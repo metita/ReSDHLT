@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -187,8 +187,9 @@ struct PlannedCommand {
 #[derive(Debug, Clone)]
 pub struct CompilePlan {
     opts: Options,
-    /// The game's mod folder, where RAD reads the .mdl files from.
+    /// Frozen for the job even when the workspace is relocated.
     mod_dir: Option<PathBuf>,
+    local_models: bool,
     commands: Vec<PlannedCommand>,
 }
 
@@ -239,6 +240,103 @@ fn predicted_map(opts: &Options) -> PathBuf {
         .unwrap_or(source)
 }
 
+/// Match real entity references before overriding RAD's Steam lookup. Search
+/// beside the *source*, never beside the generated workspace copy. This
+/// handles both <mod>/maps and project/{fuente,cstrike/models} layouts.
+fn local_model_dir(source: &Path) -> Option<PathBuf> {
+    let source = std::path::absolute(source).ok()?;
+    let mut roots = Vec::new();
+    for base in source.parent()?.ancestors().take(2) {
+        for folder in [
+            "",
+            "cstrike",
+            "cstrike_downloads",
+            "cstrike_addon",
+            "valve",
+            "assets",
+        ] {
+            let dir = if folder.is_empty() {
+                base.to_owned()
+            } else {
+                base.join(folder)
+            };
+            if dir.join("models").is_dir() {
+                roots.push(dir);
+            }
+        }
+    }
+    if roots.is_empty() {
+        return None;
+    }
+
+    let mut reader = BufReader::new(File::open(source).ok()?);
+    let mut line = Vec::new();
+    let mut models = HashSet::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line).ok()? == 0 {
+            break;
+        }
+        let text = String::from_utf8_lossy(&line);
+        let mut parts = text.trim_start().split('"');
+        if parts.next() != Some("")
+            || !parts
+                .next()
+                .is_some_and(|key| key.eq_ignore_ascii_case("model"))
+            || !parts.next().is_some_and(|gap| gap.trim().is_empty())
+        {
+            continue;
+        }
+        let Some(name) = parts.next() else { continue };
+        let relative = PathBuf::from(name.replace('\\', "/"));
+        if relative
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("mdl"))
+            && relative
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)))
+        {
+            models.insert(relative);
+        }
+    }
+    // Prefer the nearest root on ties. A directory with unrelated models
+    // must not displace the engine's own search paths.
+    let mut best = None;
+    let mut matched = 0;
+    for dir in roots {
+        let count = models
+            .iter()
+            .filter(|name| dir.join(name).is_file())
+            .count();
+        if count > matched {
+            matched = count;
+            best = Some(dir);
+        }
+        if count == models.len() {
+            break;
+        }
+    }
+    best
+}
+
+fn rad_model_dir(opts: &Options, game: Option<&Path>) -> (Option<PathBuf>, bool) {
+    if !opts.run_rad
+        || opts
+            .rad_args()
+            .iter()
+            .any(|arg| arg.eq_ignore_ascii_case("-moddir"))
+    {
+        return (None, false);
+    }
+    // GamePrefs has already checked that the selected game folder exists.
+    if let Some(dir) = game {
+        return (Some(dir.to_owned()), false);
+    }
+    let local = local_model_dir(Path::new(opts.map_path.trim()));
+    let detected = local.is_some();
+    (local, detected)
+}
+
 fn commands_for(opts: &Options, map: &Path, mod_dir: Option<&Path>) -> Vec<PlannedCommand> {
     let base = map.with_extension("");
     let work_dir = map.parent().map(Path::to_path_buf);
@@ -255,7 +353,6 @@ fn commands_for(opts: &Options, map: &Path, mod_dir: Option<&Path>) -> Vec<Plann
                 Stage::Vis => opts.vis_args(),
                 Stage::Rad => {
                     let mut args = opts.rad_args();
-                    // First, so a -moddir among the extra parameters wins.
                     if let Some(dir) = mod_dir {
                         args.splice(0..0, ["-moddir".to_string(), dir.display().to_string()]);
                     }
@@ -387,10 +484,12 @@ impl CompilePlan {
             return Err(errors);
         }
         let map = predicted_map(&opts);
+        let (mod_dir, local_models) = rad_model_dir(&opts, mod_dir.as_deref());
         let commands = commands_for(&opts, &map, mod_dir.as_deref());
         Ok(Self {
             opts,
             mod_dir,
+            local_models,
             commands,
         })
     }
@@ -402,7 +501,8 @@ impl CompilePlan {
         let mut normalized = opts.clone();
         normalized.normalize_paths();
         let map = predicted_map(&normalized);
-        let commands = commands_for(&normalized, &map, mod_dir);
+        let (mod_dir, _) = rad_model_dir(&normalized, mod_dir);
+        let commands = commands_for(&normalized, &map, mod_dir.as_deref());
         let mut out = String::new();
         for command in commands {
             out.push_str(&command.display());
@@ -1161,6 +1261,17 @@ pub fn start(plan: CompilePlan) -> Job {
                 }
             }
 
+            if stage == Stage::Rad && plan.local_models {
+                if let Some(dir) = &plan.mod_dir {
+                    let _ = tx.send(Msg::Line(
+                        LineKind::Normal,
+                        tf!(
+                            "RAD usará los modelos del proyecto en {path}.",
+                            path = dir.display()
+                        ),
+                    ));
+                }
+            }
             let _ = tx.send(Msg::StageStart(stage));
             let _ = tx.send(Msg::Line(
                 LineKind::Command,
@@ -1393,6 +1504,52 @@ mod tests {
         assert!(moddir < rad.find("-lights").unwrap(), "{rad}");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rad_discovers_models_relative_to_source_and_respects_overrides() {
+        let root =
+            std::env::temp_dir().join(format!("resdhlt local models {}", std::process::id()));
+        let source = root.join("fuente").join("map.map");
+        let local = root.join("cstrike");
+        let model = local.join("models/test/props.mdl");
+        let tools = root.join("tools");
+        for dir in [source.parent().unwrap(), model.parent().unwrap(), &tools] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        for stage in STAGES {
+            std::fs::write(tools.join(format!("{}.exe", stage.exe())), "").unwrap();
+        }
+        std::fs::write(&model, "").unwrap();
+        std::fs::write(&source, b"{\n\"model\" \"models/test/props.mdl\"\n}\n").unwrap();
+        let mut opts = Options::default();
+        opts.map_path = source.display().to_string();
+        opts.output_dir = root.join("output").display().to_string();
+        opts.tools_dir = tools.display().to_string();
+        let plan = CompilePlan::new(opts.clone(), None).unwrap();
+        assert!(plan.local_models);
+        assert_eq!(plan.mod_dir.as_deref(), Some(local.as_path()));
+        let preview = CompilePlan::preview(&opts, None);
+        assert_eq!(
+            preview.lines().last().unwrap(),
+            plan.commands.last().unwrap().display()
+        );
+        assert_eq!(preview.matches("-moddir").count(), 1);
+
+        let game = root.join("game");
+        std::fs::create_dir_all(&game).unwrap();
+        assert_eq!(
+            rad_model_dir(&opts, Some(&game)),
+            (Some(game.clone()), false)
+        );
+        opts.rad_extra = r#"-MODDIR "my own folder""#.into();
+        let explicit = CompilePlan::preview(&opts, Some(&game));
+        assert_eq!(explicit.to_ascii_lowercase().matches("-moddir").count(), 1);
+        assert!(explicit.contains(r#"-MODDIR "my own folder""#));
+
+        std::fs::write(&source,b"\"model\" \"models/test/missing.mdl\"\n\"model\" \"../cstrike/models/test/props.mdl\"\n").unwrap();
+        assert!(local_model_dir(&source).is_none());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
