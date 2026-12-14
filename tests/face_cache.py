@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check Vulkan face cache reuse and recovery against fresh RAD solves."""
 import argparse
+import os
 from pathlib import Path
 import re
 import struct
@@ -51,10 +52,21 @@ def check(directory, tools):
         return lighting(cached)
 
     first = compare("cold", original, "none")
+    # One point light and one sky. Only the lamp may consume a dependency
+    # slot, so every nonempty mask in this model-free room must be bit zero.
+    face_bytes = struct.unpack_from("<II", original, 4 + 7 * 8)[1]
+    assert face_bytes and face_bytes % 20 == 0
+    masks = struct.unpack_from(f"<{face_bytes // 20}Q", cache.read_bytes(), 16 + 8)
+    assert set(masks) == {0, 1}, set(masks)
+    # A full hit must not repack or replace the validated payload. Pin the
+    # timestamp to avoid depending on filesystem clock resolution.
+    os.utime(cache, (1_600_000_000, 1_600_000_000))
+    stamp = cache.stat().st_mtime_ns
     assert compare("unchanged", original, "all") == first
     assert compare("gamma", original, "all", "-gamma", "0.8") != first
     compare("rebounds", original, "all", "-bounce", "5")
     compare("exposure", original, "all", "-scale", "1.2")
+    assert cache.stat().st_mtime_ns == stamp, "full cache hit rewrote the face cache"
     lamp = original.replace(b"255 80 140 300", b"255 80 140 150")
     assert lamp != original
     changed = compare("lamp intensity", lamp, "partial")
@@ -69,6 +81,32 @@ def check(directory, tools):
     blurred = compare("blur change", lamp, "none", "-blur", "2.0")
     assert blurred != changed
     assert compare("same blur", lamp, "all", "-blur", "2.0") == blurred
+
+    # The first and 65th lamps share a bit. Keep both endpoints in the
+    # same leaf and change one of them. A collision may cost extra work
+    # but must never allow stale lighting through.
+    source = directory / "room.map"
+    room = source.read_text(encoding="ascii")
+    extra = ['{', '"classname" "light"', '"origin" "90 30 82"', '"_light" "5 6 7 12"', '}']
+    source.write_text(room + "\n".join(extra * 64) + "\n", encoding="ascii")
+    run("sdHLCSG", "-wadinclude", "room.wad")
+    run("sdHLBSP")
+    run("sdHLVIS", "-full")
+    many = bsp.read_bytes()
+    assert many.count(b"5 6 7 12") == 64
+    before = compare("65 lamps", many, "none")
+    edited = many.replace(b"255 80 140 300", b"255 80 140 150")
+    assert compare("shared bit", edited, "partial") != before
+
+    # No independently editable lights means the cache header contains
+    # zero per-lamp hashes. Exercise that layout with sky alone.
+    source.write_text(re.sub(r'\{\n"classname" "light"[^}]+\}\n', '', room), encoding="ascii")
+    run("sdHLCSG", "-wadinclude", "room.wad")
+    run("sdHLBSP")
+    run("sdHLVIS", "-full")
+    sky = bsp.read_bytes()
+    assert b"255 80 140 300" not in sky
+    assert compare("sky only", sky, "none") == compare("sky repeat", sky, "all")
 
 
 if __name__ == "__main__":

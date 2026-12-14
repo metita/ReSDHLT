@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Give direct point and spot lights consecutive cache slots so texture lights no longer cause unnecessary invalidations. Keep validated face caches on unchanged hits. Older face and direct caches rebuild once.
+- Specialize single-style Vulkan gathering for batches that leave diffuse sky lighting to the CPU. Preserve solar, studio and PCF samples. Reuse more exact duplicate samples with bounded hash probes.
 - Add Smart, Maximum and Background resource modes independently of the map quality preset. Smart is the GUI default. Existing low-priority profiles migrate to Background.
 - Add below-normal CPU scheduling to the four compilation stages. On Windows, request lower graphics priority for RAD and adjust direct lighting and ambient occlusion batches. Limit scratch allocation when Vulkan reports a small remaining local memory budget.
 - Allow GPU lighting to pause and resume at batch boundaries. Report direct-light batch latency and add scheduling, pause, disconnect and BSP parity tests.

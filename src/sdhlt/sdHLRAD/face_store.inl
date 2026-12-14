@@ -72,6 +72,9 @@
         if (!hits || !RadUnpackFaces (data.data () + prefix, data.data () + data.size (), reuse))
             return 0;
         g_data->cached.swap (reuse);
+        // A validated, unchanged full hit already stores this exact payload.
+        // Keep publishing if any lamp changed, even if it reached no faces.
+        if (hits == g_numfaces && !dirty) face_path.clear ();
         Log ("Face cache: %d/%d faces reused\n", hits, g_numfaces);
         return hits;
     }

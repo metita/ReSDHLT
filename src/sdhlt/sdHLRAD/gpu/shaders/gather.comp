@@ -130,6 +130,11 @@ layout(push_constant) uniform Params
 // Constant across the pipeline, so the driver can discard PCF entirely
 // when disabled. The first six floats of each record are texlightgap axes.
 layout(constant_id = 0) const int pcf = 1;
+#ifdef SINGLE_STYLE
+// Soft-sky diffuse lighting is applied to patches on the CPU. For batches
+// proven to contain only step 0, remove its private arrays and trace loops.
+layout(constant_id = 1) const int skipDiffuse = 0;
+#endif
 const int faceStride = (pcf > 1) ? 18 : 6;
 
 vec3 faceAxis(int offset)
@@ -397,7 +402,11 @@ void main()
                     }
                 }
                 // sky diffuse
-                if (item.step == skyStepMatch && indirectSun > 0.0
+                if (
+#ifdef SINGLE_STYLE
+                    skipDiffuse == 0 &&
+#endif
+                    item.step == skyStepMatch && indirectSun > 0.0
                     && !(abs(L.dix) <= EQUAL_EPSILON && abs(L.diy) <= EQUAL_EPSILON
                          && abs(L.diz) <= EQUAL_EPSILON
                          && abs(L.di2x) <= EQUAL_EPSILON && abs(L.di2y) <= EQUAL_EPSILON
@@ -557,12 +566,12 @@ void main()
             if (item.step != L.topatch)
                 continue;
             // A direct light can brighten from zero or cross the light
-            // cutoff on the next bake. Hash its flat index modulo 64, so
+            // cutoff on the next bake. Hash its dense index modulo 64, so
             // collisions only cause extra invalidations, never missed rays.
             if (L.ix == 0.0 && L.iy == 0.0 && L.iz == 0.0)
             {
-                if (L.type != EMIT_SURFACE)
-                    lightMask[(li >> 5) & 1] |= 1u << uint(li & 31);
+                if (L.pad0 >= 0)
+                    lightMask[(L.pad0 >> 5) & 1] |= 1u << uint(L.pad0 & 31);
                 continue;
             }
 
@@ -686,8 +695,8 @@ void main()
             // below one thousandth of a lightmap step, the ray is not
             if (max(max(addX, addY), addZ) < uintBitsToFloat(lightSkipBits))
             {
-                if (L.type != EMIT_SURFACE)
-                    lightMask[(li >> 5) & 1] |= 1u << uint(li & 31);
+                if (L.pad0 >= 0)
+                    lightMask[(L.pad0 >> 5) & 1] |= 1u << uint(L.pad0 & 31);
                 continue;
             }
 
@@ -730,8 +739,8 @@ void main()
                     continue;
             }
 
-            if (L.type != EMIT_SURFACE)
-                lightMask[(li >> 5) & 1] |= 1u << uint(li & 31);
+            if (L.pad0 >= 0)
+                lightMask[(L.pad0 >> 5) & 1] |= 1u << uint(L.pad0 & 31);
 #ifdef SINGLE_STYLE
             adds0X += addX;
             adds0Y += addY;

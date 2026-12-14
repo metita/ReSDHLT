@@ -11,7 +11,8 @@ class DirectCache
     static_assert (sizeof (Sample) == 24, "direct cache sample layout");
     FILE *input = nullptr, *output = nullptr;
     std::string path, tmp;
-    uint64_t scene = UINT64_C(0x5241444c43000001);
+    // Schema 2 uses dense lamp indices in both direct and filtered caches.
+    uint64_t scene = UINT64_C(0x5241444c43000002);
     uint64_t changed = 0;
     size_t reused = 0, total = 0;
     bool writable = false;
@@ -65,14 +66,16 @@ class DirectCache
         // Any edit except point/spot energy invalidates the whole scene.
         // The adaptive shadow budget can couple lights, so include energy
         // in the scene key for that opt-in path as well.
-        energy.assign (s.lights.size (), 0);
+        energy.clear ();
         for (size_t i = 0; i < s.lights.size (); ++i)
         {
             auto light = s.lights[i];
             const directlight_t &cpu = *g_flatlights[i];
-            if (!g_adaptive_shadows && !cpu.topatch && (light.type == emit_point || light.type == emit_spotlight))
+            if (light.pad0 >= 0)
             {
-                add (energy[i], cpu.intensity);
+                // MarshalScene numbers these lights in traversal order.
+                energy.push_back (0);
+                add (energy.back (), cpu.intensity);
                 memset (light.intensity, 0, sizeof light.intensity);
             }
             else add (scene, cpu.intensity);
@@ -88,7 +91,7 @@ class DirectCache
             uint64_t prev[2];
             std::vector<uint64_t> old (energy.size ());
             if (fread (prev, sizeof prev, 1, input) != 1 || prev[0] != scene ||
-                fread (old.data (), 1, bytes, input) != bytes || hash (scene, old.data (), bytes) != prev[1])
+                (bytes && fread (old.data (), 1, bytes, input) != bytes) || hash (scene, old.data (), bytes) != prev[1])
                 invalidate ();
             else
                 for (size_t i = 0; i < old.size (); ++i)
@@ -102,7 +105,7 @@ class DirectCache
         tmp = path + "." + std::to_string (pid) + ".tmp";
         output = fopen (tmp.c_str (), "wbx");
         writable = output && fwrite (header, sizeof header, 1, output) == 1 &&
-            fwrite (energy.data (), 1, bytes, output) == bytes;
+            (!bytes || fwrite (energy.data (), 1, bytes, output) == bytes);
     }
 
     bool restore (gpu_chunk &c)

@@ -144,6 +144,7 @@ namespace rad
                 bool has_float64 = false;
                 int gather_f32_depth = 0;   // stack depth the cached kernel was built for
                 bool gather_f32_single_style = false;
+                bool gather_f32_skip_diffuse = false;
                 int gather_pcf = 1;
                 int gather_f32_pcf = 1;
                 int gather_f32_fallback_pcf = 1;
@@ -728,7 +729,7 @@ namespace rad
                                          uint32_t push_size, const char *what,
                                          VkDescriptorSetLayout &set_layout,
                                          VkPipelineLayout &pipeline_layout, VkPipeline &pipeline,
-                                         int32_t pcf = 0)
+                                         int32_t pcf = 0, bool skip_diffuse = false)
             {
                 std::vector<VkDescriptorSetLayoutBinding> binding_desc(bindings);
                 for (uint32_t i = 0; i < bindings; i++)
@@ -778,8 +779,14 @@ namespace rad
                 cpci.stage.module = module;
                 cpci.stage.pName = "main";
                 // Specialize away all tap loops in the default gather path.
-                const VkSpecializationMapEntry entry = {0, 0, sizeof(pcf)};
-                const VkSpecializationInfo spec = {1, &entry, sizeof(pcf), &pcf};
+                // ID 1 exists only in the single-style shader. The default
+                // specialization leaves all diffuse sky calculations intact.
+                const int32_t values[] = {pcf, skip_diffuse ? 1 : 0};
+                const VkSpecializationMapEntry entries[] = {
+                    {0, 0, sizeof(int32_t)}, {1, sizeof(int32_t), sizeof(int32_t)}
+                };
+                const uint32_t n = skip_diffuse ? 2u : 1u;
+                const VkSpecializationInfo spec = {n, entries, n * sizeof(int32_t), values};
                 if (pcf > 0)
                     cpci.stage.pSpecializationInfo = &spec;
                 cpci.layout = pipeline_layout;
@@ -830,7 +837,8 @@ namespace rad
                 return nullptr;
             }
 
-            bool ensure_gather_pipeline_locked(bool float_normalize, int tree_depth, bool single_style, int32_t pcf)
+            bool ensure_gather_pipeline_locked(bool float_normalize, int tree_depth, bool single_style,
+                                               int32_t pcf, bool skip_diffuse)
             {
                 if (float_normalize)
                 {
@@ -848,17 +856,20 @@ namespace rad
                             + " exceeds the deepest kernel variant (192)";
                         return false;
                     }
-                    if (!g.gather_f32_pipeline || g.gather_f32_depth != v->depth || g.gather_f32_single_style != use_s1 || g.gather_f32_pcf != pcf)
+                    if (!g.gather_f32_pipeline || g.gather_f32_depth != v->depth ||
+                        g.gather_f32_single_style != use_s1 || g.gather_f32_pcf != pcf ||
+                        g.gather_f32_skip_diffuse != skip_diffuse)
                     {
                         g.gather_f32_pipeline = VK_NULL_HANDLE;
                         g.gather_f32_depth = v->depth;
                         g.gather_f32_single_style = use_s1;
+                        g.gather_f32_skip_diffuse = skip_diffuse;
                         g.gather_f32_pcf = pcf;
                         if (!ensure_descriptor_pool_locked()
                             || !create_compute_pipeline(v->spirv, v->size,
                                                         11, 32, v->name, g.gather_f32_set_layout,
                                                         g.gather_f32_pipeline_layout,
-                                                        g.gather_f32_pipeline, pcf))
+                                                        g.gather_f32_pipeline, pcf, skip_diffuse))
                             return false;
                     }
                     if (tree_depth > 32)
@@ -1278,6 +1289,7 @@ namespace rad
             struct gather_session
             {
                 bool active = false;
+                bool skip_diffuse = false;
                 VkDescriptorPool pool = VK_NULL_HANDLE; // owned; the shared
                 // pool is reset wholesale by the one shot batches
                 VkDescriptorSet set = VK_NULL_HANDLE;
@@ -1379,13 +1391,9 @@ namespace rad
         bool gather_begin(const gather_scene &scene,
                           const std::vector<uint32_t> &pvs_words,
                           uint32_t pvs_stride_words,
-                          uint32_t max_chunk_items, bool same_scene)
+                          uint32_t max_chunk_items, bool same_scene, bool zero_step_only)
         {
             std::lock_guard<std::mutex> lock(g_mutex);
-            // Only the chunk scheduler opts in, between begin/end on a single
-            // immutable scene. gather_batch waits for its fence before returning.
-            const bool reuse = same_scene && gsess.active && max_chunk_items <= gsess.max_items;
-            if (!reuse) gather_end_locked();
             // float normalization is the default and matches the fp64 validation
             // results the environment variable enables fp64 comparison
             const char *fp64_env = std::getenv("SDHLT_GPU_FP64_NORMALIZE");
@@ -1415,7 +1423,15 @@ namespace rad
                     break;
                 }
             }
-            if (!ensure_device_locked() || !ensure_gather_pipeline_locked(float_normalize, depth, single_style, scene.pcf))
+            // Soft sky uses step 1 for diffuse light. A step-0-only chunk
+            // still needs every direct sun ray, including its PCF taps.
+            const bool skip_diffuse = float_normalize && single_style && zero_step_only && scene.sky_step_match == 1;
+            // Resident sessions also retain their selected pipeline.
+            const bool reuse = same_scene && gsess.active && max_chunk_items <= gsess.max_items &&
+                               gsess.skip_diffuse == skip_diffuse;
+            if (!reuse) gather_end_locked();
+            if (!ensure_device_locked() || !ensure_gather_pipeline_locked(float_normalize, depth, single_style,
+                                                                          scene.pcf, skip_diffuse))
                 return false;
 
             // per pvs row, the ascending list of lit leaf indices the row can
@@ -1486,6 +1502,7 @@ namespace rad
             }
 
             gsess.max_items = max_chunk_items;
+            gsess.skip_diffuse = skip_diffuse;
             gsess.max_near = max_chunk_items * 64u + 4096u;
             gsess.num_lightleafs = scene.studio_box_ofs;
             gsess.sky_lighting_fix = scene.sky_lighting_fix;
@@ -1605,6 +1622,15 @@ namespace rad
                 return false;
             }
 
+            if (gsess.skip_diffuse)
+            {
+                for (size_t i = 0; i < count; ++i)
+                    if (items[i].step != 0)
+                    {
+                        g.error = "gather_batch: unexpected patch in step-zero session";
+                        return false;
+                    }
+            }
             std::memcpy(gsess.item_buf.mapped, items, count * sizeof(work_item_gpu));
             std::memset(gsess.near_buf.mapped, 0, 16); // near pair counter + padding
 

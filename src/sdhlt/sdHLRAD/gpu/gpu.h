@@ -168,10 +168,13 @@ namespace rad
         // results from the fp64 parity version while needing no shaderfloat64
         // hltools_gpu_fp64_normalize=1 selects the fp64 vectornormalize parity
         // variant for debugging (requires shaderfloat64)
+        // Set zero_step_only only after checking every item in this chunk.
+        // Generic callers keep the diffuse sky path for mixed-step batches.
         bool gather_begin(const gather_scene &scene,
                           const std::vector<uint32_t> &pvs_words,
                           uint32_t pvs_stride_words,
-                          uint32_t max_chunk_items, bool same_scene = false);
+                          uint32_t max_chunk_items, bool same_scene = false,
+                          bool zero_step_only = false);
         bool gather_batch(const work_item_gpu *items, size_t count,
                           std::vector<gather_result_gpu> &results,
                           std::vector<near_pair> &near_pairs);

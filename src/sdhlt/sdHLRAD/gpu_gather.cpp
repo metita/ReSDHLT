@@ -248,6 +248,7 @@ namespace
         // then the leaf's list in order. Flatten in exactly that order and the
         // per-sample accumulation order - and so the result - is preserved.
         const int numleafs = 1 + g_dmodels[0].visleafs;
+        int energy_index = 0;
         for (int i = 0; i < numleafs; i++)
         {
             directlight_t *l = RadGpuDirectLights (i);
@@ -281,6 +282,11 @@ namespace
                 out.type = (int)l->type;
                 out.compact_style = g_data->style_to_compact[l->style];
                 out.topatch = l->topatch? 1: 0;
+                // Store a dense dependency index in the unused ABI slot.
+                // Texture emitters, sky and patch-only lights do not consume
+                // bits. Keep the actual light list in its original order.
+                out.pad0 = !g_adaptive_shadows && !l->topatch &&
+                    (l->type == emit_point || l->type == emit_spotlight) ? energy_index++ : -1;
                 out.sun_ofs = (int)(scene.sun_normals.size () / 4);
                 out.sun_count = 0;
                 if (l->type == emit_skylight && l->sunnormals && l->sunnormalweights)
@@ -815,16 +821,28 @@ namespace
                 memcpy (&bits, &item.pos[axis], sizeof bits);
                 key = (key ^ bits) * 2654435761u;
             }
-            uint32_t &slot = slots[(key ^ (key >> 16)) & (capacity - 1)];
-            // A collision can only evict a candidate. Reuse requires bitwise
-            // identity of the entire shader input, including the lighting cone.
-            if (slot != UINT32_MAX && c.item_miptex[slot] == c.item_miptex[k] &&
-                !memcmp (&item, &c.items[slot], sizeof item))
+            // Allow nearby candidates to coexist despite aligned grid coordinates.
+            // Bound both memory and probe time. A miss only repeats work.
+            key ^= key >> 16;
+            key *= 0x7feb352du;
+            key ^= key >> 15;
+            size_t bin = key & (capacity - 1);
+            bool duplicate = false;
+            for (int probe = 0; probe < 8; ++probe)
             {
-                c.direct_copies.emplace_back (k, slot);
-                continue;
+                const uint32_t slot = slots[bin];
+                if (slot == UINT32_MAX) break;
+                if (c.item_miptex[slot] == c.item_miptex[k] &&
+                    !memcmp (&item, &c.items[slot], sizeof item))
+                {
+                    c.direct_copies.emplace_back (k, slot);
+                    duplicate = true;
+                    break;
+                }
+                bin = (bin + 1) & (capacity - 1);
             }
-            slot = k;
+            if (duplicate) continue;
+            slots[bin] = k;
             c.dirty[unique++] = k;
         }
         c.dirty.resize (unique == c.items.size () ? 0 : unique);
@@ -1597,7 +1615,11 @@ bool GpuBuildFacelights ()
             memcpy (&pvs_words[r * stride_words], &c.pvs_rows[r][0], g_data->rowbytes);
         }
         const size_t cap = qmin (c.items.size (), buffer_cap);
-        if (!rad::gpu::gather_begin (scene, pvs_words, stride_words, (uint32_t)cap, true))
+        const bool direct_only = scene.sky_step_match == 1 &&
+            std::all_of (c.items.begin (), c.items.end (), [](const rad::gpu::work_item_gpu &it) {
+                return it.step == 0;
+            });
+        if (!rad::gpu::gather_begin (scene, pvs_words, stride_words, (uint32_t)cap, true, direct_only))
         {
             Warning ("-gpu: %s; using the CPU path", rad::gpu::last_error ().c_str ());
             return false;

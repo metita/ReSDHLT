@@ -34,11 +34,19 @@ The .bsp.facecache file holds filtered positions, direct light, global AO, patch
 
 Direct sample caching, adaptive shadows, GPU multi-bounce and convergence are off by default. The direct cache preserves accumulation order. The other controls can affect the output, so compare in-game before publishing.
 
+### Cache compatibility
+
+The dense lamp numbering changes the cache key. After upgrading, expect one rebuild of the old `.facecache` or `.lightcache` entries. An unchanged full face-cache hit now leaves the validated file in place. This includes edits to gamma, exposure or bounce count. No manual cache deletion is needed.
+
+### Direct light processing
+
+Single-style Vulkan batches with only step-zero work and patch-based diffuse sky lighting can omit the diffuse sky loop in the GPU pipeline. Patch lighting still runs in the normal CPU pass. Direct sunlight, model intersections and PCF sampling are unchanged. A bounded hash probe also finds duplicate work items that previously evicted each other. Reuse requires an exact match of the material and complete shader input.
+
 ## Direct sample cache
 
 Use -lightcache -incremental with Vulkan gathering, fixed sampling and a single compact style. The extra .bsp.lightcache file holds 24 bytes per sample plus keys and checksums. Musicbox used 69.6 MB for this file. Keep the path stable and allow room for a temporary copy.
 
-The gather shader stores a 64-bit dependency mask with the RGB result. An energy change to point/spot light i invalidates samples depending on bit i modulo 64. Collisions can only increase the number of samples retraced. Zero and sub-threshold contributions are marked to handle later increases in intensity. CPU replays depend on every bit. The device evaluates all lights for each dirty sample in original order. Near-emitter indices are remapped before CPU resolution. Keys include the scene, batch sample layout and PVS contents. A missing, stale, truncated or corrupt record triggers recomputation.
+The gather shader stores a 64-bit dependency mask with the RGB result. Direct point and spot lights receive consecutive indices. Sky, patch-only and texture emitters do not consume slots. An energy change to lamp i invalidates samples depending on bit i modulo 64. Collisions can only increase the number of samples retraced. Zero and sub-threshold contributions are marked to handle later increases in intensity. CPU replays depend on every bit. The device evaluates all lights for each dirty sample in original order. Near-emitter indices are remapped before CPU resolution. Keys include the scene, batch sample layout and PVS contents. A missing, stale, truncated or corrupt record triggers recomputation.
 
 Changes to sky and texture light energy invalidate the direct cache. Geometry, model, light pose or style edits can do so too. With adaptive shadows every energy change invalidates direct lighting because lights share the per-receiver budget. The cache does not skip sample placement, patch lighting, filtering or bounces.
 
