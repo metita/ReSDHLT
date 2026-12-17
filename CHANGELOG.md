@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.0] - 2026-12-17
+
+- BSP uses a spatial index for large coplanar face lists, keeping the same
+  merge order and tolerances. On the large test grid BSP took 77% less time
+  and generated identical files.
+- Windows portable and AVX2 packages compare indexed and legacy geometry in
+  the same build before signing. RAD and project presets are unchanged.
+
 ## [2.1.0] - 2026-12-17
 
 - CSG indexes brush bounds per collision hull, testing nearby brushes in the

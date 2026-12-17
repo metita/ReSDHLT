@@ -1,6 +1,6 @@
 [package]
 name = "resdhlt-gui"
-version = "2.1.0"
+version = "2.2.0"
 edition = "2021"
 description = "Map compiler front-end for ReSDHLT"
 license = "GPL-2.0-or-later"
