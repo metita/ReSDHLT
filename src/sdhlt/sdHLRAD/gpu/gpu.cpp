@@ -1517,6 +1517,28 @@ namespace rad
             return true;
         }
 
+        // Keep the exact failing Vulkan call and status. In particular, a
+        // bounded fence timeout is not the same failure as device loss.
+        static bool check_gather_vk(const char *pass, const char *call, VkResult result)
+        {
+            if (result == VK_SUCCESS)
+                return true;
+            const char *name = "unrecognized VkResult";
+            switch (result)
+            {
+            case VK_NOT_READY: name = "VK_NOT_READY"; break;
+            case VK_TIMEOUT: name = "VK_TIMEOUT"; break;
+            case VK_ERROR_OUT_OF_HOST_MEMORY: name = "VK_ERROR_OUT_OF_HOST_MEMORY"; break;
+            case VK_ERROR_OUT_OF_DEVICE_MEMORY: name = "VK_ERROR_OUT_OF_DEVICE_MEMORY"; break;
+            case VK_ERROR_INITIALIZATION_FAILED: name = "VK_ERROR_INITIALIZATION_FAILED"; break;
+            case VK_ERROR_DEVICE_LOST: name = "VK_ERROR_DEVICE_LOST"; break;
+            default: break;
+            }
+            g.error = std::string("gather_batch [") + pass + "]: " + call + " returned " +
+                name + " (" + std::to_string(static_cast<int>(result)) + ")";
+            return false;
+        }
+
         bool gather_batch(const work_item_gpu *items, size_t count,
                           std::vector<gather_result_gpu> &results,
                           std::vector<near_pair> &near_pairs)
@@ -1563,10 +1585,14 @@ namespace rad
 
             const VkDeviceSize results_size = (VkDeviceSize)count * sizeof(gather_result_gpu);
 
-            g.fn.ResetCommandPool(g.device, g.command_pool, 0);
+            if (!check_gather_vk("primary", "vkResetCommandPool",
+                                 g.fn.ResetCommandPool(g.device, g.command_pool, 0)))
+                return false;
             VkCommandBufferBeginInfo cbbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
             cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-            g.fn.BeginCommandBuffer(g.command_buffer, &cbbi);
+            if (!check_gather_vk("primary", "vkBeginCommandBuffer",
+                                 g.fn.BeginCommandBuffer(g.command_buffer, &cbbi)))
+                return false;
             g.fn.CmdBindPipeline(g.command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, gsess.pipeline);
             g.fn.CmdBindDescriptorSets(g.command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
                                        gsess.pipeline_layout, 0, 1, &gsess.set, 0, nullptr);
@@ -1588,22 +1614,20 @@ namespace rad
             g.fn.CmdPipelineBarrier(g.command_buffer,
                                     VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                     VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &to_host, 0, nullptr, 0, nullptr);
-            g.fn.EndCommandBuffer(g.command_buffer);
+            if (!check_gather_vk("primary", "vkEndCommandBuffer",
+                                 g.fn.EndCommandBuffer(g.command_buffer)))
+                return false;
 
-            g.fn.ResetFences(g.device, 1, &g.fence);
             VkSubmitInfo submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
             submit.commandBufferCount = 1;
             submit.pCommandBuffers = &g.command_buffer;
-            if (g.fn.QueueSubmit(g.queue, 1, &submit, g.fence) != VK_SUCCESS)
-            {
-                g.error = "gather_batch: vkQueueSubmit failed";
+            if (!check_gather_vk("primary", "vkResetFences",
+                                 g.fn.ResetFences(g.device, 1, &g.fence))
+                || !check_gather_vk("primary", "vkQueueSubmit",
+                                    g.fn.QueueSubmit(g.queue, 1, &submit, g.fence))
+                || !check_gather_vk("primary", "vkWaitForFences",
+                                    g.fn.WaitForFences(g.device, 1, &g.fence, VK_TRUE, GPU_FENCE_TIMEOUT_NS)))
                 return false;
-            }
-            if (g.fn.WaitForFences(g.device, 1, &g.fence, VK_TRUE, GPU_FENCE_TIMEOUT_NS) != VK_SUCCESS)
-            {
-                g.error = "gather_batch: vkWaitForFences failed (device lost?)";
-                return false;
-            }
 
             const uint32_t near_count = *(const uint32_t *)gsess.near_buf.mapped;
             if (near_count > gsess.max_near)
@@ -1641,8 +1665,11 @@ namespace rad
                     push.num_items = (uint32_t)retry_items.size();
                     const VkDeviceSize retry_res_size = (VkDeviceSize)retry_items.size() * sizeof(gather_result_gpu);
 
-                    g.fn.ResetCommandPool(g.device, g.command_pool, 0);
-                    g.fn.BeginCommandBuffer(g.command_buffer, &cbbi);
+                    if (!check_gather_vk("fallback shader", "vkResetCommandPool",
+                                         g.fn.ResetCommandPool(g.device, g.command_pool, 0))
+                        || !check_gather_vk("fallback shader", "vkBeginCommandBuffer",
+                                            g.fn.BeginCommandBuffer(g.command_buffer, &cbbi)))
+                        return false;
                     g.fn.CmdBindPipeline(g.command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, gsess.fallback_pipeline);
                     g.fn.CmdBindDescriptorSets(g.command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
                                                gsess.pipeline_layout, 0, 1, &gsess.set, 0, nullptr);
@@ -1657,15 +1684,15 @@ namespace rad
                     g.fn.CmdPipelineBarrier(g.command_buffer,
                                             VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                             VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &to_host, 0, nullptr, 0, nullptr);
-                    g.fn.EndCommandBuffer(g.command_buffer);
-
-                    g.fn.ResetFences(g.device, 1, &g.fence);
-                    if (g.fn.QueueSubmit(g.queue, 1, &submit, g.fence) != VK_SUCCESS
-                        || g.fn.WaitForFences(g.device, 1, &g.fence, VK_TRUE, GPU_FENCE_TIMEOUT_NS) != VK_SUCCESS)
-                    {
-                        g.error = "gather_batch: fallback dispatch failed";
+                    if (!check_gather_vk("fallback shader", "vkEndCommandBuffer",
+                                         g.fn.EndCommandBuffer(g.command_buffer))
+                        || !check_gather_vk("fallback shader", "vkResetFences",
+                                            g.fn.ResetFences(g.device, 1, &g.fence))
+                        || !check_gather_vk("fallback shader", "vkQueueSubmit",
+                                            g.fn.QueueSubmit(g.queue, 1, &submit, g.fence))
+                        || !check_gather_vk("fallback shader", "vkWaitForFences",
+                                            g.fn.WaitForFences(g.device, 1, &g.fence, VK_TRUE, GPU_FENCE_TIMEOUT_NS)))
                         return false;
-                    }
                     const gather_result_gpu *rptr = (const gather_result_gpu *)gsess.readback_buf.mapped;
                     for (size_t k = 0; k < retry_idx.size(); k++)
                     {
