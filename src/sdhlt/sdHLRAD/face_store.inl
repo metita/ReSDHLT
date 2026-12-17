@@ -201,6 +201,11 @@ public:
             Log ("Face cache bypassed: unsupported styles or payload size\n");
             return;
         }
+        if (!RadSpaceForFaceCache(expected + sizeof(uint64_t) * 2))
+        {
+            Log("Face cache: skipped write to reserve space for the BSP\n");
+            return;
+        }
 #ifdef _WIN32
         const auto pid = GetCurrentProcessId ();
 #else

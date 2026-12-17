@@ -34,6 +34,11 @@
 #include <fstream>
 #include <vector>
 #include <iostream>
+#include <cstdint>
+#include <filesystem>
+#ifndef SYSTEM_WIN32
+#include <unistd.h>
+#endif
 
 /*
 
@@ -60,6 +65,10 @@ static byte*    vismap;
 static byte*    vismap_p;
 static byte*    vismap_end;                                // past visfile
 static int      originalvismapsize;
+
+#ifndef ZHLT_NETVIS
+static bool g_incremental_vis = false;
+#endif
 
 byte*           g_uncompressed;                            // [bitbytes*portalleafs]
 
@@ -1335,6 +1344,9 @@ static void     Usage()
     Log("    -full           : Full vis\n");
     Log("    -fast           : Fast vis\n\n");
     Log("    -nofixprt       : Disables optimization of portal file for import to J.A.C.K. map editor\n\n"); //seedee
+#ifndef ZHLT_NETVIS
+    Log("    -incremental   : Reuse exact portal visibility on repeated compilations\n");
+#endif
 #ifdef ZHLT_NETVIS
     Log("    -connect address : Connect to netvis server at address as a client\n");
     Log("    -server          : Run as the netvis server\n");
@@ -1659,6 +1671,121 @@ void FixPrt(const char* portalfile)
 
     return;
 }
+#ifndef ZHLT_NETVIS
+namespace
+{
+constexpr uint64_t vis_hash_seed = UINT64_C(14695981039346656037);
+
+void HashVisBytes(uint64_t& hash, const void* input, size_t size)
+{
+    const auto* p = static_cast<const byte*>(input);
+    while (size--)
+        hash = (hash ^ *p++) * UINT64_C(1099511628211);
+}
+
+bool HashVisFile(uint64_t& hash, const char* path)
+{
+    FILE* file = fopen(path, "rb");
+    if (!file)
+        return false;
+    byte data[32768];
+    size_t size = 0;
+    size_t n;
+    while ((n = fread(data, 1, sizeof data, file)) > 0)
+    {
+        HashVisBytes(hash, data, n);
+        size += n;
+    }
+    const bool ok = !ferror(file);
+    fclose(file);
+    HashVisBytes(hash, &size, sizeof size);
+    return ok;
+}
+
+bool RestoreVis(const std::string& path, uint64_t key)
+{
+    FILE* file = fopen(path.c_str(), "rb");
+    if (!file)
+        return false;
+    uint64_t header[4];
+    bool ok = fread(header, sizeof header, 1, file) == 1 && header[0] == key &&
+        header[1] == static_cast<uint64_t>(g_numleafs) &&
+        header[2] > 0 && header[2] <= MAX_MAP_VISIBILITY;
+    std::vector<int32_t> offsets;
+    std::vector<byte> data;
+    if (ok)
+    {
+        offsets.resize(g_numleafs);
+        data.resize(static_cast<size_t>(header[2]));
+        ok = fread(offsets.data(), sizeof offsets[0], offsets.size(), file) == offsets.size() &&
+            fread(data.data(), 1, data.size(), file) == data.size() && fgetc(file) == EOF && !ferror(file);
+    }
+    fclose(file);
+    if (!ok)
+        return false;
+    uint64_t checksum = vis_hash_seed;
+    HashVisBytes(checksum, offsets.data(), offsets.size() * sizeof offsets[0]);
+    HashVisBytes(checksum, data.data(), data.size());
+    if (checksum != header[3] || std::any_of(offsets.begin(), offsets.end(), [&](int32_t offset) {
+        return offset < -1 || (offset >= 0 && static_cast<size_t>(offset) >= data.size());
+    }))
+        return false;
+    for (int leaf = 0; leaf < g_numleafs; ++leaf)
+        g_dleafs[leaf].visofs = offsets[leaf];
+    memcpy(vismap, data.data(), data.size());
+    vismap_p = vismap + data.size();
+    Log("VIS cache: reused portal visibility (%zu bytes)\n", data.size());
+    return true;
+}
+
+void SaveVisCache(const std::string& path, uint64_t key)
+{
+    if (g_visdatasize <= 0)
+        return;
+    const std::filesystem::path destination(path);
+    const auto dir = destination.has_parent_path() ? destination.parent_path() : std::filesystem::path(".");
+    std::error_code ec;
+    const auto disk = std::filesystem::space(dir, ec);
+    // VIS may be followed by RAD, which still needs space for its BSP and
+    // working files. Treat the cache update as optional.
+    if (ec || disk.available < (UINT64_C(160) << 20) +
+        static_cast<uint64_t>(g_visdatasize) + g_numleafs * sizeof(int32_t) + 32)
+        return;
+#ifdef SYSTEM_WIN32
+    const auto pid = GetCurrentProcessId();
+#else
+    const auto pid = getpid();
+#endif
+    const std::string temp = path + "." + std::to_string(pid) + ".tmp";
+    FILE* file = fopen(temp.c_str(), "wbx");
+    if (!file)
+        return;
+    std::vector<int32_t> offsets(g_numleafs);
+    for (int leaf = 0; leaf < g_numleafs; ++leaf)
+        offsets[leaf] = g_dleafs[leaf].visofs;
+    uint64_t checksum = vis_hash_seed;
+    HashVisBytes(checksum, offsets.data(), offsets.size() * sizeof offsets[0]);
+    HashVisBytes(checksum, g_dvisdata, g_visdatasize);
+    const uint64_t header[] = {key, static_cast<uint64_t>(g_numleafs),
+        static_cast<uint64_t>(g_visdatasize), checksum};
+    bool ok = fwrite(header, sizeof header, 1, file) == 1 &&
+        fwrite(offsets.data(), sizeof offsets[0], offsets.size(), file) == offsets.size() &&
+        fwrite(g_dvisdata, 1, g_visdatasize, file) == static_cast<size_t>(g_visdatasize);
+    ok = (fclose(file) == 0) && ok;
+    if (ok)
+    {
+#ifdef SYSTEM_WIN32
+        ok = MoveFileExA(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+        ok = rename(temp.c_str(), path.c_str()) == 0;
+#endif
+    }
+    if (!ok)
+        std::remove(temp.c_str());
+}
+}
+#endif
+
 // =====================================================================================
 //  main
 // =====================================================================================
@@ -1674,6 +1801,8 @@ int             main(const int argc, char** argv)
     g_Program = "netvis";
 #else
     g_Program = "sdHLVIS";
+    if (const char* incremental = getenv("SDHLT_INCREMENTAL_GEOMETRY"))
+        g_incremental_vis = !strcmp(incremental, "1");
 #endif
 
 	int argcold = argc;
@@ -1796,6 +1925,12 @@ int             main(const int argc, char** argv)
         {
             g_nofixprt = true;
         }
+#ifndef ZHLT_NETVIS
+        else if (!strcasecmp(argv[i], "-incremental"))
+        {
+            g_incremental_vis = true;
+        }
+#endif
         else if (!strcasecmp(argv[i], "-dev"))
         {
             if (i + 1 < argc)	//added "1" .--vluzacn
@@ -2253,10 +2388,29 @@ int             main(const int argc, char** argv)
 #endif
 
     Settings();
-    g_uncompressed = (byte*)calloc(g_portalleafs, g_bitbytes);
-
-    PrepareLeafFlow();
-    CalcVis();
+#ifndef ZHLT_NETVIS
+    const std::string cache_path = std::string(source) + ".viscache";
+    uint64_t cache_key = vis_hash_seed;
+    static constexpr char schema[] = "resdhlt-vis1:" SDHLT_VERSIONSTRING ":" __DATE__;
+    HashVisBytes(cache_key, schema, sizeof schema);
+    for (int i = 1; i < argc; ++i)
+        HashVisBytes(cache_key, argv[i], strlen(argv[i]) + 1);
+    const bool use_cache = g_incremental_vis && !g_maxdistance && !g_verbose &&
+        g_numportals >= 96 && HashVisFile(cache_key, source) && HashVisFile(cache_key, portalfile);
+    const bool cached = use_cache && RestoreVis(cache_path, cache_key);
+    if (cached)
+    {
+        char visdatafile[_MAX_PATH];
+        safe_snprintf(visdatafile, _MAX_PATH, "%s.vdt", g_Mapname);
+        unlink(visdatafile);
+    }
+    else
+#endif
+    {
+        g_uncompressed = (byte*)calloc(g_portalleafs, g_bitbytes);
+        PrepareLeafFlow();
+        CalcVis();
+    }
 
 #ifdef ZHLT_NETVIS
 
@@ -2316,6 +2470,9 @@ int             main(const int argc, char** argv)
     }
 
     WriteBSPFile(source);
+
+    if (use_cache && !cached)
+        SaveVisCache(cache_path, cache_key);
 
     end = I_FloatTime();
     LogTimeElapsed(end - start);

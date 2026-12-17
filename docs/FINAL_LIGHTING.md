@@ -1,10 +1,10 @@
-# Final lighting 1.0.0
+# Final lighting
 
 ## Filtered faces
 
-Use -facecache -incremental for fixed sampling on single-style Vulkan gather with global AO or AO disabled. Release and Cinema enable this for new presets. A saved project keeps its own settings. If automatic selection chooses CPU the face cache is inactive.
+As of 2.5.2, fresh GUI settings and all four presets enable incremental and face caching. Saved projects keep their settings. Command-line defaults are unchanged; add `-incremental -facecache` to opt in. Compatible fixed-sampling scenes with a single static lightstyle can use the face cache when global AO is enabled or AO is off. If Vulkan is unavailable or automatic selection chooses CPU, RAD can use the separate CPU cache. Unsupported scenes calculate lighting normally.
 
-The .bsp.facecache file holds filtered positions, direct light, global AO, patch contributions and dependency masks. It is separate from the optional per-sample -lightcache. Full hits skip sample placement, tracing and filtering. RAD still computes indirect light, interpolation and output encoding. Gamma, exposure and bounce count can change. Point or spot energy edits retrace affected faces and retain global AO. Shared mask bits can increase the work. Adaptive shadows and patch-only lights invalidate the full entry on energy edits. Changes to geometry, blur, sampling, sky, device or model data can also invalidate it. The cache is local, checksummed and disposable. Keep space for a temporary copy. Files over 512 MiB are skipped.
+The CPU cache is stored in `.bsp.cpufacecache` and the Vulkan cache in `.bsp.facecache`. They hold filtered samples, direct light, global AO, patch contributions and dependency masks without sharing results between backends. Both are separate from the optional per-sample Vulkan `-lightcache`. Full hits skip sample placement, tracing and filtering. RAD still computes indirect light, interpolation and output encoding. Gamma, exposure and bounce count can change. Compatible point or spot energy edits retrace affected faces and can retain global AO. Shared mask bits can increase the work. Adaptive shadows or changes to patch light energy can prevent reuse. Changes to geometry, blur, sampling, sky, device or model data can also invalidate it. The cache is local, checksummed and disposable. Keep space for a temporary copy. Files over 512 MiB are skipped.
 
 ## Additional controls
 
@@ -52,7 +52,7 @@ Use -profile for per-batch AO costs. Wall times for GPU dispatch, AO and CPU wor
 - SDHLT_GPU_PCF=0 forces CPU direct gathering when PCF is active.
 - For a CPU-only reference, omit GPU flags and disable the incremental cache.
 
-## Musicbox measurements
+## Historical Vulkan Musicbox measurements
 
 Internal RAD times in seconds on a Ryzen 5 5600G with a GTX 1060 3 GB, AVX2, PCF 2, AO level 3, six shadow models, fixed extra sampling, global AO, 12 bounces and adaptive shadows off. One run per setting under variable load. Earlier compiles used the same options without -facecache.
 

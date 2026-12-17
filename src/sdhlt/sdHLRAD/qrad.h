@@ -564,6 +564,7 @@ extern int      RadCpuFaceCacheBegin();
 extern void     RadCpuFaceCacheEnd();
 extern unsigned long RadCpuCacheProcessId();
 extern bool     RadPublishCpuCacheFile(const char* temporary, const char* destination);
+extern bool     RadSpaceForFaceCache(size_t cache_bytes);
 
 extern void     PrecompLightmapOffsets();
 extern void		ReduceLightmap ();

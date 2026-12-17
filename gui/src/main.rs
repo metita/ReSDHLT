@@ -3574,7 +3574,7 @@ impl App {
                 ui,
                 m,
                 tr("Caché incremental"),
-                tr("Reutiliza las transferencias de luz y la oclusión ambiental compatible de Vulkan entre compilaciones. Guarda archivos junto al mapa. Desactívala para forzar un cálculo limpio."),
+                tr("Reutiliza geometría BSP, visibilidad, transferencias de luz y oclusión compatible entre compilaciones. Guarda cachés descartables junto al mapa. Desactívala para recalcular todo."),
                 None,
                 &mut self.opts.incremental,
             );

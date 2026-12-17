@@ -330,7 +330,10 @@ void RadCpuFaceCacheEnd()
     {
         size_t expected = sizeof(uint64_t) * (2 + cpu_light_energy.size())
             + sizeof(CpuFaceMask) * cpu_face_masks.size();
-        if (expected <= cache_limit && RadFaceCacheFits(expected, cache_limit))
+        const bool cache_fits = expected <= cache_limit && RadFaceCacheFits(expected, cache_limit);
+        if (cache_fits && !RadSpaceForFaceCache(expected))
+            Log("CPU face cache: skipped write to reserve space for the BSP\n");
+        else if (cache_fits)
         {
             const std::string tmp = cpu_cache_path + "." +
                 std::to_string(RadCpuCacheProcessId()) + ".tmp";

@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.6.0] - 2026-12-17
+
+- Reuse exact BSP geometry, portal and extent files, and VIS lump/leaf offsets
+  in all four GUI presets on compatible repeated builds.
+- Index CSG's axial planes by distance while keeping original plane selection.
+- Reserve disk headroom for BSP output before writing optional RAD face caches.
+- Cover warm/cold equality, invalidated inputs and corrupt caches in CI.
+
 ## [2.5.2] - 2026-12-17
 
 - Enable incremental and face caching by default in the GUI, including Draft

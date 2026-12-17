@@ -16,6 +16,14 @@
 #endif
 
 #include "bsp5.h"
+#include <filesystem>
+#include <cstdint>
+#include <vector>
+#ifndef SYSTEM_WIN32
+#include <unistd.h>
+#endif
+
+static bool g_incremental_bsp = false;
 
 /*
 
@@ -1456,6 +1464,7 @@ static void     Usage()
 	Log("    -console #     : Set to 0 to turn off the pop-up console (default is 1)\n");
 	Log("    -lang file     : localization file\n");
     Log("    -leakonly      : Run BSP only enough to check for LEAKs\n");
+    Log("    -incremental   : Reuse BSP geometry when all hull inputs are unchanged\n");
     Log("    -subdivide #   : Sets the face subdivide size\n");
     Log("    -gridsubdivide : Cut faces by the lightmap cells they cover instead of every 224 units (fewer faces)\n");
     Log("    -maxnodesize # : Sets the maximum portal node size\n\n");
@@ -1719,6 +1728,8 @@ static void     ProcessFile(const char* const filename)
 	unlink (name);
 }
 
+#include "bsp_stage_cache.inl"
+
 // =====================================================================================
 //  main
 // =====================================================================================
@@ -1729,6 +1740,8 @@ int             main(const int argc_input, char** argv_input)
     const char*     mapname_from_arg = NULL;
 
     g_Program = "sdHLBSP";
+    if (const char* incremental = getenv("SDHLT_INCREMENTAL_GEOMETRY"))
+        g_incremental_bsp = !strcmp(incremental, "1");
 
 	int argcold = argc_input;
 	char ** argvold = argv_input;
@@ -1788,6 +1801,10 @@ int             main(const int argc_input, char** argv_input)
         else if (!strcasecmp(argv[i], "-nofill"))
         {
             g_nofill = true;
+        }
+        else if (!strcasecmp(argv[i], "-incremental"))
+        {
+            g_incremental_bsp = true;
         }
         else if (!strcasecmp(argv[i], "-noinsidefill"))
         {
@@ -2054,6 +2071,8 @@ int             main(const int argc_input, char** argv_input)
     //Settings();
     // END INIT
 
+    uint64_t stage_key = bsp_stage_seed;
+    bool use_cache = false;
     // Load the .void files for allowable entities in the void
     {
         char            strSystemEntitiesVoidFile[_MAX_PATH];
@@ -2083,12 +2102,19 @@ int             main(const int argc_input, char** argv_input)
         {
             LoadAllowableOutsideList(strMapEntitiesVoidFile);   // automatic mapname.void
         }
+        use_cache = g_incremental_bsp && !g_verbose && !g_bLeakOnly && !g_nofill &&
+            BspStageInputKey(g_Mapname, strSystemEntitiesVoidFile, strMapEntitiesVoidFile, argc, argv, stage_key);
     }
 
     // BEGIN BSP
     start = I_FloatTime();
 
-    ProcessFile(g_Mapname);
+    if (!use_cache || !RestoreBspStage(g_Mapname, stage_key))
+    {
+        ProcessFile(g_Mapname);
+        if (use_cache)
+            SaveBspStage(g_Mapname, stage_key);
+    }
 
     end = I_FloatTime();
     LogTimeElapsed(end - start);

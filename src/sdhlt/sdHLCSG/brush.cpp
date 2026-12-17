@@ -27,6 +27,14 @@ hullshape_t		g_hullshapes[MAX_HULLSHAPES];
 
 static std::unordered_map<uint64_t, std::vector<int> > g_planehash;
 static std::vector<int> g_planeunhashed;                   // planes whose normal is not in the index
+static std::unordered_map<int, std::vector<int>> g_axial_planes[6];
+constexpr vec_t kAxialDistanceScale = 4;
+constexpr vec_t kAxialIndexLimit = 1e8;
+
+static int AxialDistanceCell(vec_t dist)
+{
+    return static_cast<int>(floor(dist * kAxialDistanceScale));
+}
 
 static inline bool PlaneHashable(const vec_t* const normal)
 {
@@ -46,9 +54,15 @@ static inline uint64_t PlaneHashKey(const int x, const int y, const int z)
 
 static void     PlaneHashInsert(const int planenum)
 {
-    const vec_t*    normal = g_mapplanes[planenum].normal;
+    const plane_t &plane = g_mapplanes[planenum];
+    const vec_t* normal = plane.normal;
 
-    if (PlaneHashable(normal))
+    if (plane.type <= last_axial && fabs(plane.dist) <= kAxialIndexLimit)
+    {
+        const int axis = plane.type;
+        g_axial_planes[axis * 2 + (normal[axis] < 0)][AxialDistanceCell(plane.dist)].push_back(planenum);
+    }
+    else if (PlaneHashable(normal))
     {
         g_planehash[PlaneHashKey(PlaneHashCell(normal[0]), PlaneHashCell(normal[1]), PlaneHashCell(normal[2]))].push_back(planenum);
     }
@@ -82,7 +96,8 @@ static int      LookupPlane(const vec_t* const normal, const vec_t* const origin
     int             best = -1;
     int             i;
 
-    if (!PlaneHashable(normal))
+    if (!PlaneHashable(normal) || !(fabs(origin[0]) <= kAxialIndexLimit &&
+        fabs(origin[1]) <= kAxialIndexLimit && fabs(origin[2]) <= kAxialIndexLimit))
     {
         for (i = 0; i < g_nummapplanes; i++)
         {
@@ -102,6 +117,37 @@ static int      LookupPlane(const vec_t* const normal, const vec_t* const origin
             break;
         }
     }
+
+    // Exact axial normals (also when the original query was nearly axial)
+    // have dot(origin, plane.normal) == +/-origin[axis]. The 0.04 tolerance
+    // is narrower than one distance bin, so adjacent bins cover the seam.
+    // Keep PlaneMatches and merge by original index, including tilted planes.
+    if (best != 0)
+        for (int axis = 0; axis < 3; ++axis)
+        {
+            if (fabs(fabs(normal[axis]) - 1) >= 2 * DIR_EPSILON)
+                continue;
+            const bool negative = normal[axis] < 0;
+            const int cell = AxialDistanceCell(negative ? -origin[axis] : origin[axis]);
+            const auto &index = g_axial_planes[axis * 2 + negative];
+            for (int key = cell - 1; key <= cell + 1; ++key)
+            {
+                const auto found = index.find(key);
+                if (found == index.end())
+                    continue;
+                for (const int planenum : found->second)
+                {
+                    if (best >= 0 && planenum >= best)
+                        break;
+                    if (PlaneMatches(normal, origin, planenum))
+                    {
+                        best = planenum;
+                        break;
+                    }
+                }
+            }
+            break;
+        }
 
     int             lo[3], hi[3];
     for (i = 0; i < 3; i++)

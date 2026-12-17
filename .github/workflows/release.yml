@@ -57,6 +57,8 @@ jobs:
             if ($LASTEXITCODE) { throw "RAD lightmap regression failed for $variant" }
             python tests/rad_presets.py --tools-dir "staging/$variant"
             if ($LASTEXITCODE) { throw "RAD preset regression failed for $variant" }
+            python tests/stage_caches.py --tools-dir "staging/$variant"
+            if ($LASTEXITCODE) { throw "BSP/VIS cache regression failed for $variant" }
             python tests/rad_cpu_shadows.py --tools-dir "staging/$variant"
             if ($LASTEXITCODE) { throw "RAD CPU shadows regression failed for $variant" }
             python tests/cpu_face_cache.py --tools-dir "staging/$variant"

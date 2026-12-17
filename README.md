@@ -33,9 +33,9 @@ Drop a .map file, choose a quality preset and confirm the destination. F5 starts
 
 ![ReSDHLT workspace](media/workspace.png)
 
-## Final lighting (1.0.0)
+## Final lighting
 
-For repeated edits, use -incremental -facecache with fixed sampling and a single light style on CPU or Vulkan. RAD can reuse filtered faces and patch lighting across gamma, scale and bounce changes. Release and Cinema enable this cache automatically.
+For repeated edits, RAD can reuse filtered faces and patch lighting across gamma, scale and bounce changes on CPU or Vulkan. Fresh GUI settings and all four presets enable incremental and face caching automatically. Saved projects keep their choices. From the command line, opt in with `-incremental -facecache` for compatible fixed-sampling, single-lightstyle scenes.
 
 The RAD panel adds opt-in direct sample caching (-lightcache), adaptive PCF (-adaptshadows), resident Vulkan multi-bounce lighting (-gpubounces) and early stopping (-converge). These four controls are off by default.
 

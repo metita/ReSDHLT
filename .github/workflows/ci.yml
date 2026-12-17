@@ -95,6 +95,7 @@ jobs:
         python3 tests/geometry_pipeline.py --tools-dir tools --grid 10 --legacy-merge
         python3 tests/lightmap_output.py --tools-dir tools
         python3 tests/rad_presets.py --tools-dir tools
+        python3 tests/stage_caches.py --tools-dir tools
         python3 tests/rad_cpu_shadows.py --tools-dir tools
         python3 tests/cpu_face_cache.py --tools-dir tools
         python3 tests/incremental_rad.py --tools-dir tools
@@ -108,6 +109,8 @@ jobs:
         python tests/lightmap_output.py --tools-dir tools/Release
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
         python tests/rad_presets.py --tools-dir tools/Release
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        python tests/stage_caches.py --tools-dir tools/Release
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
         python tests/rad_cpu_shadows.py --tools-dir tools/Release
         if ($LASTEXITCODE) { exit $LASTEXITCODE }

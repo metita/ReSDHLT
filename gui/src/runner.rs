@@ -201,6 +201,16 @@ fn stage_enabled(opts: &Options, stage: Stage) -> bool {
     }
 }
 
+fn incremental_geometry(opts: &Options, stage: Stage) -> bool {
+    opts.incremental
+        && !opts.nodeterministic
+        && match stage {
+            Stage::Bsp => !opts.leakonly,
+            Stage::Vis => opts.maxdistance == 0,
+            _ => false,
+        }
+}
+
 /// Exit code of a failed stage, with a hint for the crashes worth naming. A
 /// tool that crashes writes nothing to its log, so this is all there is.
 fn exit_detail(code: Option<i32>) -> String {
@@ -1180,6 +1190,17 @@ pub fn start(plan: CompilePlan) -> Job {
                 .arg(&command.target)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
+            if matches!(stage, Stage::Bsp | Stage::Vis) {
+                // Older tool builds ignore this knob rather than failing on
+                // an unknown flag. The bundled tools also accept -incremental
+                // when called directly outside this GUI.
+                let setting = if incremental_geometry(&opts, stage) {
+                    "1"
+                } else {
+                    "0"
+                };
+                cmd.env("SDHLT_INCREMENTAL_GEOMETRY", setting);
+            }
             if let Some(dir) = &command.work_dir {
                 cmd.current_dir(dir);
             }
@@ -1325,6 +1346,27 @@ pub fn start(plan: CompilePlan) -> Job {
 #[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incremental_geometry_follows_the_shared_toggle_and_special_modes() {
+        let mut opts = Options::default();
+        assert!(incremental_geometry(&opts, Stage::Bsp));
+        assert!(incremental_geometry(&opts, Stage::Vis));
+        assert!(!incremental_geometry(&opts, Stage::Csg));
+        opts.leakonly = true;
+        opts.maxdistance = 256;
+        assert!(!incremental_geometry(&opts, Stage::Bsp));
+        assert!(!incremental_geometry(&opts, Stage::Vis));
+        opts.leakonly = false;
+        opts.maxdistance = 0;
+        opts.nodeterministic = true;
+        assert!(!incremental_geometry(&opts, Stage::Bsp));
+        assert!(!incremental_geometry(&opts, Stage::Vis));
+        opts.nodeterministic = false;
+        opts.incremental = false;
+        assert!(!incremental_geometry(&opts, Stage::Bsp));
+        assert!(!incremental_geometry(&opts, Stage::Vis));
+    }
 
     #[test]
     fn validation_rejects_an_empty_pipeline_and_missing_tools() {
