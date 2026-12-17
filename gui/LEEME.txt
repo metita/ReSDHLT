@@ -1,4 +1,4 @@
-ReSDHLT 2.5.1  |  Windows x64
+ReSDHLT 2.5.2  |  Windows x64
 
 GETTING STARTED
 

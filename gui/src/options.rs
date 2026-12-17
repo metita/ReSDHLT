@@ -256,7 +256,10 @@ pub struct Options {
     pub studioshadowall: bool,
     pub nostudiolightspot: bool,
     pub profile: bool,
+    // Missing fields in older saved projects are not an opt-in.
+    #[serde(default)]
     pub incremental: bool,
+    #[serde(default)]
     pub face_cache: bool,
     // All four accelerators require explicit consent even on final presets.
     pub light_cache: bool,
@@ -364,8 +367,8 @@ impl Default for Options {
             studioshadowall: false,
             nostudiolightspot: false,
             profile: false,
-            incremental: false,
-            face_cache: false,
+            incremental: true,
+            face_cache: true,
             light_cache: false,
             adaptive_shadows: false,
             gpu_bounces: false,
@@ -479,8 +482,6 @@ impl Preset {
             Preset::Release | Preset::Cinematic => {
                 o.gridsubdivide = true;
                 o.ao = AoMode::All;
-                o.incremental = true;
-                o.face_cache = true;
                 o.ao_level = 3;
                 o.pcf = 2;
                 if self == Preset::Cinematic {
@@ -1277,35 +1278,56 @@ impl Options {
 mod final_quality_tests {
     use super::*;
     #[test]
-    fn legacy_projects_keep_cache_settings_and_only_final_presets_enable_face_cache() {
-        let mut options: Options = serde_json::from_str(r#"{"incremental":true}"#).unwrap();
-        assert!(!options.face_cache);
-        assert!(!options.rad_args().iter().any(|v| v == "-facecache"));
+    fn saved_projects_keep_cache_settings() {
+        for (json, incremental, face_cache) in [
+            ("{}", false, false),
+            (r#"{"incremental":true}"#, true, false),
+            (r#"{"incremental":false,"face_cache":true}"#, false, true),
+            (r#"{"incremental":true,"face_cache":false}"#, true, false),
+            (r#"{"incremental":true,"face_cache":true}"#, true, true),
+        ] {
+            let opts: Options = serde_json::from_str(json).unwrap();
+            assert_eq!(
+                (opts.incremental, opts.face_cache),
+                (incremental, face_cache)
+            );
+            let args = opts.rad_args();
+            assert_eq!(args.iter().any(|v| v == "-incremental"), incremental);
+            assert_eq!(
+                args.iter().any(|v| v == "-facecache"),
+                incremental && face_cache
+            );
+        }
+    }
+
+    #[test]
+    fn all_presets_default_to_exact_caches_without_optional_accelerators() {
+        let defaults = Options::default();
+        assert!(defaults.incremental && defaults.face_cache);
         let flags = ["-lightcache", "-adaptshadows", "-gpubounces", "-converge"];
-        assert!(options
-            .rad_args()
-            .iter()
-            .all(|v| !flags.contains(&v.as_str())));
         for preset in [
             Preset::Draft,
             Preset::Recommended,
             Preset::Release,
             Preset::Cinematic,
         ] {
-            options.face_cache = true;
-            options.light_cache = true;
-            options.adaptive_shadows = true;
-            options.gpu_bounces = true;
-            options.early_convergence = true;
+            let mut options = Options {
+                incremental: false,
+                face_cache: false,
+                light_cache: true,
+                adaptive_shadows: true,
+                gpu_bounces: true,
+                early_convergence: true,
+                ..defaults.clone()
+            };
             preset.apply(&mut options);
-            assert_eq!(
-                options.face_cache,
-                matches!(preset, Preset::Release | Preset::Cinematic)
-            );
-            assert!(options
-                .rad_args()
-                .iter()
-                .all(|v| !flags.contains(&v.as_str())));
+            for gpu in [true, false] {
+                options.gpu = gpu;
+                let args = options.rad_args();
+                assert!(args.iter().any(|v| v == "-incremental"));
+                assert!(args.iter().any(|v| v == "-facecache"));
+                assert!(args.iter().all(|v| !flags.contains(&v.as_str())));
+            }
         }
     }
 

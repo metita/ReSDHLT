@@ -22,9 +22,9 @@ PRESETS = {
     "draft": ["-fast", "-bounce", "1", "-skylevel", "4"],
     "recommended": ["-extra", "-bounce", "12", "-skylevel", "6", "-blurclamp", "1"],
     "release": ["-extra", "-bounce", "12", "-skylevel", "6", "-blurclamp", "1",
-                "-incremental", "-aoall", "-aolevel", "3", "-pcf", "2", "-studioshadowall"],
+                "-aoall", "-aolevel", "3", "-pcf", "2", "-studioshadowall"],
     "cinematic": ["-extra", "-bounce", "16", "-skylevel", "6", "-blurclamp", "1",
-                  "-incremental", "-aoall", "-aolevel", "5", "-pcf", "4", "-studioshadowall"],
+                  "-aoall", "-aolevel", "5", "-pcf", "4", "-studioshadowall"],
 }
 
 
@@ -64,19 +64,27 @@ def check(output, tools, reference, dense):
         run(find_tool(tools, "sdHLVIS"), ["-fast" if preset == "draft" else "-full"], d)
         same = None
         times = {"A": [], "B": []}
+        flags = [*args, "-softsky", "1", "-vismatrix", "auto", "-pre25"]
         for i, arm in enumerate("ABBA" if reference else "BB"):
             dest = d / f"{i}-{arm}"
             dest.mkdir()
             for name in ("room.bsp", "room.wad"):
                 shutil.copyfile(d / name, dest / name)
             times[arm].append(run(reference if arm == "A" else candidate,
-                                  [*args, "-softsky", "1", "-vismatrix", "auto", "-pre25"], dest))
+                                  flags, dest))
             bsp = (dest / "room.bsp").read_bytes()
             start, size = struct.unpack_from("<II", bsp, 4 + 8 * 8)
             assert size and start + size <= len(bsp) and any(bsp[start:start+size]), preset
             if same is not None:
                 assert bsp == same, f"{preset}: BSP output changed for arm {arm}"
             same = bsp
+        cached = d / "cached"
+        cached.mkdir()
+        shutil.copyfile(d / "room.wad", cached / "room.wad")
+        for label in ("cold", "warm"):
+            shutil.copyfile(d / "room.bsp", cached / "room.bsp")
+            run(candidate, [*flags, "-incremental", "-facecache"], cached)
+            assert (cached / "room.bsp").read_bytes() == same, f"{preset}: {label} cache changed BSP"
         print(f"PASS {preset}: {size} lighting bytes, BSP {hashlib.sha256(same).hexdigest()[:12]}, "
               f"wall seconds {times}", flush=True)
 
