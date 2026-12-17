@@ -28,6 +28,8 @@ int             g_gpu_phase = 0;
 #include <vector>
 
 #include "gpu/gpu.h"
+#include "gpu/gather_schedule.h"
+#include "profiling.h"
 
 namespace
 {
@@ -35,18 +37,6 @@ namespace
     // dispatch loop steers the live chunk somewhere below this.
     const size_t GATHER_CHUNK_ITEMS = 65536;
 
-    // A work item's cost scales with how many emitters the kernel walks for
-    // it, so a fixed item count says nothing about how long a dispatch runs: a
-    // map carrying 16k texlight emitters can spend many seconds in one, and
-    // Windows resets the device after about two. Measure each dispatch and
-    // steer the next one at a target instead. The target is deliberately far
-    // under that window - the spread around the average is wide and only the
-    // peak matters. An extra dispatch costs microseconds of submit overhead,
-    // while one overshoot loses the whole gather to the CPU fallback.
-    const double GATHER_TARGET_SECONDS = 0.35;
-    const double GATHER_CEILING_SECONDS = 0.70;
-    const size_t GATHER_CHUNK_MIN = 256;
-    const size_t GATHER_CHUNK_START = 2048;
     const size_t GPU_AUTO_GATHER_LIGHTS = 400;
     const size_t GPU_AUTO_SKY_RAYS = 64;
 
@@ -768,19 +758,28 @@ namespace
         c.dirty.resize (unique == c.items.size () ? 0 : unique);
     }
 
+    struct gather_dispatch_stats
+    {
+        size_t completed_items = 0;
+        size_t next_progress = 2048;
+        size_t dispatches = 0;
+        double spent = 0.0;
+        double slowest = 0.0;
+    };
+
     // Dispatches the items collected for one chunk. Returns false if the
     // device failed, in which case the caller has to abandon the GPU path.
-    bool DispatchChunk (gpu_chunk &c, size_t &chunk_hint,
+    bool DispatchChunk (gpu_chunk &c, rad::gpu::DirectGatherSchedule &schedule,
                         std::vector< rad::gpu::near_pair > &near_pairs,
-                        size_t &dispatches, double &spent, double &slowest,
-                        size_t &chunk_ceiling)
+                        gather_dispatch_stats &stats)
     {
         const bool partial = !c.dirty.empty ();
         const size_t total = partial ? c.dirty.size () : c.items.size ();
         std::vector<rad::gpu::work_item_gpu> compact;
+        schedule.begin_chunk ();
         for (size_t base = 0; base < total;)
         {
-            const size_t count = qmin (total - base, chunk_hint);
+            const size_t count = schedule.next (total - base);
             if (partial)
             {
                 compact.resize (count);
@@ -795,15 +794,15 @@ namespace
             if (!ok)
             {
                 Warning ("-gpu: %s (dispatch %d, item %d of %d, chunk %d, %.3fs)",
-                         rad::gpu::last_error ().c_str (), (int)dispatches + 1, (int)base,
+                         rad::gpu::last_error ().c_str (), (int)stats.dispatches + 1, (int)base,
                          (int)c.items.size (), (int)count, elapsed);
                 return false;
             }
-            dispatches++;
-            spent += elapsed;
-            if (elapsed > slowest)
+            stats.dispatches++;
+            stats.spent += elapsed;
+            if (elapsed > stats.slowest)
             {
-                slowest = elapsed;
+                stats.slowest = elapsed;
             }
             if (partial)
             {
@@ -821,25 +820,22 @@ namespace
             }
             base += count;
 
-            // A dispatch that ran long ratchets the ceiling down for good: the
-            // average says little here, so the run is paced by the worst chunk.
-            if (elapsed > GATHER_CEILING_SECONDS)
+            // Only completed, successfully consumed work can inform sizing.
+            schedule.completed (count, elapsed);
+            if (g_profile)
             {
-                const double scaled = (double)count * (GATHER_CEILING_SECONDS / elapsed);
-                const size_t capped = scaled < (double)GATHER_CHUNK_MIN? GATHER_CHUNK_MIN: (size_t)scaled;
-                if (capped < chunk_ceiling)
+                stats.completed_items += count;
+                if (stats.next_progress && stats.completed_items >= stats.next_progress)
                 {
-                    chunk_ceiling = capped;
+                    Log ("  Vulkan direct progress: %zu retired, %zu/%zu in chunk, "
+                         "%zu dispatches; last %zu items %.3fs wall, peak %.3fs wall, "
+                         "next %zu (cap %zu)\n",
+                         stats.completed_items, base, total, stats.dispatches, count, elapsed,
+                         stats.slowest, schedule.next (GATHER_CHUNK_ITEMS), schedule.ceiling ());
+                    // Geometric milestones bound log volume on very large maps.
+                    stats.next_progress = stats.completed_items > (size_t)-1 / 2
+                                        ? 0 : stats.completed_items * 2;
                 }
-            }
-            if (elapsed > 1e-6)
-            {
-                double factor = GATHER_TARGET_SECONDS / elapsed;
-                factor = qmax (0.25, qmin (factor, 1.5));  // creep up, shrink at once
-                const double next = (double)count * factor;
-                const size_t ceiling = qmin (chunk_ceiling, GATHER_CHUNK_ITEMS);
-                chunk_hint = next < (double)GATHER_CHUNK_MIN? GATHER_CHUNK_MIN
-                           : (next > (double)ceiling? ceiling: (size_t)next);
             }
         }
         return true;
@@ -1147,7 +1143,6 @@ namespace
 extern uint64_t RadSceneFingerprint ();
 extern bool RadPackFaces (std::vector<byte> &);
 extern bool RadUnpackFaces (const byte *, const byte *, const std::vector<byte> &);
-extern bool g_profile;
 
 namespace
 {
@@ -1283,9 +1278,10 @@ bool GpuBuildFacelights ()
     {
         return false;
     }
+    const direct_light_stats light_stats = CountDirectLights ();
     if (g_gpu_auto)
     {
-        const direct_light_stats stats = CountDirectLights ();
+        const direct_light_stats &stats = light_stats;
         // Four corners are tested first even at higher PCF settings.
         const size_t taps = g_pcf > 1 ? 4 : 1;
         // AO is independent of emitter count. A room with one sun and
@@ -1332,8 +1328,9 @@ bool GpuBuildFacelights ()
     g_data->ordered_styles = g_data->compact_to_style;
     std::sort (g_data->ordered_styles.begin (), g_data->ordered_styles.end ());
 
+    const std::string gather_device = rad::gpu::device_name ();
     Log ("BuildFacelights (GPU: %s, %d lights in %d lit leaves):\n",
-         rad::gpu::device_name ().c_str (), (int)scene.lights.size (), (int)scene.lightleafs.size ());
+         gather_device.c_str (), (int)scene.lights.size (), (int)scene.lightleafs.size ());
     if (g_pcf > 1)
         Log ("  Vulkan PCF (%d x %d taps)\n", g_pcf, g_pcf);
     g_gpu_phase = 1;
@@ -1378,14 +1375,18 @@ bool GpuBuildFacelights ()
     if (g_data->cached.empty ()) ao_cache.begin (ao_gpu_active, g_data->ao_models);
     const size_t statesize = RadGpuFaceStateSize ();
     int chunkfaces = CHUNK_FACES_START;
-    size_t dispatches = 0;
-    double spent = 0.0;
-    double slowest = 0.0;
-    // PCF adds up to n*n rays to each visible light. Start small on
-    // heavy sky chunks, then let observed dispatch latency drive the size.
-    const size_t factor = (size_t)g_pcf * g_pcf;
-    size_t chunk_hint = qmax (GATHER_CHUNK_MIN, GATHER_CHUNK_START / factor);
-    size_t chunk_ceiling = GATHER_CHUNK_ITEMS / factor;
+    gather_dispatch_stats dispatch_stats;
+    // The CPU-side count includes sun normals as separate rays. Do not
+    // double-count the sky, but do not treat a skylight as a single ray.
+    const size_t light_work = qmax (scene.lights.size (), light_stats.total);
+    rad::gpu::DirectGatherSchedule schedule (GATHER_CHUNK_ITEMS, light_work, g_pcf, gather_device);
+    if (g_profile)
+    {
+        Log ("  Vulkan direct schedule: first %zu, cap %zu, target %.3fs wall "
+             "(PCF %d, %zu lights, %zu sky rays)\n",
+             schedule.next (GATHER_CHUNK_ITEMS), schedule.ceiling (), schedule.target_seconds (),
+             g_pcf, scene.lights.size (), light_stats.sky_rays);
+    }
     size_t totalsamples = 0;
     size_t totalstudio = 0;
     size_t direct_copies = 0;
@@ -1481,8 +1482,7 @@ bool GpuBuildFacelights ()
             Warning ("-gpu: %s; using the CPU path", rad::gpu::last_error ().c_str ());
             return false;
         }
-        const bool good = DispatchChunk (c, chunk_hint, c.nearpairs,
-                                         dispatches, spent, slowest, chunk_ceiling);
+        const bool good = DispatchChunk (c, schedule, c.nearpairs, dispatch_stats);
         return good;
     };
 
@@ -1754,7 +1754,7 @@ bool GpuBuildFacelights ()
     if (g_profile && direct_copies)
         Log ("  Direct gather: reused %zu identical work items\n", direct_copies);
     Log ("  %d samples, %d dispatches, %.2fs on the device (slowest %.3fs)\n",
-         (int)totalsamples, (int)dispatches, spent, slowest);
+         (int)totalsamples, (int)dispatch_stats.dispatches, dispatch_stats.spent, dispatch_stats.slowest);
     Log ("  collect %.2fs, near pairs %.2fs, studio %.2fs (%d items), ao %.2fs, finish %.2fs\n",
          t_collect, t_near, t_studio, (int)totalstudio, t_ao, t_finish);
     GpuGatherFinish ();

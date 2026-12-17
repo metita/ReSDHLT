@@ -1,0 +1,156 @@
+#include "../src/sdhlt/sdHLRAD/gpu/gather_schedule.h"
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <iostream>
+#include <limits>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+using rad::gpu::DirectGatherSchedule;
+
+static void check (bool ok, const char *why)
+{
+    if (!ok) throw std::runtime_error (why);
+}
+
+// The previous policy, with the original 256-item floor and PCF cap.
+struct OldSchedule
+{
+    std::size_t hint = 256, cap = 65536 / 9;
+    void begin_chunk () {}
+    std::size_t next (std::size_t remaining) const { return std::min (remaining, hint); }
+    void completed (std::size_t count, double seconds)
+    {
+        if (seconds > 0.70)
+            cap = std::min (cap, std::max (std::size_t{256}, std::size_t (count * 0.70 / seconds)));
+        if (seconds > 1e-6)
+            hint = std::clamp (std::size_t (count * std::clamp (0.35 / seconds, 0.25, 1.5)),
+                               std::size_t{256}, cap);
+    }
+};
+
+struct Output
+{
+    std::vector<std::size_t> order;
+    std::vector<std::array<std::uint8_t, 3>> pixels;
+    std::vector<std::pair<std::size_t, int>> near;
+    std::size_t calls = 0;
+    std::size_t smallest = std::numeric_limits<std::size_t>::max ();
+    bool ok = true;
+};
+
+template<class Schedule>
+Output exercise (Schedule schedule, bool partial, std::size_t fail_on = 0)
+{
+    Output out;
+    out.pixels.resize (13331);
+    for (std::size_t chunk = 0; chunk != 3; ++chunk)
+    {
+        schedule.begin_chunk ();
+        std::vector<std::size_t> queue;
+        for (std::size_t i = chunk * 4444; i < std::min ((chunk + 1) * 4444, out.pixels.size ()); ++i)
+            if (!partial || (i % 7 != 1 && i % 11 != 6)) queue.push_back (i);
+        for (std::size_t base = 0; base < queue.size ();)
+        {
+            const std::size_t count = schedule.next (queue.size () - base);
+            check (count && count <= queue.size () - base, "invalid bounds or stuck");
+            ++out.calls;
+            // A synchronous backend failure means no result committed from
+            // this call and no resubmission at a different batch size.
+            if (out.calls == fail_on)
+            {
+                out.ok = false;
+                return out;
+            }
+            out.smallest = std::min (count, out.smallest);
+            for (std::size_t i = 0; i < count; ++i)
+            {
+                const auto id = queue[base + i];
+                out.order.push_back (id);
+                const auto value = static_cast<std::uint32_t> (id) * 2654435761u;
+                out.pixels[id] = {std::uint8_t (value), std::uint8_t (value >> 13), std::uint8_t (value >> 24)};
+            }
+            // Model noncanonical near-pair append order in a GPU dispatch.
+            // The caller sorts by global (item, light) before resolving.
+            for (std::size_t i = count; i > 0; --i)
+            {
+                const auto item = queue[base + i - 1];
+                out.near.emplace_back (item, 17);
+                out.near.emplace_back (item, 3);
+            }
+            // Timings deliberately change with face region and preserve
+            // narrow tails. This is a deterministic dispatcher test, not FPS.
+            const double seconds = count * (base >= 1600 && base < 2320 ? 0.012 : 0.0008);
+            base += count;
+            schedule.completed (count, seconds);
+        }
+    }
+    std::sort (out.near.begin (), out.near.end ());
+    return out;
+}
+
+int main ()
+{
+    try
+    {
+        DirectGatherSchedule nvidia (65536, 13931, 3, "NVIDIA GeForce GTX 1060 3GB");
+        DirectGatherSchedule amd (65536, 13931, 3, "AMD Radeon RX 580 Series");
+        DirectGatherSchedule tiny (8, 1, 64, "");
+        DirectGatherSchedule unknown (65536, 200, 1, "");
+        DirectGatherSchedule light (65536, 200, 1, "any adapter");
+        DirectGatherSchedule extreme (65536, std::numeric_limits<std::size_t>::max (), 8, "Radeon");
+        check (nvidia.next (1000) == 64 && nvidia.ceiling () == 128, "dense NVIDIA warmup");
+        check (amd.next (1000) == nvidia.next (1000) && amd.ceiling () == nvidia.ceiling (),
+               "vendor name must not affect the same workload");
+        check (unknown.next (1000) == 64 && unknown.ceiling () == 256, "unknown device warmup");
+        check (light.next (1000) == 128 && light.ceiling () == 65536, "light scene has no heavy cap");
+        check (tiny.next (0) == 0 && tiny.next (12) == 1, "minimal/empty capacity");
+        check (extreme.next (1000) == 32 && extreme.ceiling () == 64, "extreme warmup");
+        for (int i = 0; i != 3; ++i) nvidia.completed (64, 0.005);
+        check (nvidia.next (1000) == 64, "warmup grew too early");
+        nvidia.completed (64, 0.005);
+        check (nvidia.next (1000) > 64 && nvidia.next (1000) <= 80, "growth bound");
+        nvidia.begin_chunk ();
+        check (nvidia.next (1000) == 64, "reseeding a new face chunk");
+        for (int i = 0; i != 12; ++i) nvidia.completed (5, 0.00001);
+        check (nvidia.next (1000) == 64, "tiny tails must not tune growth");
+        nvidia.completed (64, std::numeric_limits<double>::quiet_NaN ());
+        nvidia.completed (64, std::numeric_limits<double>::infinity ());
+        nvidia.completed (64, 0);
+        check (nvidia.next (1000) == 64, "invalid timing changed the schedule");
+        nvidia.completed (64, 0.7);
+        const auto below_group = nvidia.next (1000);
+        check (below_group && below_group < 64, "hot batch did not shrink below a group");
+        nvidia.begin_chunk ();
+        check (nvidia.next (1000) <= below_group && nvidia.ceiling () == below_group, "slow cap must persist");
+        tiny.completed (1, 4.0);
+        check (tiny.next (99) == 1 && tiny.ceiling () == 1, "cannot shrink below one work item");
+
+        for (const bool partial : {false, true})
+        {
+            const auto old = exercise (OldSchedule{}, partial);
+            const auto newer = exercise (DirectGatherSchedule{65536, 13931, 3, "Radeon RX 580"}, partial);
+            check (old.ok && newer.ok && old.order == newer.order, "changed ordered submitted item IDs");
+            check (std::adjacent_find (newer.order.begin (), newer.order.end ()) == newer.order.end (), "duplicated work");
+            if (!partial) check (newer.order.size () == 13331, "work missing");
+            check (old.pixels == newer.pixels, "changed scattered result bytes");
+            check (old.near == newer.near, "changed canonical near pair ordering");
+            const auto fail = exercise (DirectGatherSchedule{65536, 13931, 3, "Radeon RX 580"}, partial, 3);
+            check (!fail.ok && fail.calls == 3 && fail.order.size () < newer.order.size (), "failure retried");
+            check (std::equal (fail.order.begin (), fail.order.end (), newer.order.begin ()), "wrong prefix before failure");
+            std::cout << (partial ? "partial" : "full") << ": " << newer.order.size ()
+                      << " ordered items, " << newer.near.size () << " sorted pairs, "
+                      << old.calls << " old vs " << newer.calls << " new model batches\n";
+        }
+        std::cout << "adaptive direct gather scheduling checks passed\n";
+        return 0;
+    }
+    catch (const std::exception &e)
+    {
+        std::cerr << e.what () << '\n';
+        return 1;
+    }
+}
