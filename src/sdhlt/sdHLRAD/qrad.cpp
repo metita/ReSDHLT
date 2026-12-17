@@ -3411,6 +3411,26 @@ static void ExtendLightmapBuffer ()
 // =====================================================================================
 //  RadWorld
 // =====================================================================================
+// Keep the Windows SDK in this translation unit; its legacy near/far
+// macros conflict with lighting math names in lightmap.cpp.
+unsigned long RadCpuCacheProcessId()
+{
+#ifdef SYSTEM_WIN32
+    return GetCurrentProcessId();
+#else
+    return static_cast<unsigned long>(getpid());
+#endif
+}
+
+bool RadPublishCpuCacheFile(const char* temporary, const char* destination)
+{
+#ifdef SYSTEM_WIN32
+    return MoveFileExA(temporary, destination, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#else
+    return rename(temporary, destination) == 0;
+#endif
+}
+
 static bool position_maps_ready = false;
 static bool position_maps_lazy = false;
 void RadEnsurePositionMaps (bool prefer_lazy)

@@ -332,12 +332,8 @@ void RadCpuFaceCacheEnd()
             + sizeof(CpuFaceMask) * cpu_face_masks.size();
         if (expected <= cache_limit && RadFaceCacheFits(expected, cache_limit))
         {
-#ifdef SYSTEM_WIN32
-            const auto pid = GetCurrentProcessId();
-#else
-            const auto pid = getpid();
-#endif
-            const std::string tmp = cpu_cache_path + "." + std::to_string(pid) + ".tmp";
+            const std::string tmp = cpu_cache_path + "." +
+                std::to_string(RadCpuCacheProcessId()) + ".tmp";
             FILE *file = fopen(tmp.c_str(), "wbx");
             if (file)
             {
@@ -354,13 +350,8 @@ void RadCpuFaceCacheEnd()
                         && fflush(file) == 0;
                 }
                 ok = (fclose(file) == 0) && ok;
-#ifdef SYSTEM_WIN32
                 if (ok)
-                    ok = MoveFileExA(tmp.c_str(), cpu_cache_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
-#else
-                if (ok)
-                    ok = rename(tmp.c_str(), cpu_cache_path.c_str()) == 0;
-#endif
+                    ok = RadPublishCpuCacheFile(tmp.c_str(), cpu_cache_path.c_str());
                 if (!ok)
                     std::remove(tmp.c_str());
                 else

@@ -562,6 +562,8 @@ extern void     BuildFacelights(int facenum);
 extern void     RadCpuFaceCacheArguments(int argc, char **argv);
 extern int      RadCpuFaceCacheBegin();
 extern void     RadCpuFaceCacheEnd();
+extern unsigned long RadCpuCacheProcessId();
+extern bool     RadPublishCpuCacheFile(const char* temporary, const char* destination);
 
 extern void     PrecompLightmapOffsets();
 extern void		ReduceLightmap ();
