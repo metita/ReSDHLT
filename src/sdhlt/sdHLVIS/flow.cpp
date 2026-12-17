@@ -1066,6 +1066,74 @@ static void     SimpleFlood(byte* const srcmightsee, const int leafnum, byte* co
     }
 }
 
+// The rough portal-pair pass is quadratic. For an exactly axial plane,
+// the extreme winding coordinate answers the original point test exactly.
+// Keep the full dot product for tilted planes and any non-finite geometry.
+struct BasePortalBounds
+{
+    vec3_t mins, maxs;
+    int frontAxis = -1;
+    bool finite = false;
+};
+
+static std::vector<BasePortalBounds> g_basePortalBounds;
+
+void PrepareBasePortalVis()
+{
+    g_basePortalBounds.resize(g_numportals * 2);
+    for (size_t i = 0; i < g_basePortalBounds.size(); ++i)
+    {
+        auto& b = g_basePortalBounds[i];
+        const portal_t& p = g_portals[i];
+        const winding_t& w = *p.winding;
+        b.finite = w.numpoints > 0;
+        if (b.finite)
+        {
+            VectorCopy(w.points[0], b.mins);
+            VectorCopy(w.points[0], b.maxs);
+            for (int j = 0; j < w.numpoints; ++j)
+                for (int axis = 0; axis < 3; ++axis)
+                {
+                    const vec_t v = w.points[j][axis];
+                    b.finite = b.finite && std::isfinite(v);
+                    b.mins[axis] = (std::min)(b.mins[axis], v);
+                    b.maxs[axis] = (std::max)(b.maxs[axis], v);
+                }
+        }
+        if (std::isfinite(p.plane.dist))
+            for (int axis = 0; axis < 3; ++axis)
+                if (std::abs(p.plane.normal[axis]) == 1 &&
+                    p.plane.normal[(axis + 1) % 3] == 0 &&
+                    p.plane.normal[(axis + 2) % 3] == 0)
+                    b.frontAxis = axis;
+    }
+}
+
+void FinishBasePortalVis()
+{
+    std::vector<BasePortalBounds>().swap(g_basePortalBounds);
+}
+
+template<bool Front>
+static bool WindingOnPortalSide(const winding_t& w, const plane_t& plane,
+                                const BasePortalBounds* bounds, int axis)
+{
+    if (axis >= 0 && bounds->finite)
+    {
+        const bool positive = plane.normal[axis] > 0;
+        const vec_t extreme = positive == Front ? bounds->maxs[axis] : bounds->mins[axis];
+        const float d = extreme * plane.normal[axis] - plane.dist;
+        return Front ? d > ON_EPSILON : d < -ON_EPSILON;
+    }
+    for (int k = 0; k < w.numpoints; ++k)
+    {
+        const float d = DotProduct(w.points[k], plane.normal) - plane.dist;
+        if (Front ? d > ON_EPSILON : d < -ON_EPSILON)
+            return true;
+    }
+    return false;
+}
+
 #define PORTALSEE_SIZE (MAX_PORTALS*2)
 #ifdef SYSTEM_WIN32
 #pragma warning(push)
@@ -1078,11 +1146,9 @@ static void     SimpleFlood(byte* const srcmightsee, const int leafnum, byte* co
 // =====================================================================================
 void            BasePortalVis(int unused)
 {
-    int             i, j, k;
+    int             i, j;
     portal_t*       tp;
     portal_t*       p;
-    float           d;
-    winding_t*      w;
     byte            portalsee[PORTALSEE_SIZE];
     const int       portalsize = (g_numportals * 2);
 
@@ -1106,6 +1172,8 @@ void            BasePortalVis(int unused)
         UINT32 zone = p->zone;
 #endif
 
+        const BasePortalBounds* bounds = g_basePortalBounds.empty() ? nullptr : g_basePortalBounds.data();
+        const int sourceAxis = bounds ? bounds[i].frontAxis : -1;
         for (j = 0, tp = g_portals; j < portalsize; j++, tp++)
         {
             if (j == i)
@@ -1119,35 +1187,12 @@ void            BasePortalVis(int unused)
             }
 #endif
 
-            w = tp->winding;
-            for (k = 0; k < w->numpoints; k++)
-            {
-                d = DotProduct(w->points[k], p->plane.normal) - p->plane.dist;
-                if (d > ON_EPSILON)
-                {
-                    break;
-                }
-            }
-            if (k == w->numpoints)
-            {
-                continue;                                  // no points on front
-            }
-
-
-            w = p->winding;
-            for (k = 0; k < w->numpoints; k++)
-            {
-                d = DotProduct(w->points[k], tp->plane.normal) - tp->plane.dist;
-                if (d < -ON_EPSILON)
-                {
-                    break;
-                }
-            }
-            if (k == w->numpoints)
-            {
-                continue;                                  // no points on front
-            }
-
+            if (!WindingOnPortalSide<true>(*tp->winding, p->plane,
+                                           bounds ? &bounds[j] : nullptr, sourceAxis))
+                continue;
+            if (!WindingOnPortalSide<false>(*p->winding, tp->plane,
+                                            bounds ? &bounds[i] : nullptr, bounds ? bounds[j].frontAxis : -1))
+                continue;
 
             portalsee[j] = 1;
         }

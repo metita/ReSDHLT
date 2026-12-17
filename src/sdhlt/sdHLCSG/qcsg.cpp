@@ -14,7 +14,9 @@
 */
 
 #include "csg.h"
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdarg>
 #include <string>
 #include <utility>
@@ -881,6 +883,129 @@ static void     RunCsgPhase(int workcount, q_threadfunction fn)
     g_numthreads = saved;
 }
 
+namespace
+{
+    // One immutable broad-phase index per collision hull of the model being
+    // compiled. A node can reject a whole set of brushes using the same
+    // epsilon as the old individual bounds test. Always restore brush order
+    // before clipping: coplanar priorities and fragment order depend on it.
+    class BrushBoundsTree
+    {
+        struct Node
+        {
+            BoundingBox bounds;
+            int begin, end;
+            int left = -1, right = -1;
+        };
+        std::vector<Node> nodes;
+        std::vector<int> brushes;
+        int hull = 0;
+        int entityFirst = 0, entityCount = 0;
+
+        const BoundingBox& Bounds(int brush) const
+        {
+            return g_mapbrushes[brush].hulls[hull].bounds;
+        }
+
+        int BuildNode(int first, int last)
+        {
+            Node node;
+            node.begin = first;
+            node.end = last;
+            node.bounds = Bounds(brushes[first]);
+            for (int i = first + 1; i < last; ++i)
+                node.bounds.add(Bounds(brushes[i]));
+            const int index = (int)nodes.size();
+            nodes.push_back(node);
+            if (last - first <= 8)
+                return index;
+
+            int axis = 0;
+            for (int a = 1; a < 3; ++a)
+                if (node.bounds.m_Maxs[a] - node.bounds.m_Mins[a] >
+                    node.bounds.m_Maxs[axis] - node.bounds.m_Mins[axis])
+                    axis = a;
+            const int mid = first + (last - first) / 2;
+            std::nth_element(brushes.begin() + first, brushes.begin() + mid,
+                             brushes.begin() + last, [&](int a, int b) {
+                const auto& aa = Bounds(a);
+                const auto& bb = Bounds(b);
+                const vec_t ac = aa.m_Mins[axis] * 0.5 + aa.m_Maxs[axis] * 0.5;
+                const vec_t bc = bb.m_Mins[axis] * 0.5 + bb.m_Maxs[axis] * 0.5;
+                return ac < bc || (ac == bc && a < b);
+            });
+            const int left = BuildNode(first, mid);
+            const int right = BuildNode(mid, last);
+            nodes[index].left = left;
+            nodes[index].right = right;
+            return index;
+        }
+
+        void Find(int n, const BoundingBox& box, std::vector<int>& out) const
+        {
+            const Node& node = nodes[n];
+            if (box.testDisjoint(node.bounds))
+                return;
+            if (node.left >= 0)
+            {
+                Find(node.left, box, out);
+                Find(node.right, box, out);
+                return;
+            }
+            for (int i = node.begin; i < node.end; ++i)
+            {
+                const int brush = brushes[i];
+                if (!box.testDisjoint(Bounds(brush)))
+                    out.push_back(brush);
+            }
+        }
+
+    public:
+        void Reset(int first, int count, int h)
+        {
+            nodes.clear();
+            brushes.clear();
+            hull = h;
+            entityFirst = first;
+            entityCount = count;
+            if (count < 64)
+                return;
+            for (int i = first; i < first + count; ++i)
+            {
+                if (!g_mapbrushes[i].hulls[h].faces || g_mapbrushes[i].contents == CONTENTS_TOEMPTY)
+                    continue;
+                const auto& bounds = Bounds(i);
+                for (int a = 0; a < 3; ++a)
+                    if (!std::isfinite(bounds.m_Mins[a]) || !std::isfinite(bounds.m_Maxs[a]) ||
+                        bounds.m_Mins[a] > bounds.m_Maxs[a])
+                        return; // old scan for atypical bounds
+                brushes.push_back(i);
+            }
+            if (!brushes.empty())
+                BuildNode(0, (int)brushes.size());
+        }
+
+        bool Candidates(int brush, const entity_t& entity, std::vector<int>& out) const
+        {
+            out.clear();
+            if (nodes.empty() || entity.firstbrush != entityFirst || entity.numbrushes != entityCount)
+                return false;
+            const auto& box = Bounds(brush);
+            for (int a = 0; a < 3; ++a)
+                if (!std::isfinite(box.m_Mins[a]) || !std::isfinite(box.m_Maxs[a]) ||
+                    box.m_Mins[a] > box.m_Maxs[a])
+                    return false;
+            Find(0, box, out);
+            if (out.size() > (size_t)entityCount / 3)
+                return false; // broad brushes are cheaper in the old scan
+            std::sort(out.begin(), out.end());
+            return true;
+        }
+    };
+
+    BrushBoundsTree g_brushBoundsTrees[NUM_HULLS];
+}
+
 static void     CSGBrush(int brushnum)
 {
     int             hull;
@@ -939,17 +1064,20 @@ static void     CSGBrush(int brushnum)
 			}
 		}
 
-        // for each brush in entity e
-        for (bn = 0; bn < e->numbrushes; bn++)
+        static thread_local std::vector<int> nearby;
+        const bool indexed = outside && g_brushBoundsTrees[hull].Candidates(brushnum, *e, nearby);
+        const int count = !outside ? 0 : indexed ? (int)nearby.size() : e->numbrushes;
+        for (bn = 0; bn < count; bn++)
         {
+            const int candidate = indexed ? nearby[bn] : e->firstbrush + bn;
             // see if b2 needs to clip a chunk out of b1
-			if (e->firstbrush + bn == brushnum)
+			if (candidate == brushnum)
 			{
 				continue;
 			}
-            overwrite = e->firstbrush + bn > brushnum;
+            overwrite = candidate > brushnum;
 
-            b2 = &g_mapbrushes[e->firstbrush + bn];
+            b2 = &g_mapbrushes[candidate];
             bh2 = &b2->hulls[hull];
 			if (b2->contents == CONTENTS_TOEMPTY)
 				continue;
@@ -1727,6 +1855,9 @@ static void     ProcessModels()
 			placedcontents = contents;
 		}
 		free (temps);
+
+        for (int hull = 0; hull < NUM_HULLS; ++hull)
+            g_brushBoundsTrees[hull].Reset(first, g_entities[i].numbrushes, hull);
 
         // csg them in order
         if (i == 0) // if its worldspawn....

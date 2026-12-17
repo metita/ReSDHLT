@@ -1,4 +1,6 @@
 #include "bsp5.h"
+#include <algorithm>
+#include <vector>
 
 typedef struct wvert_s
 {
@@ -14,6 +16,7 @@ typedef struct wedge_s
     vec3_t          dir;
     vec3_t          origin;
     wvert_t         head;
+    unsigned        first, count;
 }
 wedge_t;
 
@@ -27,6 +30,7 @@ static int      tjuncfaces;
 
 static wvert_t  wverts[MAX_WVERTS];
 static wedge_t  wedges[MAX_WEDGES];
+static std::vector<vec_t> indexed_edge_points;
 
 //============================================================================
 
@@ -238,6 +242,7 @@ static wedge_t *FindEdge(const vec3_t p1, const vec3_t p2, vec_t* t1, vec_t* t2)
     VectorCopy(dir, w->dir);
     w->head.next = w->head.prev = &w->head;
     w->head.t = 99999;
+    w->first = w->count = 0;
     return w;
 }
 
@@ -249,25 +254,35 @@ static wedge_t *FindEdge(const vec3_t p1, const vec3_t p2, vec_t* t1, vec_t* t2)
  */
 #define T_EPSILON	ON_EPSILON
 
-static void     AddVert(const wedge_t* const w, const vec_t t)
+static void     AddVert(wedge_t* const w, const vec_t t)
 {
     wvert_t*        v;
     wvert_t*        newv;
 
-    v = w->head.next;
-    do
+    // Maps with long collinear edges often add their points in order.
+    // Only bypass the original duplicate scan if the new point is above
+    // every existing point by at least its original merge tolerance.
+    const wvert_t* tail = w->head.prev;
+    if (tail != &w->head && t >= tail->t && fabs(tail->t - t) >= T_EPSILON &&
+        t < w->head.t && fabs(w->head.t - t) >= T_EPSILON)
+        v = &w->head;
+    else
     {
-        if (fabs(v->t - t) < T_EPSILON)
+        v = w->head.next;
+        do
         {
-            return;
+            if (fabs(v->t - t) < T_EPSILON)
+            {
+                return;
+            }
+            if (v->t > t)
+            {
+                break;
+            }
+            v = v->next;
         }
-        if (v->t > t)
-        {
-            break;
-        }
-        v = v->next;
+        while (1);
     }
-    while (1);
 
     // insert a new wvert before v
     hlassume(numwverts < MAX_WVERTS, assume_MAX_WVERTS);
@@ -452,18 +467,32 @@ static void     FixFaceEdges(face_t* f)
 
     *superface = *f;
 
-restart:
-    for (i = 0; i < superface->numpoints; i++)
+    for (i = 0; i < superface->numpoints; )
     {
         j = (i + 1) % superface->numpoints;
 
         w = FindEdge(superface->pts[i], superface->pts[j], &t1, &t2);
 
-        for (v = w->head.next; v->t < t1 + T_EPSILON; v = v->next)
+        vec_t next_t;
+        if (w->count)
         {
+            // Collection is finished: no more points are inserted. Find
+            // the same first eligible position without walking a long list.
+            const vec_t* first = indexed_edge_points.data() + w->first;
+            const vec_t* end = first + w->count;
+            const vec_t* found = std::lower_bound(first, end, t1 + T_EPSILON);
+            next_t = found == end ? w->head.t : *found;
+        }
+        else
+        {
+            // Includes any empty wedge created during the fix pass.
+            for (v = w->head.next; v->t < t1 + T_EPSILON; v = v->next)
+            {
+            }
+            next_t = v->t;
         }
 
-        if (v->t < t2 - T_EPSILON)
+        if (next_t < t2 - T_EPSILON)
         {
             tjuncs++;
             // insert a new vertex here
@@ -471,11 +500,16 @@ restart:
             {
                 VectorCopy(superface->pts[k - 1], superface->pts[k]);
             }
-            VectorMA(w->origin, v->t, w->dir, superface->pts[j]);
+            VectorMA(w->origin, next_t, w->dir, superface->pts[j]);
             superface->numpoints++;
             hlassume(superface->numpoints < MAX_SUPERFACEEDGES, assume_MAX_SUPERFACEEDGES);
-            goto restart;
+            // Only this edge changed. For the closing edge, insertion
+            // wraps to vertex zero, so resume there in original scan order.
+            if (j == 0)
+                i = 0;
+            continue;
         }
+        ++i;
     }
 
     if (superface->numpoints <= MAXPOINTS)
@@ -584,6 +618,23 @@ void            tjunc(node_t* headnode)
     // add extra vertexes on edges where needed
     //
     tjuncs = tjuncfaces = 0;
+
+    indexed_edge_points.clear();
+    for (int edge = 0; edge < numwedges; ++edge)
+    {
+        wedge_t& w = wedges[edge];
+        const wvert_t* v = w.head.next;
+        int short_count = 0;
+        for (; short_count < 16 && v != &w.head; ++short_count)
+            v = v->next;
+        if (v == &w.head)
+            continue;
+
+        w.first = (unsigned)indexed_edge_points.size();
+        for (v = w.head.next; v != &w.head; v = v->next)
+            indexed_edge_points.push_back(v->t);
+        w.count = (unsigned)indexed_edge_points.size() - w.first;
+    }
 
     tjunc_fix_r(headnode);
 

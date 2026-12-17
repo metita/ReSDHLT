@@ -624,6 +624,30 @@ static void ApplyRoomLinks()
 //  LeafFlow
 //      Builds the entire visibility list for a leaf
 // =====================================================================================
+static std::vector<byte> g_skyboxMask;
+static bool g_portalLeafsMatchDisk;
+static void PrepareLeafFlow()
+{
+    g_skyboxMask.assign(g_bitbytes, 0);
+    g_portalLeafsMatchDisk = true;
+    for (int i = 0; i < g_portalleafs; ++i)
+    {
+        if (g_leafcounts[i] != 1 || g_leafstarts[i] != i)
+            g_portalLeafsMatchDisk = false;
+        if (g_leafinfos[i].isskyboxpoint)
+            g_skyboxMask[i >> 3] |= 1u << (i & 7);
+    }
+}
+
+static unsigned CountVisibleBits(const byte* data, unsigned bytes)
+{
+    constexpr byte bits[16] = {0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4};
+    unsigned count = 0;
+    for (unsigned i = 0; i < bytes; ++i)
+        count += bits[data[i] & 15] + bits[data[i] >> 4];
+    return count;
+}
+
 static void     LeafFlow(const int leafnum)
 {
     leaf_t*         leaf;
@@ -687,13 +711,9 @@ static void     LeafFlow(const int leafnum)
 			outbuffer[i >> 3] |= (1 << (i & 7));
 		}
 	}
-	for (i = 0; i < g_portalleafs; i++)
-	{
-		if (g_leafinfos[i].isskyboxpoint)
-		{
-			outbuffer[i >> 3] |= (1 << (i & 7));
-		}
-	}
+    for (i = 0; i < g_bitbytes; ++i)
+        outbuffer[i] |= g_skyboxMask[i];
+
 	for (int r : g_leafinfos[leafnum].removed_leaves) //Reversed info_portal must clear bits after portal flow
 	{
 		if (r != leafnum)
@@ -702,13 +722,13 @@ static void     LeafFlow(const int leafnum)
 		}
 	}
 
-    numvis = 0;
-    for (i = 0; i < g_portalleafs; i++)
+    const unsigned fullbytes = g_portalleafs >> 3;
+    numvis = (int)CountVisibleBits(outbuffer, fullbytes);
+    const unsigned tail = g_portalleafs & 7;
+    if (tail)
     {
-        if (outbuffer[i >> 3] & (1 << (i & 7)))
-        {
-            numvis++;
-        }
+        const byte partial = outbuffer[fullbytes] & ((1u << tail) - 1);
+        numvis += CountVisibleBits(&partial, 1);
     }
 
     //
@@ -719,21 +739,27 @@ static void     LeafFlow(const int leafnum)
 
 	byte buffer2[MAX_MAP_LEAFS / 8];
 	int diskbytes = (g_leafcount_all + 7) >> 3;
-	memset (buffer2, 0, diskbytes);
-	for (i = 0; i < g_portalleafs; i++)
-	{
-		for (j = 0; j < g_leafcounts[i]; j++)
-		{
-			int srcofs = i >> 3;
-			int srcbit = 1 << (i & 7);
-			int dstofs = (g_leafstarts[i] + j) >> 3;
-			int dstbit = 1 << ((g_leafstarts[i] + j) & 7);
-			if (outbuffer[srcofs] & srcbit)
-			{
-				buffer2[dstofs] |= dstbit;
-			}
-		}
-	}
+    if (g_portalLeafsMatchDisk)
+    {
+        // The common case needs no portal-to-disk bit expansion.
+        memcpy(buffer2, outbuffer, diskbytes);
+        if (tail)
+            buffer2[diskbytes - 1] &= (1u << tail) - 1;
+    }
+    else
+    {
+        memset(buffer2, 0, diskbytes);
+        for (i = 0; i < g_portalleafs; ++i)
+        {
+            if (!(outbuffer[i >> 3] & (1u << (i & 7))))
+                continue;
+            for (j = 0; j < g_leafcounts[i]; ++j)
+            {
+                const unsigned leafpos = g_leafstarts[i] + j;
+                buffer2[leafpos >> 3] |= 1u << (leafpos & 7);
+            }
+        }
+    }
 	i = CompressVis (buffer2, diskbytes, compressed, sizeof (compressed));
 
     dest = vismap_p;
@@ -942,7 +968,9 @@ static void     CalcVis()
 //		InitVisBlock();
 //		SetupVisBlockLeafs();
 
+        PrepareBasePortalVis();
 		NamedRunThreadsOn(g_numportals * 2, g_estimate, BasePortalVis);
+        FinishBasePortalVis();
 
 		SortPortals();
 
@@ -2227,6 +2255,7 @@ int             main(const int argc, char** argv)
     Settings();
     g_uncompressed = (byte*)calloc(g_portalleafs, g_bitbytes);
 
+    PrepareLeafFlow();
     CalcVis();
 
 #ifdef ZHLT_NETVIS

@@ -220,6 +220,8 @@ extern volatile int g_vislocalpercent;
 
 extern Zones*          g_Zones;
 
+void PrepareBasePortalVis();
+void FinishBasePortalVis();
 extern void     BasePortalVis(int threadnum);
 
 
