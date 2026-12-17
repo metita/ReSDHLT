@@ -4,10 +4,24 @@
 #include "gpu_gather.h"
 #include <cmath>
 #include <vector>
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#ifdef SYSTEM_WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 edgeshare_t     g_edgeshare[MAX_MAP_EDGES];
 vec3_t          g_face_centroids[MAX_MAP_EDGES]; // BUG: should this be [MAX_MAP_FACES]?
 bool            g_sky_lighting_fix = DEFAULT_SKY_LIGHTING_FIX;
+static bool     CpuFaceHasSavedAo(int face);
 
 //#define TEXTURE_STEP   16.0
 
@@ -760,7 +774,7 @@ static void     CalcFaceExtents(lightinfo_t* l)
 			hlassume (l->surfpt_position != NULL && l->surfpt_surface != NULL, assume_NoMemory);
 		}
 		l->lmcache_ao = NULL;
-		if (g_ao_enable && g_ao_all)
+		if (g_ao_enable && g_ao_all && !CpuFaceHasSavedAo(l->surfnum))
 		{
 			l->lmcache_ao = (vec_t *)calloc (ncells, sizeof (vec_t));
 			hlassume (l->lmcache_ao != NULL, assume_NoMemory);
@@ -1786,6 +1800,7 @@ void            RadGpuResetFace(int facenum)
 }
 
 #include "face_cache.inl"
+#include "cpu_face_cache.inl"
 
 // =====================================================================================
 //  CreateDirectLights
@@ -3124,6 +3139,8 @@ struct gatherlights_t
     unsigned long long          lastuse;
     unsigned long long          built;      // clock at the build: names this list, never repeats
     bool                        valid;
+    uint64_t                    cache_epoch;
+    CpuFaceMask                 cache_mask;
 };
 
 #define GATHERLIGHTS_CACHE 4
@@ -3145,6 +3162,17 @@ static const std::vector<directlight_t*>& GatherLightsForPVS(const byte* const p
         if (e->valid && e->pvs.size() == bytes && !memcmp(e->pvs.data(), pvs, bytes))
         {
             e->lastuse = t_gatherlights_clock;
+            if (cpu_face_dependency)
+            {
+                if (e->cache_epoch != cpu_cache_epoch)
+                {
+                    e->cache_mask = CpuFaceMask{};
+                    for (const auto *l : e->lights)
+                        e->cache_mask.add(l->cpu_cache_slot);
+                    e->cache_epoch = cpu_cache_epoch;
+                }
+                cpu_face_dependency->merge(e->cache_mask);
+            }
             if (built)
             {
                 *built = e->built;
@@ -3158,6 +3186,8 @@ static const std::vector<directlight_t*>& GatherLightsForPVS(const byte* const p
     }
     oldest->pvs.assign(pvs, pvs + bytes);
     oldest->lights.clear();
+    oldest->cache_mask = CpuFaceMask{};
+    oldest->cache_epoch = cpu_face_dependency ? cpu_cache_epoch : 0;
     for (int i = 0; i < 1 + visleafs; i++)
     {
         directlight_t* l = directlights[i];
@@ -3166,9 +3196,13 @@ static const std::vector<directlight_t*>& GatherLightsForPVS(const byte* const p
             for (; l; l = l->next)
             {
                 oldest->lights.push_back(l);
+                if (cpu_face_dependency)
+                    oldest->cache_mask.add(l->cpu_cache_slot);
             }
         }
     }
+    if (cpu_face_dependency)
+        cpu_face_dependency->merge(oldest->cache_mask);
     oldest->valid = true;
     oldest->lastuse = t_gatherlights_clock;
     oldest->built = t_gatherlights_clock;
@@ -5755,7 +5789,8 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 			// No AO on faces of entities that move: it would be baked for where
 			// they start (a func_plat down in its pit) and stay wrong everywhere
 			// else they go.
-			const bool ao = g_ao_enable && pass == LM_NORMAL && !g_face_ao_skip[facenum];
+			const bool ao = g_ao_enable && pass == LM_NORMAL && !g_face_ao_skip[facenum]
+				&& (!g_ao_all || l->lmcache_ao != NULL);
 			const bool aoexempt = ao && !g_ao_all;
 			vec3_t emitterlight[ALLSTYLES];
 			gathertile_t *tile = tiled? &t_gathertiles[(i % l->lmcachewidth) / GATHERTILE_SIDE + (i / l->lmcachewidth) / GATHERTILE_SIDE * tilesw]: NULL;
@@ -6693,6 +6728,9 @@ static void     BuildFacelights_End(const int facenum, facebuild_t *fb, int pass
 
 void            BuildFacelights(const int facenum)
 {
+    if (!cpu_face_reuse.empty() && cpu_face_reuse[facenum])
+        return;
+    CpuFaceDependency dependency(facenum);
     PROF_SCOPE(PROF_BUILDFACELIGHTS);
     WorkBenchScope  workbench_scope(facenum);
 	facebuild_t fb;

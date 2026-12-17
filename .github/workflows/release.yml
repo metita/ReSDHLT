@@ -59,6 +59,8 @@ jobs:
             if ($LASTEXITCODE) { throw "RAD preset regression failed for $variant" }
             python tests/rad_cpu_shadows.py --tools-dir "staging/$variant"
             if ($LASTEXITCODE) { throw "RAD CPU shadows regression failed for $variant" }
+            python tests/cpu_face_cache.py --tools-dir "staging/$variant"
+            if ($LASTEXITCODE) { throw "RAD CPU face cache regression failed for $variant" }
 
             $symbolDir = "symbols/$variant/tools"
             New-Item -ItemType Directory -Force $symbolDir | Out-Null

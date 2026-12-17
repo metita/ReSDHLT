@@ -21,6 +21,7 @@
 #include "compress.h"
 #include "cmdlinecfg.h"
 
+#include <cstdint>
 #include <vector>
 
 #ifdef SYSTEM_WIN32
@@ -221,6 +222,7 @@ emittype_t;
 typedef struct directlight_s
 {
     struct directlight_s* next;
+    unsigned int    cpu_cache_slot; // zero for non-editable light
     emittype_t      type;
     int             style;
     vec3_t          origin;
@@ -557,6 +559,10 @@ extern vec_t*	g_skynormalsizes[SKYLEVELMAX+1]; // the weight of each normal
 extern unsigned int* g_skyparents[SKYLEVELMAX+1];
 extern void     BuildDiffuseNormals ();
 extern void     BuildFacelights(int facenum);
+extern void     RadCpuFaceCacheArguments(int argc, char **argv);
+extern int      RadCpuFaceCacheBegin();
+extern void     RadCpuFaceCacheEnd();
+
 extern void     PrecompLightmapOffsets();
 extern void		ReduceLightmap ();
 extern void     FinalLightFace(int facenum);

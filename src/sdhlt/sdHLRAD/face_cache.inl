@@ -1,4 +1,3 @@
-#ifdef SDHLT_GPU
 #include <cmath>
 #include <cstdint>
 #include <memory>
@@ -163,4 +162,3 @@ bool RadUnpackFaces (void *source, bool (*readBytes)(void *, void *, size_t),
     }
     return true;
 }
-#endif

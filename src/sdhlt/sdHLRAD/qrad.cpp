@@ -3560,8 +3560,13 @@ static void     RadWorld()
     }
 	if (!(g_gpu && g_gpu_gather && GpuBuildFacelights()))
 	{
-		RadEnsurePositionMaps ();
-		NamedRunThreadsOnIndividual(g_numfaces, g_estimate, BuildFacelights);
+		const int reused = RadCpuFaceCacheBegin ();
+		if (reused < g_numfaces)
+		{
+			RadEnsurePositionMaps (reused > 0 && reused >= g_numfaces / 4);
+			NamedRunThreadsOnIndividual(g_numfaces, g_estimate, BuildFacelights);
+		}
+		RadCpuFaceCacheEnd ();
 	}
     const double gatherEnd = g_profile ? I_FloatTime() : 0.0;
     if (g_workbench)
@@ -3768,7 +3773,7 @@ static void     Usage()
     Log("    -lights file    : Manually specify a lights.rad file to use\n");
     Log("    -noskyfix       : Disable light_environment being global\n");
     Log("    -adaptshadows   : Enable adaptive shadow sampling (approximate)\n");
-    Log("    -facecache      : Reuse filtered faces and patch lights (single-style incremental GPU gather)\n");
+    Log("    -facecache      : Reuse filtered faces and patch lights (single-style incremental CPU or GPU lighting)\n");
     Log("    -lightcache     : Reuse direct lighting (requires -incremental and Vulkan gather)\n");
     Log("    -gpubounces     : Enable compatible multi-bounce Vulkan accumulation with GPU transfers\n");
     Log("    -converge #     : Stop style-0 bounces at max patch delta, 0 to 1 (0 = unchanged)\n");
@@ -5333,6 +5338,7 @@ int             main(const int argc, char** argv)
 #endif
     ParseEntities();
     ApplyCliOverrides();
+    RadCpuFaceCacheArguments(argc, argv);
 	if (g_fastmode)
 	{
 		g_numbounce = 0;
