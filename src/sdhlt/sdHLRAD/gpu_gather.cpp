@@ -1314,6 +1314,12 @@ bool GpuBuildFacelights ()
         }
     }
     rad::gpu::set_adapter_override (g_gpu_adapter);
+    // Do not marshal the level on the host if no Vulkan device can run it.
+    if (!rad::gpu::available ())
+    {
+        Warning ("-gpu gather: %s; using the CPU path", rad::gpu::last_error ().c_str ());
+        return false;
+    }
 
     g_data = new gpu_gather_data ();
     g_data->rowbytes = (size_t)((g_dmodels[0].visleafs + 7) / 8);
@@ -1326,13 +1332,6 @@ bool GpuBuildFacelights ()
     if (!MarshalScene (scene))
     {
         Warning ("-gpu: the map exceeds the kernel's light or style limits; using the CPU path");
-        GpuGatherFinish ();
-        return false;
-    }
-
-    if (!rad::gpu::available ())
-    {
-        Warning ("-gpu gather: %s; using the CPU path", rad::gpu::last_error ().c_str ());
         GpuGatherFinish ();
         return false;
     }

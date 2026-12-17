@@ -56,6 +56,11 @@ namespace gpu
             // the conservative wall budget, even when above the tuning target.
             if (dense && ceiling_ >= workgroup_items)
                 dense_floor_ = first_;
+            // The static workload cap is a safety bound. A measured cap is
+            // only temporary on non-dense workloads: a successful cold call
+            // may include driver deferred compilation, not per-item work.
+            hard_ceiling_ = ceiling_;
+            allow_reprobe_ = !dense;
         }
 
         void begin_chunk ()
@@ -73,17 +78,15 @@ namespace gpu
 
         void completed (std::size_t count, double seconds)
         {
-            if (!count || !(seconds > 1e-6) || !std::isfinite (seconds))
+            // Tails do not tell us the cost of a normal batch, even if
+            // a tail crosses a face that is expensive to trace.
+            if (!count || count != hint_ || !(seconds > 1e-6) || !std::isfinite (seconds))
                 return;
 
             if (dense_floor_)
             {
-                // Tails do not tell us the cost of a full batch. Use only
-                // completed calls; this includes host and any deep pass, not
-                // just one GPU dispatch and not an estimate of the OS timeout.
-                if (count != hint_)
-                    return;
-
+                // Include host work and any deep pass, not just hardware
+                // time, when deciding if a busy group really needs to shrink.
                 constexpr double near_budget = 1.10;
                 if (count == dense_floor_ && seconds > near_budget)
                 {
@@ -122,29 +125,45 @@ namespace gpu
                 return;
             }
 
-            // A short tail is not evidence that a normal batch is cheap.
-            if (count != hint_)
+            // Only comfortably fast *consecutive* full batches can reopen
+            // a measured cap; keep the hard dense/TDR protections intact.
+            if (seconds >= 0.8 * target_)
+            {
+                stable_ = 0;
                 return;
+            }
             if (stable_ < 4 && ++stable_ < 4)
-                return;
-            if (seconds >= 0.8 * target_ || hint_ == ceiling_)
                 return;
 
             const double scale = target_ / seconds < growth_ ? target_ / seconds : growth_;
+            if (hint_ == ceiling_)
+            {
+                if (!allow_reprobe_ || ceiling_ == hard_ceiling_)
+                    return;
+                const std::size_t probe = bounded_by(static_cast<double> (count) * scale, hard_ceiling_);
+                ceiling_ = lesser(hard_ceiling_, probe > count ? probe : count + 1);
+                hint_ = ceiling_;
+                stable_ = 0;
+                return;
+            }
+
             const std::size_t estimate = bounded (static_cast<double> (count) * scale);
             hint_ = lesser (ceiling_, estimate > count ? estimate : count + 1);
         }
 
     private:
         static std::size_t lesser (std::size_t a, std::size_t b) { return a < b ? a : b; }
-        std::size_t bounded (double n) const
+        static std::size_t bounded_by (double n, std::size_t cap)
         {
-            return n < 1 ? 1 : (n >= static_cast<double> (ceiling_) ? ceiling_ : static_cast<std::size_t> (n));
+            return n < 1 ? 1 : (n >= static_cast<double> (cap) ? cap : static_cast<std::size_t> (n));
         }
+        std::size_t bounded (double n) const { return bounded_by(n, ceiling_); }
 
         std::size_t first_ = 1;
         std::size_t hint_ = 1;
         std::size_t ceiling_ = 1;
+        std::size_t hard_ceiling_ = 1;
+        bool allow_reprobe_ = false;
         std::size_t dense_floor_ = 0;
         unsigned stable_ = 0;
         double prior_near_budget_ = 0.0;

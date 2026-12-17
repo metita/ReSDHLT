@@ -523,6 +523,9 @@ install(FILES
 # binary directly from its build directory cannot see.
 include(CTest)
 if (BUILD_TESTING)
+    add_executable(gather_schedule_test tests/gather_schedule.cpp)
+    target_compile_features(gather_schedule_test PRIVATE cxx_std_17)
+    add_test(NAME rad-gather-schedule COMMAND gather_schedule_test)
     find_package(Python3 COMPONENTS Interpreter QUIET)
     if (Python3_Interpreter_FOUND)
         add_test(NAME package-layout-smoke

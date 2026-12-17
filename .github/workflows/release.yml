@@ -44,6 +44,9 @@ jobs:
             cmake --build --preset $variant --parallel
             if ($LASTEXITCODE) { throw "CMake build failed for $variant" }
 
+            ctest --test-dir "build/$variant" --output-on-failure -R "^rad-gather-schedule$"
+            if ($LASTEXITCODE) { throw "Vulkan scheduling regression failed for $variant" }
+
             cmake --install "build/$variant" --prefix "staging/$variant"
             if ($LASTEXITCODE) { throw "CMake install failed for $variant" }
 

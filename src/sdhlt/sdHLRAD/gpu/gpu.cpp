@@ -557,6 +557,7 @@ namespace rad
                 VkBuffer buffer = VK_NULL_HANDLE;
                 VkDeviceMemory memory = VK_NULL_HANDLE;
                 void *mapped = nullptr; // only for host visible buffers
+                VkDeviceSize capacity = 0;
 
                 void destroy()
                 {
@@ -573,6 +574,7 @@ namespace rad
                     buffer = VK_NULL_HANDLE;
                     memory = VK_NULL_HANDLE;
                     mapped = nullptr;
+                    capacity = 0;
                 }
             };
 
@@ -629,6 +631,7 @@ namespace rad
                     out.destroy();
                     return false;
                 }
+                out.capacity = size;
                 if (!map)
                     return true;
                 if (g.fn.MapMemory(g.device, out.memory, 0, VK_WHOLE_SIZE, 0, &out.mapped)
@@ -705,6 +708,108 @@ namespace rad
                 staging.destroy();
                 if (!ok)
                     destination.destroy();
+                return ok;
+            }
+
+            struct StorageUpload
+            {
+                gpu_buffer *target;
+                const void *data;
+                size_t size;
+            };
+
+            // One bounded staging allocation and one queue submission for
+            // the resident gather tables. The dedicated buffers and shader
+            // bindings do not change, so this is independent of the kernel.
+            bool upload_storage_batch_locked(const StorageUpload *blocks, size_t count,
+                                             const char *scope)
+            {
+                constexpr size_t staging_limit = 32u * 1024u * 1024u;
+                static const bool disabled = [] {
+                    const char *v = std::getenv("SDHLT_GPU_BATCH_UPLOAD");
+                    return v && !std::strcmp(v, "0");
+                }();
+                size_t bytes = 0;
+                bool batch = !disabled;
+                for (size_t i = 0; i < count && batch; ++i)
+                {
+                    if ((blocks[i].size & 3) || blocks[i].size > staging_limit - bytes)
+                        batch = false;
+                    else
+                        bytes += blocks[i].size;
+                }
+                if (!batch)
+                {
+                    for (size_t i = 0; i < count; ++i)
+                    {
+                        blocks[i].target->destroy();
+                        if (!upload_device_buffer_locked(*blocks[i].target, blocks[i].data, blocks[i].size,
+                                                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, scope))
+                            return false;
+                    }
+                    return true;
+                }
+
+                for (size_t i = 0; i < count; ++i)
+                {
+                    gpu_buffer &target = *blocks[i].target;
+                    const VkDeviceSize need = blocks[i].size ? blocks[i].size : 16;
+                    if (target.capacity < need)
+                    {
+                        target.destroy();
+                        if (!create_buffer(target, need, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                           VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false))
+                        {
+                            g.error = std::string(scope) + ": device buffer allocation failed";
+                            return false;
+                        }
+                    }
+                }
+                if (!bytes)
+                    return true;
+
+                gpu_buffer staging;
+                if (!create_buffer(staging, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true))
+                {
+                    g.error = std::string(scope) + ": batch staging allocation failed";
+                    return false;
+                }
+                auto submit = [&]() {
+                    if (!check_vk_locked(scope, "vkResetCommandPool",
+                                         g.fn.ResetCommandPool(g.device, g.command_pool, 0)))
+                        return false;
+                    VkCommandBufferBeginInfo cbbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+                    cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                    if (!check_vk_locked(scope, "vkBeginCommandBuffer", g.fn.BeginCommandBuffer(g.command_buffer, &cbbi)))
+                        return false;
+                    size_t offset = 0;
+                    for (size_t i = 0; i < count; ++i)
+                    {
+                        const size_t size = blocks[i].size;
+                        if (!size)
+                            continue;
+                        std::memcpy(static_cast<char*>(staging.mapped) + offset, blocks[i].data, size);
+                        VkBufferCopy region = {offset, 0, size};
+                        g.fn.CmdCopyBuffer(g.command_buffer, staging.buffer, blocks[i].target->buffer, 1, &region);
+                        offset += size;
+                    }
+                    VkMemoryBarrier to_compute = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                    to_compute.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                    to_compute.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                    g.fn.CmdPipelineBarrier(g.command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
+                                            &to_compute, 0, nullptr, 0, nullptr);
+                    if (!check_vk_locked(scope, "vkEndCommandBuffer", g.fn.EndCommandBuffer(g.command_buffer))
+                        || !check_vk_locked(scope, "vkResetFences", g.fn.ResetFences(g.device, 1, &g.fence)))
+                        return false;
+                    VkSubmitInfo info = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                    info.commandBufferCount = 1;
+                    info.pCommandBuffers = &g.command_buffer;
+                    return queue_submit_locked(scope, info, g.fence) && wait_fences_locked(scope, 1, &g.fence);
+                };
+                const bool ok = submit();
+                staging.destroy(); // quarantine keeps any uncertain submission resources alive
                 return ok;
             }
 
@@ -1500,26 +1605,30 @@ namespace rad
                 return false;
             }
 
-            // The kernel is chosen by the map's real tree depth, so this has to
-            // come before the pipeline is built.
-            const int depth = tnode_tree_depth(scene.tnodes);
-            if (depth > kernel_trace_stack)
+            // The immutable scene was already validated for this session.
+            // On later chunks only the visible-leaf tables change.
+            int depth = 0;
+            if (!reuse)
             {
-                g.error = "gather_begin: bsp tree depth " + std::to_string(depth)
-                    + " exceeds the kernel trace stack (" + std::to_string(kernel_trace_stack) + ")";
-                return false;
-            }
-            bool single_style = true;
-            for (size_t i = 0; i < scene.lights.size(); i++)
-            {
-                if (scene.lights[i].compact_style != 0)
+                depth = tnode_tree_depth(scene.tnodes);
+                if (depth > kernel_trace_stack)
                 {
-                    single_style = false;
-                    break;
+                    g.error = "gather_begin: bsp tree depth " + std::to_string(depth)
+                        + " exceeds the kernel trace stack (" + std::to_string(kernel_trace_stack) + ")";
+                    return false;
                 }
+                bool single_style = true;
+                for (const light_gpu &light : scene.lights)
+                {
+                    if (light.compact_style != 0)
+                    {
+                        single_style = false;
+                        break;
+                    }
+                }
+                if (!ensure_device_locked() || !ensure_gather_pipeline_locked(float_normalize, depth, single_style, scene.pcf, width))
+                    return false;
             }
-            if (!ensure_device_locked() || !ensure_gather_pipeline_locked(float_normalize, depth, single_style, scene.pcf, width))
-                return false;
 
             // per pvs row, the ascending list of lit leaf indices the row can
             // see (the leaf 0 entry obeys sky_lighting_fix); the kernel walks
@@ -1549,23 +1658,16 @@ namespace rad
                 vis_range[r * 2 + 1] = (uint32_t)vis_list.size() - first;
             }
 
-            // vulkan buffers cannot be zero sized; optional arrays get a
-            // dummy allocation the kernel never indexes
-            auto upload = [&](gpu_buffer &buf, const void *data, size_t size)
-            {
-                return upload_device_buffer_locked(buf, data, size,
-                                                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                                                   "gather scene upload");
-            };
 
             if (reuse)
             {
                 // Geometry, light tables, readback buffers and the descriptor
                 // pool stay resident. Only these two PVS bindings change.
-                gsess.scene_bufs[5].destroy();
-                gsess.scene_bufs[7].destroy();
-                if (!upload(gsess.scene_bufs[5], vis_list.data(), vis_list.size() * sizeof(uint32_t))
-                    || !upload(gsess.scene_bufs[7], vis_range.data(), vis_range.size() * sizeof(uint32_t)))
+                const StorageUpload uploads[] = {
+                    {&gsess.scene_bufs[5], vis_list.data(), vis_list.size() * sizeof(uint32_t)},
+                    {&gsess.scene_bufs[7], vis_range.data(), vis_range.size() * sizeof(uint32_t)},
+                };
+                if (!upload_storage_batch_locked(uploads, 2, "gather PVS upload"))
                 {
                     gather_end_locked();
                     return false;
@@ -1601,22 +1703,17 @@ namespace rad
             const VkDeviceSize results_size =
                 (VkDeviceSize)max_chunk_items * sizeof(gather_result_gpu);
 
-            bool ok = upload(gsess.scene_bufs[0], scene.tnodes.data(),
-                             scene.tnodes.size() * sizeof(tnode_gpu))
-                && upload(gsess.scene_bufs[1], scene.lightleafs.data(),
-                          scene.lightleafs.size() * sizeof(lightleaf_gpu))
-                && upload(gsess.scene_bufs[2], scene.lights.data(),
-                          scene.lights.size() * sizeof(light_gpu))
-                && upload(gsess.scene_bufs[3], scene.sun_normals.data(),
-                          scene.sun_normals.size() * sizeof(float))
-                && upload(gsess.scene_bufs[4], scene.sky_normals.data(),
-                          scene.sky_normals.size() * sizeof(float))
-                && upload(gsess.scene_bufs[5], vis_list.data(),
-                          vis_list.size() * sizeof(uint32_t))
-                && upload(gsess.scene_bufs[6], scene.face_gap.data(),
-                          scene.face_gap.size() * sizeof(float))
-                && upload(gsess.scene_bufs[7], vis_range.data(),
-                          vis_range.size() * sizeof(uint32_t))
+            const StorageUpload uploads[] = {
+                {&gsess.scene_bufs[0], scene.tnodes.data(), scene.tnodes.size() * sizeof(tnode_gpu)},
+                {&gsess.scene_bufs[1], scene.lightleafs.data(), scene.lightleafs.size() * sizeof(lightleaf_gpu)},
+                {&gsess.scene_bufs[2], scene.lights.data(), scene.lights.size() * sizeof(light_gpu)},
+                {&gsess.scene_bufs[3], scene.sun_normals.data(), scene.sun_normals.size() * sizeof(float)},
+                {&gsess.scene_bufs[4], scene.sky_normals.data(), scene.sky_normals.size() * sizeof(float)},
+                {&gsess.scene_bufs[5], vis_list.data(), vis_list.size() * sizeof(uint32_t)},
+                {&gsess.scene_bufs[6], scene.face_gap.data(), scene.face_gap.size() * sizeof(float)},
+                {&gsess.scene_bufs[7], vis_range.data(), vis_range.size() * sizeof(uint32_t)},
+            };
+            const bool ok = upload_storage_batch_locked(uploads, 8, "gather scene upload")
                 && create_host_buffer(gsess.item_buf,
                                       (VkDeviceSize)max_chunk_items * sizeof(work_item_gpu))
                 && create_buffer(gsess.near_buf, near_size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
@@ -1631,7 +1728,8 @@ namespace rad
                                  | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true);
             if (!ok)
             {
-                g.error = "gather_begin: buffer creation failed";
+                if (g.error.empty())
+                    g.error = "gather_begin: buffer creation failed";
                 gather_end_locked();
                 return false;
             }

@@ -151,6 +151,27 @@ int main ()
         check (scales.next (1000) == 16, "dense policy starved the workgroup");
         light.completed (128, 0.5);
         check (light.next (1000) == 64 && light.ceiling () == 65536, "non-dense policy changed");
+        DirectGatherSchedule startup (65536, 443, 2, "software Vulkan");
+        startup.completed (128, 9.093);
+        check (startup.next (10000) == 3 && startup.ceiling () == 3,
+               "exceptionally slow successful submit should shrink immediately");
+        for (int i = 0; i != 3; ++i) startup.completed (3, 0.001);
+        check (startup.next (10000) == 3, "reprobed before four fast full batches");
+        startup.completed (2, 4.0); // the small tail is ignored, even if slow
+        startup.completed (3, 0.001);
+        check (startup.next (10000) == 4, "small cap could not recover after cold compile");
+        for (int i = 0; i != 80; ++i)
+            startup.completed (startup.next (10000), 0.001);
+        check (startup.next (10000) >= 128 && startup.ceiling () <= 16384,
+               "fast full batches could not recover within the hard PCF limit");
+        DirectGatherSchedule persist (65536, 443, 2, "software Vulkan");
+        persist.completed (128, 9.093);
+        for (int i = 0; i != 20; ++i)
+        {
+            persist.completed (persist.next (10000), 0.001);
+            persist.completed (persist.next (10000), 0.21);
+        }
+        check (persist.next (10000) == 3, "unsteady timings lifted a protective limit");
         tiny.completed (1, 4.0);
         check (tiny.next (99) == 1 && tiny.ceiling () == 1, "cannot shrink below one work item");
 
