@@ -5,7 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [2.5.0] - 2026-12-17
+## [2.5.1] - 2026-12-17
+
+- Package the CPU face cache on Windows. Isolate the Windows SDK from lighting
+  math to prevent legacy SDK macros colliding with shader-related names.
+
+## [2.5.0] - 2026-12-17 (source tag only)
 
 - CPU RAD can reuse completed face and patch lighting, including when the
   selected GPU is unavailable. Compatible light-energy edits only recalculate

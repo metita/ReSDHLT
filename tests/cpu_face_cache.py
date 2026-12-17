@@ -87,7 +87,7 @@ def check(root, tools):
     reference, _, reference_seconds = render(bright, control, late)
     assert 0 < hits < total and partial == reference and partial != changed_output, (hits, total)
     print(f"PASS light edit: reused {hits}/{total} faces; same BSP "
-          f"(CPU {reference_seconds:.3f} → {partial_seconds:.3f} s)", flush=True)
+          f"(CPU {reference_seconds:.3f} -> {partial_seconds:.3f} s)", flush=True)
 
     raw = cache.read_bytes()
     cache.write_bytes(raw[:-1] + bytes([raw[-1] ^ 16]))
@@ -103,7 +103,7 @@ def check(root, tools):
     styled_output, miss, _ = render(styled)
     styled_reference, _, _ = render(styled, control)
     assert not miss[0] and styled_output == styled_reference and cache.read_bytes() == old_cache
-    print(f"PASS full repeat {cold_seconds:.3f} → {warm_seconds:.3f} s; "
+    print(f"PASS full repeat {cold_seconds:.3f} -> {warm_seconds:.3f} s; "
           "late settings, corrupt file, moved light, and alternate style matched clean RAD", flush=True)
 
     # A texlight edit changes an external file but not a single input BSP
