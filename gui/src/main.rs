@@ -3596,17 +3596,22 @@ impl App {
             tr("Aceleración opcional"),
             tr("Las opciones aproximadas pueden cambiar la iluminación. Compara el resultado antes de publicar."),
             |ui| {
-                let cache = self.opts.can_cache_lights();
-                ui.add_enabled_ui(cache, |ui| {
+                let face_cache = self.opts.can_cache_faces();
+                let light_cache = self.opts.can_cache_lights();
+                ui.add_enabled_ui(face_cache, |ui| {
                     toggle_row(ui, m, tr("Caché de caras"),
-                        tr("Reutiliza la iluminación directa de caras y parches aunque cambies la gamma, la escala o los rebotes. Al editar luces puntuales o focos compatibles, omite las caras sin cambios. Requiere Vulkan y un solo estilo de luz."),
+                        tr("Reutiliza la iluminación directa de caras y parches aunque cambies la gamma, la escala o los rebotes. Al editar luces puntuales o focos compatibles, omite las caras sin cambios. Funciona en CPU y Vulkan con un solo estilo de luz y muestreo fijo."),
                         Some("-facecache"), &mut self.opts.face_cache);
+                });
+                ui.add_enabled_ui(light_cache, |ui| {
                     toggle_row(ui, m, tr("Caché de luces"),
                         tr("Reutiliza iluminación directa al editar luces puntuales o focos en mapas con un solo estilo de luz. RAD comprueba si los datos siguen siendo válidos. Requiere que la iluminación directa se ejecute en Vulkan."),
                         Some("-lightcache"), &mut self.opts.light_cache);
                 });
-                if !cache {
-                    hint(ui, m, tr("Activa Caché incremental, GPU y Gather directo. Usa oclusión global o desactívala."), MUTED);
+                if !face_cache {
+                    hint(ui, m, tr("Activa Caché incremental. Usa oclusión global o desactívala."), MUTED);
+                } else if !light_cache {
+                    hint(ui, m, tr("La caché de luces requiere GPU y Gather directo."), MUTED);
                 }
                 let shadows = self.opts.can_adapt_shadows();
                 ui.add_enabled_ui(shadows, |ui| {

@@ -925,8 +925,12 @@ impl Options {
         a
     }
 
+    pub fn can_cache_faces(&self) -> bool {
+        self.incremental && self.ao != AoMode::Direct
+    }
+
     pub fn can_cache_lights(&self) -> bool {
-        self.incremental && self.gpu && self.gpu_gather && self.ao != AoMode::Direct
+        self.can_cache_faces() && self.gpu && self.gpu_gather
     }
 
     pub fn can_adapt_shadows(&self) -> bool {
@@ -997,13 +1001,11 @@ impl Options {
         if self.incremental {
             a.push("-incremental".to_string());
         }
-        if self.can_cache_lights() {
-            if self.face_cache {
-                a.push("-facecache".to_string());
-            }
-            if self.light_cache {
-                a.push("-lightcache".to_string());
-            }
+        if self.face_cache && self.can_cache_faces() {
+            a.push("-facecache".to_string());
+        }
+        if self.light_cache && self.can_cache_lights() {
+            a.push("-lightcache".to_string());
         }
         if self.adaptive_shadows && self.can_adapt_shadows() {
             a.push("-adaptshadows".to_string());
@@ -1335,7 +1337,7 @@ mod final_quality_tests {
         assert!(!has(&saved, "-lightcache"));
         saved.incremental = true;
         saved.gpu_gather = false;
-        assert!(!has(&saved, "-facecache"));
+        assert!(has(&saved, "-facecache"));
         assert!(!has(&saved, "-lightcache"));
         saved.gpu_gather = true;
         saved.ao = AoMode::Direct;
@@ -1346,7 +1348,7 @@ mod final_quality_tests {
         assert!(!has(&saved, "-gpubounces"));
         saved.gpu_transfers = true;
         saved.gpu = false;
-        assert!(!has(&saved, "-facecache"));
+        assert!(has(&saved, "-facecache"));
         assert!(!has(&saved, "-lightcache") && !has(&saved, "-gpubounces"));
         assert!(has(&saved, "-adaptshadows") && has(&saved, "-converge"));
         saved.gpu = true;

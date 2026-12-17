@@ -232,7 +232,7 @@ Para comparar contra la ruta de referencia, desactiva la GPU. Si solo quieres de
 
 ### Aceleración opcional de RAD
 
-- **Caché de caras** está activa en Publicar y Cine. Guarda iluminación filtrada, oclusión global y aportes de los parches en .bsp.facecache. Requiere caché incremental, cálculo directo en Vulkan, un solo estilo y muestreo fijo. Busca “Face cache” en el registro.
+- **Caché de caras** está activa en Publicar y Cine. Guarda iluminación filtrada, oclusión global y aportes de los parches en `.bsp.cpufacecache` para CPU y `.bsp.facecache` para Vulkan. Requiere caché incremental, un solo estilo y muestreo fijo. Busca “CPU face cache” o “Face cache” en el registro.
 - **Caché de luces** requiere caché incremental e iluminación directa en Vulkan. Guarda la contribución directa por muestra en un archivo adicional .bsp.lightcache. En mapas de un solo estilo puede reutilizar parte del cálculo tras cambios de color o intensidad de luces puntuales y focos.
 - **Sombras adaptativas** requiere PCF 2 o superior. Utiliza menos rayos para luces débiles y para direcciones del cielo con visibilidad uniforme. Al activarla, cambiar la energía de una luz invalida toda la caché directa.
 - **Rebotes GPU** mantiene en Vulkan las transferencias compatibles. Si la escena requiere CPU, RAD vuelve a usarla.
