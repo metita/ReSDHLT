@@ -1,4 +1,4 @@
-ReSDHLT 2.4.0  |  Windows x64
+ReSDHLT 2.5.0  |  Windows x64
 
 GETTING STARTED
 
@@ -13,10 +13,10 @@ Use Log to filter compiler messages and find troubleshooting tips.
 
 EDITING LIGHTS
 
-Enable Incremental cache, GPU, Direct gather and Face cache. Apply ambient
-occlusion (AO) to all lighting or turn it off. Keep the map name and output
-folder unchanged. Both direct lighting caches require Vulkan. If Automatic
-selection picks the CPU for a small map, turn it off to request Vulkan.
+Enable Incremental cache and Face cache. Apply ambient occlusion (AO) to all
+lighting or turn it off. Keep the map name and output folder unchanged.
+Face cache works with CPU or Vulkan. Light cache additionally requires
+Vulkan and Direct gather.
 
 With a single light style and fixed sampling, you can change gamma, scale
 or bounce count without recalculating direct lighting. When you change the
@@ -31,8 +31,8 @@ Moving lights or changing geometry or the sky can invalidate all direct
 lighting. With Adaptive shadows enabled, changing a light's energy also
 triggers a full direct lighting pass.
 
-Local cache files include .inc, .bsp.aocache, .bsp.facecache and optionally
-.bsp.lightcache. The Musicbox face cache takes 8.6 MB. Allow extra space for
+Local cache files include .inc, .bsp.aocache, .bsp.cpufacecache,
+.bsp.facecache and optionally .bsp.lightcache. The Musicbox face cache takes 8.6 MB. Allow extra space for
 temporary copies. You can delete the caches when RAD is closed. Keep them
 off the game server and FastDL.
 
