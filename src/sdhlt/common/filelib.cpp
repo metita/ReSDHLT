@@ -3,12 +3,14 @@
 #endif
 
 #ifdef SYSTEM_WIN32
+#include <windows.h>
 #include <sys/stat.h>
 #include <io.h>
 #include <fcntl.h>
 #endif
 
 #ifdef SYSTEM_POSIX
+#include <sys/statvfs.h>
 #ifdef HAVE_SYS_STAT_H
 #include <sys/stat.h>
 #endif
@@ -28,6 +30,25 @@
 #include "mathtypes.h"
 #include "mathlib.h"
 #include "blockmem.h"
+#include <string>
+
+uint64_t q_available_space(const char* file_path)
+{
+    const std::string path(file_path);
+    const auto split = path.find_last_of("/\\");
+    std::string dir = split != std::string::npos ? path.substr(0, split + 1) : ".";
+#ifdef SYSTEM_WIN32
+    if (split == std::string::npos && path.size() >= 2 && path[1] == ':')
+        dir = path.substr(0, 2) + "\\";
+    ULARGE_INTEGER available;
+    return GetDiskFreeSpaceExA(dir.c_str(), &available, nullptr, nullptr) ? available.QuadPart : 0;
+#elif defined(SYSTEM_POSIX)
+    struct statvfs disk;
+    return statvfs(dir.c_str(), &disk) == 0 ? uint64_t(disk.f_bavail) * disk.f_frsize : 0;
+#else
+    return 0;
+#endif
+}
 
 /*
  * ==============

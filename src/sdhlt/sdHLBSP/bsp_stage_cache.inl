@@ -168,11 +168,7 @@ void SaveBspStage(const std::string& base, uint64_t key)
         header[i + 2] = length;
     }
     // The optional snapshot must not crowd out the remaining VIS/RAD writes.
-    const std::filesystem::path path(base);
-    const auto dir = path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
-    std::error_code ec;
-    const auto disk = std::filesystem::space(dir, ec);
-    if (ec || disk.available < (UINT64_C(160) << 20) + data.size() * 2)
+    if (q_available_space(base.c_str()) < (UINT64_C(160) << 20) + data.size() * 2)
         return;
     header[1] = bsp_stage_seed;
     BspStageHash(header[1], header + 2, sizeof(header) - 2 * sizeof(header[0]));

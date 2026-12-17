@@ -1,6 +1,7 @@
 #ifndef FILELIB_H__
 #define FILELIB_H__
 #include "cmdlib.h" //--vluzacn
+#include <cstdint>
 
 #if _MSC_VER >= 1000
 #pragma once
@@ -11,6 +12,7 @@ extern long     getfilesize(const char* const filename);
 extern long     getfiledata(const char* const filename, char* buffer, const int buffersize);
 extern bool     q_exists(const char* const filename);
 extern int      q_filelength(FILE* f);
+extern uint64_t q_available_space(const char* file_path);
 
 extern FILE*    SafeOpenWrite(const char* const filename);
 extern FILE*    SafeOpenRead(const char* const filename);

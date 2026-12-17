@@ -16,8 +16,10 @@
 #endif
 
 #include "bsp5.h"
-#include <filesystem>
 #include <cstdint>
+#include <string>
+#include <cerrno>
+#include <cstdio>
 #include <vector>
 #ifndef SYSTEM_WIN32
 #include <unistd.h>

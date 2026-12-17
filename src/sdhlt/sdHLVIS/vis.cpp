@@ -35,7 +35,7 @@
 #include <vector>
 #include <iostream>
 #include <cstdint>
-#include <filesystem>
+#include <cstdio>
 #ifndef SYSTEM_WIN32
 #include <unistd.h>
 #endif
@@ -1742,13 +1742,9 @@ void SaveVisCache(const std::string& path, uint64_t key)
 {
     if (g_visdatasize <= 0)
         return;
-    const std::filesystem::path destination(path);
-    const auto dir = destination.has_parent_path() ? destination.parent_path() : std::filesystem::path(".");
-    std::error_code ec;
-    const auto disk = std::filesystem::space(dir, ec);
     // VIS may be followed by RAD, which still needs space for its BSP and
     // working files. Treat the cache update as optional.
-    if (ec || disk.available < (UINT64_C(160) << 20) +
+    if (q_available_space(path.c_str()) < (UINT64_C(160) << 20) +
         static_cast<uint64_t>(g_visdatasize) + g_numleafs * sizeof(int32_t) + 32)
         return;
 #ifdef SYSTEM_WIN32

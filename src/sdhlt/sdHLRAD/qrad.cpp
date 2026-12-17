@@ -23,7 +23,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <algorithm>
-#include <filesystem>
 #ifdef __AVX2__
 #include <immintrin.h>
 #endif
@@ -3438,20 +3437,16 @@ bool RadSpaceForFaceCache(size_t cache_bytes)
     // one, leave space for the input BSP and the largest configured lighting
     // and texture lumps, which can change size during RAD. Do not count on
     // space from an old cache; a successful atomic update may need both files.
-    const std::filesystem::path bsp(g_source);
-    const auto dir = bsp.has_parent_path() ? bsp.parent_path() : std::filesystem::path(".");
-    std::error_code ec;
-    const auto input_bytes = std::filesystem::file_size(bsp, ec);
-    if (ec)
+    const long source_bytes = getfilesize(g_source);
+    if (source_bytes <= 0)
         return false;
-    const auto disk = std::filesystem::space(dir, ec);
-    if (ec)
-        return false;
+    const auto input_bytes = static_cast<uint64_t>(source_bytes);
+    const auto available = q_available_space(g_source);
     const uint64_t lighting = g_max_map_lightdata > 0 ? g_max_map_lightdata : 0;
     const uint64_t textures = g_max_map_miptex > 0 ? g_max_map_miptex : 0;
     const uint64_t extra = lighting + textures + (UINT64_C(1) << 20);
-    return disk.available >= input_bytes && disk.available - input_bytes >= extra &&
-        disk.available - input_bytes - extra >= cache_bytes;
+    return available >= input_bytes && available - input_bytes >= extra &&
+        available - input_bytes - extra >= cache_bytes;
 }
 
 static bool position_maps_ready = false;
