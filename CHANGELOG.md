@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] - 2026-12-17
+
+- Stream validated incremental face caches through bounded I/O buffers.
+- Calculate position grids on demand for partial relights.
+- Reuse CPU shadow visibility across uniform tiles and compact FLOAT16 bounce memory.
+- Build and validate deep Vulkan retries only when needed. Offer optional workgroup tuning.
+- Preserve visibility when adaptive RAD runs on a BSP that has not passed VIS.
+- Test the packaged Windows variants before publication.
+
 ## [1.0.1] - 2026-12-17
 
 ### Fixed
