@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.0] - 2026-12-17
+
+- CPU RAD reuses ordered ambient-occlusion ray weights for exactly matching
+  normals, and skips only BSP traversal already proven common to each ray
+  group.
+- Soft shadows reuse the existing conservative ray-bundle proof even when
+  visibility exposes only a small group of lights.
+- Windows releases and CI compare the new and legacy CPU shadow paths byte
+  for byte, including a tilted room and a multi-room grid.
+
 ## [2.2.0] - 2026-12-17
 
 - BSP uses a spatial index for large coplanar face lists, keeping the same
