@@ -2,6 +2,7 @@
 """Compare CSG hulls, BSP/PRT and fast/full VIS across builds and threads."""
 import argparse
 import hashlib
+import os
 import re
 import shutil
 import subprocess
@@ -62,16 +63,20 @@ def digest(directory, suffixes):
     return tuple(hashlib.sha256((directory / ("room." + s)).read_bytes()).hexdigest() for s in suffixes)
 
 
-def compile_grid(source, work, tools, threads):
+def compile_grid(source, work, tools, threads, legacy_merge=False):
     work.mkdir()
     for f in source.iterdir():
         shutil.copyfile(f, work / f.name)
     times = {}
+    env = dict(os.environ)
+    env.pop("SDHLT_BSP_LEGACY_MERGE", None)
+    if legacy_merge:
+        env["SDHLT_BSP_LEGACY_MERGE"] = "1"
 
     def run(tool, label, *flags):
         start = time.monotonic()
         child = subprocess.run([str(find_tool(tools, tool)), "-threads", str(threads), *flags, "room"],
-                               cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               cwd=work, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                text=True, errors="replace", timeout=120)
         if child.returncode:
             raise RuntimeError(child.stdout)
@@ -99,6 +104,8 @@ if __name__ == "__main__":
     parser.add_argument("--reference-dir", type=Path)
     parser.add_argument("--grid", type=int, default=6)
     parser.add_argument("--runs", type=int, default=1)
+    parser.add_argument("--legacy-merge", action="store_true",
+                        help="compare the indexed and original BSP paths in one build")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="geometry-pipeline-") as path:
         root = Path(path)
@@ -107,11 +114,12 @@ if __name__ == "__main__":
         candidate = args.tools_dir.resolve()
         reference = args.reference_dir.resolve() if args.reference_dir else candidate
         expected = None
-        cases = [("reference", reference, 2), ("candidate", candidate, 2),
-                 ("candidate", candidate, 2), ("reference", reference, 2)] * args.runs
+        cases = [("legacy", candidate, 2), ("candidate", candidate, 2)] if args.legacy_merge else [
+            ("reference", reference, 2), ("candidate", candidate, 2),
+            ("candidate", candidate, 2), ("reference", reference, 2)] * args.runs
         cases += [("candidate", candidate, 1)]
         for i, (arm, tools, threads) in enumerate(cases):
-            hashes, times, portals = compile_grid(source, root / str(i), tools, threads)
+            hashes, times, portals = compile_grid(source, root / str(i), tools, threads, legacy_merge=arm == "legacy")
             if expected is None:
                 expected = hashes
             for stage in hashes:

@@ -48,7 +48,7 @@ jobs:
             if ($LASTEXITCODE) { throw "CMake install failed for $variant" }
 
             # Exercise the binaries that will actually go into the archive.
-            python tests/geometry_pipeline.py --tools-dir "staging/$variant"
+            python tests/geometry_pipeline.py --tools-dir "staging/$variant" --grid 10 --legacy-merge
             if ($LASTEXITCODE) { throw "Geometry pipeline regression failed for $variant" }
             python tests/lightmap_output.py --tools-dir "staging/$variant"
             if ($LASTEXITCODE) { throw "RAD lightmap regression failed for $variant" }
