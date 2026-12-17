@@ -169,9 +169,18 @@ namespace rad
                           const std::vector<uint32_t> &pvs_words,
                           uint32_t pvs_stride_words,
                           uint32_t max_chunk_items, bool same_scene = false);
+        struct gather_batch_metrics
+        {
+            size_t deep_retry_items = 0;
+            int32_t deep_variant_depth = 0;           // 0 unless a deep pipeline was dispatched
+            double deep_pipeline_setup_seconds = 0.0; // not recurring dispatch cost
+            bool deep_pipeline_created = false;
+        };
+
         bool gather_batch(const work_item_gpu *items, size_t count,
                           std::vector<gather_result_gpu> &results,
-                          std::vector<near_pair> &near_pairs);
+                          std::vector<near_pair> &near_pairs,
+                          gather_batch_metrics *metrics = nullptr);
         void gather_end();
 
         // one call convenience for cpu and gpu comparison tests

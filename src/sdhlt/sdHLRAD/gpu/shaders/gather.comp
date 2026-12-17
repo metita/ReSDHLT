@@ -28,7 +28,8 @@
 #extension GL_ARB_gpu_shader_fp64 : require
 #endif
 
-layout(local_size_x = 64) in;
+// Use the SPIR-V 1.0 WorkgroupSize specialization, not LocalSizeId.
+layout(local_size_x = 64, local_size_x_id = 1) in;
 
 #extension GL_GOOGLE_include_directive : require
 #define TRACE_TNODE_BINDING 0

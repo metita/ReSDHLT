@@ -17,6 +17,7 @@
 #endif
 
 #include <vector>
+#include <memory>
 #include <string>
 #include <cmath>
 #include <cstdint>
@@ -2890,12 +2891,61 @@ static void PrepareFastBounceEmit()
     }
 }
 
-static void GatherLightFast(int threadnum)
+// The receiver's base light is constant across all iterations. Prepared
+// emission is the only value that travels from iteration to iteration.
+// Keeping both emission planes makes the full row parallel through publish:
+// readers see only the old plane, and each worker owns one slot in the new one.
+struct compact_bounce_row_t
+{
+    const transfer_index_t* index;
+    const transfer_data_t* data;
+    unsigned index_count;
+    vec3_t base;
+    vec3_t direct;
+    vec3_t reflectivity;
+};
+
+struct fast_bounce_emission_t
+{
+    std::vector<float> r;
+    std::vector<float> g;
+    std::vector<float> b;
+
+    explicit fast_bounce_emission_t(size_t size) : r(size), g(size), b(size) {}
+};
+
+struct compact_bounce_pass_t
+{
+    const compact_bounce_row_t* rows;
+    const fast_bounce_emission_t* in;
+    fast_bounce_emission_t* out; // nullptr on the final iteration
+};
+static const compact_bounce_pass_t* s_compact_bounce_pass;
+
+static inline void AddFastReflected(const vec_t* light, const vec_t* reflect, vec_t* sum)
+{
+    // The existing fast preparation multiplies first, drops a nonfinite RGB
+    // triplet as a whole, then adds it. Do not combine this into an FMA.
+    vec3_t reflected;
+    reflected[0] = light[0] * reflect[0];
+    reflected[1] = light[1] * reflect[1];
+    reflected[2] = light[2] * reflect[2];
+    if (isPointFinite(reflected))
+    {
+        sum[0] += reflected[0];
+        sum[1] += reflected[1];
+        sum[2] += reflected[2];
+    }
+}
+
+template<bool Compact>
+static void GatherLightFastRows(int threadnum)
 {
     (void)threadnum;
-    const float* __restrict er = s_fast_emit_r.data();
-    const float* __restrict eg = s_fast_emit_g.data();
-    const float* __restrict eb = s_fast_emit_b.data();
+    const compact_bounce_pass_t* pass = Compact ? s_compact_bounce_pass : nullptr;
+    const float* __restrict er = Compact ? pass->in->r.data() : s_fast_emit_r.data();
+    const float* __restrict eg = Compact ? pass->in->g.data() : s_fast_emit_g.data();
+    const float* __restrict eb = Compact ? pass->in->b.data() : s_fast_emit_b.data();
     const bool is_f16 = (g_transfer_compress_type == FLOAT16);
 
     while (1)
@@ -2904,17 +2954,19 @@ static void GatherLightFast(int threadnum)
         if (j == -1)
             break;
 
-        patch_t* patch = &g_patches[j];
-        float sr = (patch->totalstyle[0] == 0) ? patch->totallight[0][0] : 0.0f;
-        float sg = (patch->totalstyle[0] == 0) ? patch->totallight[0][1] : 0.0f;
-        float sb = (patch->totalstyle[0] == 0) ? patch->totallight[0][2] : 0.0f;
+        const compact_bounce_row_t* row = Compact ? &pass->rows[j] : nullptr;
+        const patch_t* patch = Compact ? nullptr : &g_patches[j];
+        float sr = Compact ? row->base[0] : (patch->totalstyle[0] == 0 ? patch->totallight[0][0] : 0.0f);
+        float sg = Compact ? row->base[1] : (patch->totalstyle[0] == 0 ? patch->totallight[0][1] : 0.0f);
+        float sb = Compact ? row->base[2] : (patch->totalstyle[0] == 0 ? patch->totallight[0][2] : 0.0f);
 
-        const transfer_index_t* tIndex = patch->tIndex;
-        const unsigned iIndex = patch->iIndex;
+        const transfer_index_t* tIndex = Compact ? row->index : patch->tIndex;
+        const transfer_data_t* transfer_data = Compact ? row->data : patch->tData;
+        const unsigned iIndex = Compact ? row->index_count : patch->iIndex;
 
         if (is_f16)
         {
-            const uint16_t* tData16 = (const uint16_t*)patch->tData;
+            const uint16_t* tData16 = (const uint16_t*)transfer_data;
 #ifdef __AVX2__
             __m256 acc_r = _mm256_setzero_ps();
             __m256 acc_g = _mm256_setzero_ps();
@@ -2969,7 +3021,7 @@ static void GatherLightFast(int threadnum)
         }
         else
         {
-            const float* tData32 = (const float*)patch->tData;
+            const float* tData32 = (const float*)transfer_data;
 #ifdef __AVX2__
             __m256 acc_r = _mm256_setzero_ps();
             __m256 acc_g = _mm256_setzero_ps();
@@ -3012,16 +3064,97 @@ static void GatherLightFast(int threadnum)
 #endif
         }
 
-        newstyles[j][0] = 0;
-        addlight[j][0][0] = sr;
-        addlight[j][0][1] = sg;
-        addlight[j][0][2] = sb;
-        for (unsigned m = 1; m < MAXLIGHTMAPS; m++)
-            newstyles[j][m] = 255;
+        if (Compact)
+        {
+            if (pass->out)
+            {
+                const vec3_t bounced = {sr, sg, sb};
+                vec3_t prepared;
+                VectorCopy(row->direct, prepared);
+                AddFastReflected(bounced, row->reflectivity, prepared);
+                pass->out->r[j] = prepared[0];
+                pass->out->g[j] = prepared[1];
+                pass->out->b[j] = prepared[2];
+            }
+            else
+            {
+                // Same final style and values as CollectLight followed by the
+                // legacy final emitlight copy. Never replace base light early.
+                patch_t& destination = g_patches[j];
+                destination.totalstyle[0] = 0;
+                destination.totallight[0][0] = sr;
+                destination.totallight[0][1] = sg;
+                destination.totallight[0][2] = sb;
+                for (unsigned m = 1; m < MAXLIGHTMAPS; m++)
+                    destination.totalstyle[m] = 255;
+            }
+        }
+        else
+        {
+            newstyles[j][0] = 0;
+            addlight[j][0][0] = sr;
+            addlight[j][0][1] = sg;
+            addlight[j][0][2] = sb;
+            for (unsigned m = 1; m < MAXLIGHTMAPS; m++)
+                newstyles[j][m] = 255;
+        }
     }
 }
 
-static void     BounceLight()
+static void GatherLightFast(int threadnum)
+{
+    GatherLightFastRows<false>(threadnum);
+}
+
+static void GatherCompactLightFast(int threadnum)
+{
+    GatherLightFastRows<true>(threadnum);
+}
+
+static void RunCompactFastBounce()
+{
+    const unsigned n = g_num_patches;
+    std::unique_ptr<compact_bounce_row_t[]> rows(new compact_bounce_row_t[n]);
+    fast_bounce_emission_t first(n + 8), second(n + 8);
+    for (unsigned i = 0; i < n; ++i)
+    {
+        const patch_t& patch = g_patches[i];
+        compact_bounce_row_t& row = rows[i];
+        row.index = patch.tIndex;
+        row.data = patch.tData;
+        row.index_count = patch.iIndex;
+        VectorClear(row.base);
+        VectorClear(row.direct);
+        VectorCopy(patch.bouncereflectivity, row.reflectivity);
+        if (patch.directstyle[0] == 0)
+            AddFastReflected(patch.directlight[0], row.reflectivity, row.direct);
+
+        vec3_t prepared;
+        VectorCopy(row.direct, prepared);
+        if (patch.totalstyle[0] == 0)
+        {
+            VectorCopy(patch.totallight[0], row.base);
+            AddFastReflected(row.base, row.reflectivity, prepared);
+        }
+        first.r[i] = prepared[0];
+        first.g[i] = prepared[1];
+        first.b[i] = prepared[2];
+    }
+
+    fast_bounce_emission_t* in = &first;
+    fast_bounce_emission_t* out = &second;
+    for (unsigned i = 0; i < g_numbounce; ++i)
+    {
+        const compact_bounce_pass_t pass = {rows.get(), in, i + 1 < g_numbounce ? out : nullptr};
+        s_compact_bounce_pass = &pass;
+        Log("Bounce %u ", i + 1);
+        NamedRunThreadsOn(n, g_estimate, GatherCompactLightFast);
+        s_compact_bounce_pass = nullptr;
+        std::swap(in, out);
+    }
+}
+
+static void BounceLightLegacy(bool check_fast)
 {
     unsigned        i;
     char            name[64];
@@ -3058,7 +3191,7 @@ static void     BounceLight()
         Log("GPU bounces: CPU fallback (no Vulkan backend)\n");
 #endif
 
-    const bool fast_bounce = !gpu_done && CanUseFastBounce();
+    const bool fast_bounce = !gpu_done && check_fast && CanUseFastBounce();
     if (!gpu_done && !fast_bounce && g_converge >= 0)
         Log("Convergence: keeping all CPU iterations for non-fast bounce path\n");
     for (i = 0; !gpu_done && i < g_numbounce; ++i)
@@ -3110,6 +3243,51 @@ static void     BounceLight()
 			VectorCopy (emitlight[i][j], patch->totallight[j]);
 		}
 	}
+}
+
+static void BounceLight()
+{
+    // Exact default CPU lane. Special accumulation, diagnostics and
+    // convergence keep their existing path, including all Vulkan attempts.
+    // Diagnostic per-process opt-out for comparison with the legacy CPU
+    // lane using this exact binary. Other values do not select new behavior.
+    const char* compact_setting = std::getenv("SDHLT_RAD_COMPACT_BOUNCE");
+    const bool compact_disabled = compact_setting
+        && compact_setting[0] == '0' && compact_setting[1] == '\0';
+    const bool check_compact = g_transfer_compress_type == FLOAT16
+        && g_numbounce > 1 && !g_rgb_transfers && !g_gpu_bounces
+        && !g_dumppatches && g_converge < 0.0f
+        && !compact_disabled;
+    if (check_compact && CanUseFastBounce())
+    {
+#ifdef SDHLT_GPU
+        if (g_gpu && g_gpu_transfers)
+            Log("GPU bounces: CPU fallback for multi-bounce determinism\n");
+#endif
+        const size_t n = g_num_patches;
+        const size_t scratch_bytes = n * sizeof(compact_bounce_row_t) + 6 * (n + 8) * sizeof(float);
+        Log("CPU bounces: compact style-0 work buffers (%zu KiB)\n", scratch_bytes / 1024);
+        RunCompactFastBounce();
+        return;
+    }
+
+    const bool check_fast = !check_compact;
+    // these arrays are only used in CollectLight, GatherLight and BounceLight
+    emitlight = (vec3_t (*)[MAXLIGHTMAPS])AllocBlock ((g_num_patches + 1) * sizeof (vec3_t [MAXLIGHTMAPS]));
+    addlight = (vec3_t (*)[MAXLIGHTMAPS])AllocBlock ((g_num_patches + 1) * sizeof (vec3_t [MAXLIGHTMAPS]));
+    newstyles = (unsigned char (*)[MAXLIGHTMAPS])AllocBlock ((g_num_patches + 1) * sizeof (unsigned char [MAXLIGHTMAPS]));
+    g_bounce_emitters = (bounce_emitter_t *)AllocBlock ((g_num_patches + 1) * sizeof (bounce_emitter_t));
+    // spread light around
+    BounceLightLegacy(check_fast);
+
+    FreeBlock (emitlight);
+    emitlight = NULL;
+    FreeBlock (addlight);
+    addlight = NULL;
+    FreeBlock (newstyles);
+    newstyles = NULL;
+    FreeBlock (g_bounce_emitters);
+    g_bounce_emitters = NULL;
 }
 
 // =====================================================================================
@@ -3234,10 +3412,24 @@ static void ExtendLightmapBuffer ()
 //  RadWorld
 // =====================================================================================
 static bool position_maps_ready = false;
-void RadEnsurePositionMaps ()
+static bool position_maps_lazy = false;
+void RadEnsurePositionMaps (bool prefer_lazy)
 {
-    if (position_maps_ready) return;
-    NamedRunThreadsOnIndividual(g_numfaces, g_estimate, FindFacePositions);
+    if (position_maps_ready && (!position_maps_lazy || prefer_lazy)) return;
+    if (prefer_lazy)
+    {
+        BeginLazyFacePositions ();
+        position_maps_lazy = true;
+    }
+    else
+    {
+        // A GPU fallback may request the eager CPU path after using part of
+        // the lazy grid. Build only its missing faces, then remove the gate.
+        NamedRunThreadsOnIndividual(g_numfaces, g_estimate, FindFacePositions);
+        if (position_maps_lazy)
+            EndLazyFacePositions (true);
+        position_maps_lazy = false;
+    }
     position_maps_ready = true;
 }
 
@@ -3351,6 +3543,7 @@ static void     RadWorld()
     Log("\n");
 	
 	// Generate position maps lazily so a full cache hit skips placement.
+    const double gatherStart = g_profile ? I_FloatTime() : 0.0;
 
     // build initial facelights
 	//
@@ -3370,6 +3563,7 @@ static void     RadWorld()
 		RadEnsurePositionMaps ();
 		NamedRunThreadsOnIndividual(g_numfaces, g_estimate, BuildFacelights);
 	}
+    const double gatherEnd = g_profile ? I_FloatTime() : 0.0;
     if (g_workbench)
     {
         WorkBenchReport("BuildFacelights");
@@ -3383,41 +3577,39 @@ static void     RadWorld()
     }
 
 	if (position_maps_ready) FreePositionMaps ();
+    if (position_maps_lazy) EndLazyFacePositions ();
 	position_maps_ready = false;
+    position_maps_lazy = false;
 
     // free up the direct lights now that we have facelights
     DeleteDirectLights();
 
+    double transferSeconds = 0.0;
+    double bounceSeconds = 0.0;
     if (g_numbounce > 0)
     {
+        const double transferStart = g_profile ? I_FloatTime() : 0.0;
         // build transfer lists
         MakeScalesStub();
+        const double bounceStart = g_profile ? I_FloatTime() : 0.0;
+        transferSeconds = bounceStart - transferStart;
 
-		// these arrays are only used in CollectLight, GatherLight and BounceLight
-		emitlight = (vec3_t (*)[MAXLIGHTMAPS])AllocBlock ((g_num_patches + 1) * sizeof (vec3_t [MAXLIGHTMAPS]));
-		addlight = (vec3_t (*)[MAXLIGHTMAPS])AllocBlock ((g_num_patches + 1) * sizeof (vec3_t [MAXLIGHTMAPS]));
-		newstyles = (unsigned char (*)[MAXLIGHTMAPS])AllocBlock ((g_num_patches + 1) * sizeof (unsigned char [MAXLIGHTMAPS]));
-		g_bounce_emitters = (bounce_emitter_t *)AllocBlock ((g_num_patches + 1) * sizeof (bounce_emitter_t));
-        // spread light around
         BounceLight();
+        if (g_profile)
+            bounceSeconds = I_FloatTime() - bounceStart;
 
-		FreeBlock (emitlight);
-		emitlight = NULL;
-		FreeBlock (addlight);
-		addlight = NULL;
-		FreeBlock (newstyles);
-		newstyles = NULL;
-		FreeBlock (g_bounce_emitters);
-		g_bounce_emitters = NULL;
     }
 
     FreeTransfers();
 	FreeStyleArrays ();
 	
+    const double triangulateStart = g_profile ? I_FloatTime() : 0.0;
 	NamedRunThreadsOnIndividual (g_numfaces, g_estimate, CreateTriangulations);
+    const double styleStart = g_profile ? I_FloatTime() : 0.0;
 
     // blend bounced light into direct light and save
     PrecompLightmapOffsets();
+    const double blendStart = g_profile ? I_FloatTime() : 0.0;
 
 
 	ScaleDirectLights ();
@@ -3441,17 +3633,26 @@ static void     RadWorld()
 
 	FreeTriangulations ();
 
+    const double finalStart = g_profile ? I_FloatTime() : 0.0;
     NamedRunThreadsOnIndividual(g_numfaces, g_estimate, FinalLightFace);
+    const double mdlLightStart = g_profile ? I_FloatTime() : 0.0;
 	if (g_maxdiscardedlight > 0.01)
 	{
 		Verbose ("Maximum brightness loss (too many light styles on a face) = %f @(%f, %f, %f)\n", g_maxdiscardedlight, g_maxdiscardedpos[0], g_maxdiscardedpos[1], g_maxdiscardedpos[2]);
 	}
-    double pt5 = I_FloatTime();
 	MdlLightHack ();
+    const double compactStart = g_profile ? I_FloatTime() : 0.0;
 	ReduceLightmap();
-    double pt6 = I_FloatTime();
     if (g_profile)
-        Log("[PROF] ReduceLightmap=%.3fs\n", pt6 - pt5);
+    {
+        const double compactEnd = I_FloatTime();
+        Log("[PROF] RAD DirectWall=%.3fs TransferWall=%.3fs BounceWall=%.3fs\n",
+            gatherEnd - gatherStart, transferSeconds, bounceSeconds);
+        Log("[PROF] RAD Triangulate=%.3fs LightStyles=%.3fs Blend=%.3fs Finalize=%.3fs ModelLighting=%.3fs ReduceLightmap=%.3fs\n",
+            styleStart - triangulateStart, blendStart - styleStart,
+            finalStart - blendStart, mdlLightStart - finalStart,
+            compactStart - mdlLightStart, compactEnd - compactStart);
+    }
 	if (g_lightdatasize == 0)
 	{
 		g_lightdatasize = 1;

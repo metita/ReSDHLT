@@ -1,4 +1,7 @@
 #include "qrad.h"
+#include <atomic>
+#include <memory>
+#include <mutex>
 
 static dplane_t backplanes[MAX_MAP_PLANES];
 
@@ -664,7 +667,7 @@ static void CalcSinglePosition (positionmap_t *map, int is, int it, const texedg
 	delete zone;
 }
 
-void FindFacePositions (int facenum)
+static void BuildFacePositions (int facenum)
 	// this function must be called after g_face_offset and g_face_centroids and g_edgeshare have been calculated
 {
 	dface_t *f;
@@ -848,6 +851,57 @@ void FindFacePositions (int facenum)
 	return;
 }
 
+// Only partial face-cache hits opt in. The vector and immutable maps are
+// owned by RadWorld's phase; all workers join before the state is removed.
+struct LazyFacePosition
+{
+    std::once_flag once;
+    std::atomic<bool> ready{false};
+};
+static std::unique_ptr<LazyFacePosition[]> g_lazy_positions;
+static std::atomic<int> g_lazy_positions_built{0};
+
+void BeginLazyFacePositions ()
+{
+    g_lazy_positions.reset (new LazyFacePosition[g_numfaces]);
+    g_lazy_positions_built.store (0, std::memory_order_relaxed);
+}
+
+void EndLazyFacePositions (bool completed_eager)
+{
+    if (completed_eager)
+        Log ("  Position maps: completed remaining faces on CPU fallback\n");
+    else
+        Log ("  Position maps: materialized %d/%d faces on demand\n",
+             g_lazy_positions_built.load (std::memory_order_relaxed), g_numfaces);
+    g_lazy_positions.reset ();
+}
+
+void FindFacePositions (int facenum)
+{
+    if (!g_lazy_positions)
+    {
+        BuildFacePositions (facenum);
+        return;
+    }
+    auto &state = g_lazy_positions[facenum];
+    if (!state.ready.load (std::memory_order_acquire))
+    {
+        std::call_once (state.once, [&] {
+            BuildFacePositions (facenum);
+            g_lazy_positions_built.fetch_add (1, std::memory_order_relaxed);
+            state.ready.store (true, std::memory_order_release);
+        });
+    }
+}
+
+static positionmap_t *PositionMapForFace (int facenum)
+{
+    if (g_lazy_positions)
+        FindFacePositions (facenum);
+    return &g_face_positions[facenum];
+}
+
 void FreePositionMaps ()
 {
 	if (g_drawsample)
@@ -911,7 +965,7 @@ void FreePositionMaps ()
 
 bool FindPositionOnFaceFast (int facenum, vec_t s, vec_t t, vec3_t &pos, vec3_t &point_out, bool *nudged_out)
 {
-	const positionmap_t *map = &g_face_positions[facenum];
+	const positionmap_t *map = PositionMapForFace (facenum);
 	if (!map->valid)
 	{
 		return false;
@@ -965,7 +1019,7 @@ bool FindPositionOnFaceFast (int facenum, vec_t s, vec_t t, vec3_t &pos, vec3_t 
 
 bool FindInteriorPositionFast (int facenum, vec_t s, vec_t t, vec3_t &pos, vec3_t &point_out)
 {
-	const positionmap_t *map = &g_face_positions[facenum];
+	const positionmap_t *map = PositionMapForFace (facenum);
 	if (!map->valid)
 	{
 		return false;
@@ -1024,7 +1078,7 @@ bool FindInteriorPositionFast (int facenum, vec_t s, vec_t t, vec3_t &pos, vec3_
 
 bool GetFaceTexToWorld (int facenum, matrix_t &out)
 {
-	const positionmap_t *map = &g_face_positions[facenum];
+	const positionmap_t *map = PositionMapForFace (facenum);
 	if (!map->valid)
 		return false;
 	out = map->textoworld;
@@ -1049,7 +1103,7 @@ bool FindNearestPosition (int facenum, const Winding *texwinding, const dplane_t
 	int best_it;
 	vec_t best_dist;
 
-	map = &g_face_positions[facenum];
+	map = PositionMapForFace (facenum);
 	if (!map->valid)
 	{
 		return false;

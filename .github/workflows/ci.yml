@@ -88,3 +88,10 @@ jobs:
       run: |
         ${{ github.workspace }}/tools/sdHLRAD nomap 2>&1 | tee rad.log || true
         grep -q "Error opening nomap.bsp" rad.log
+
+    - name: Run the RAD lightmap regression
+      if: runner.os == 'Linux'
+      run: |
+        python3 tests/lightmap_output.py --tools-dir tools
+        python3 tests/rad_presets.py --tools-dir tools
+        python3 tests/incremental_rad.py --tools-dir tools

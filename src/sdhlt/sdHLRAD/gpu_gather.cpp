@@ -765,6 +765,10 @@ namespace
         size_t dispatches = 0;
         double spent = 0.0;
         double slowest = 0.0;
+        size_t deep_passes = 0;
+        size_t deep_items = 0;
+        size_t deep_pipeline_creations = 0;
+        double deep_pipeline_setup_seconds = 0.0;
     };
 
     // Dispatches the items collected for one chunk. Returns false if the
@@ -792,7 +796,9 @@ namespace
                 Log ("  Vulkan direct stage: first gather_batch start (%zu items, %zu pending)\n",
                      count, total - base);
             const std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now ();
-            const bool ok = rad::gpu::gather_batch (partial ? compact.data () : &c.items[base], count, chunk_results, chunk_near);
+            rad::gpu::gather_batch_metrics metrics;
+            const bool ok = rad::gpu::gather_batch (partial ? compact.data () : &c.items[base], count,
+                                                    chunk_results, chunk_near, &metrics);
             const double elapsed = std::chrono::duration< double > (std::chrono::steady_clock::now () - started).count ();
             if (!ok)
             {
@@ -823,10 +829,15 @@ namespace
             }
             base += count;
 
-            // Only completed, successfully consumed work can inform sizing.
-            schedule.completed (count, elapsed);
+            // Include recurring primary and deep work, but not one-time
+            // lazy pipeline creation, in the scheduling feedback.
+            schedule.completed (count, elapsed - metrics.deep_pipeline_setup_seconds);
             if (g_profile)
             {
+                stats.deep_passes += metrics.deep_retry_items != 0;
+                stats.deep_items += metrics.deep_retry_items;
+                stats.deep_pipeline_creations += metrics.deep_pipeline_created;
+                stats.deep_pipeline_setup_seconds += metrics.deep_pipeline_setup_seconds;
                 stats.completed_items += count;
                 if (stats.next_progress && stats.completed_items >= stats.next_progress)
                 {
@@ -1144,8 +1155,9 @@ namespace
 #endif
 
 extern uint64_t RadSceneFingerprint ();
-extern bool RadPackFaces (std::vector<byte> &);
-extern bool RadUnpackFaces (const byte *, const byte *, const std::vector<byte> &);
+extern bool RadFaceCacheFits (size_t &, size_t);
+extern bool RadPackFaces (void *, bool (*)(void *, const void *, size_t));
+extern bool RadUnpackFaces (void *, bool (*)(void *, void *, size_t), bool (*)(void *), const std::vector<byte> &);
 
 namespace
 {
@@ -1373,9 +1385,14 @@ bool GpuBuildFacelights ()
         GpuGatherFinish ();
         return true;
     }
+    const char *lazy_setting = std::getenv ("SDHLT_RAD_LAZY_POSITIONS");
+    const bool lazy_positions = !(lazy_setting && *lazy_setting == '0') &&
+        !g_data->cached.empty () &&
+        std::count (g_data->cached.begin (), g_data->cached.end (), 1) * 4 >= g_numfaces;
     if (g_profile) Log ("  Vulkan direct stage: position maps start\n");
-    RadEnsurePositionMaps ();
-    if (g_profile) Log ("  Vulkan direct stage: position maps complete\n");
+    RadEnsurePositionMaps (lazy_positions);
+    if (g_profile) Log ("  Vulkan direct stage: position maps complete%s\n",
+                       lazy_positions ? " (on demand)" : "");
     AoCache ao_cache;
     if (g_data->cached.empty ()) ao_cache.begin (ao_gpu_active, g_data->ao_models);
     const size_t statesize = RadGpuFaceStateSize ();
@@ -1775,6 +1792,10 @@ bool GpuBuildFacelights ()
         Log ("  Direct gather: reused %zu identical work items\n", direct_copies);
     Log ("  %d samples, %d dispatches, %.2fs on the device (slowest %.3fs)\n",
          (int)totalsamples, (int)dispatch_stats.dispatches, dispatch_stats.spent, dispatch_stats.slowest);
+    if (g_profile)
+        Log ("  Vulkan deep gather: %zu retry passes, %zu items, %zu lazy kernels (%.3fs setup wall)\n",
+             dispatch_stats.deep_passes, dispatch_stats.deep_items, dispatch_stats.deep_pipeline_creations,
+             dispatch_stats.deep_pipeline_setup_seconds);
     Log ("  collect %.2fs, near pairs %.2fs, studio %.2fs (%d items), ao %.2fs, finish %.2fs\n",
          t_collect, t_near, t_studio, (int)totalstudio, t_ao, t_finish);
     GpuGatherFinish ();

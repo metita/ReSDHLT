@@ -1,5 +1,6 @@
 #include "gpu.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -146,6 +147,9 @@ namespace rad
                 int gather_pcf = 1;
                 int gather_f32_pcf = 1;
                 int gather_f32_fallback_pcf = 1;
+                uint32_t gather_width = 64;
+                uint32_t gather_f32_width = 64;
+                uint32_t gather_f32_fallback_width = 64;
                 VkPipeline gather_f32_fallback_pipeline = VK_NULL_HANDLE;
                 int gather_f32_fallback_depth = 0;
 
@@ -729,37 +733,46 @@ namespace rad
                                          uint32_t push_size, const char *what,
                                          VkDescriptorSetLayout &set_layout,
                                          VkPipelineLayout &pipeline_layout, VkPipeline &pipeline,
-                                         int32_t pcf = 0)
+                                         int32_t pcf = 0, bool reuse_layout = false,
+                                         uint32_t gather_width = 0)
             {
-                std::vector<VkDescriptorSetLayoutBinding> binding_desc(bindings);
-                for (uint32_t i = 0; i < bindings; i++)
+                if (!reuse_layout)
                 {
-                    binding_desc[i].binding = i;
-                    binding_desc[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-                    binding_desc[i].descriptorCount = 1;
-                    binding_desc[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-                }
-                VkDescriptorSetLayoutCreateInfo dslci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-                dslci.bindingCount = bindings;
-                dslci.pBindings = binding_desc.data();
-                if (g.fn.CreateDescriptorSetLayout(g.device, &dslci, nullptr, &set_layout) != VK_SUCCESS)
-                {
-                    g.error = std::string("vkCreateDescriptorSetLayout failed (") + what + ")";
-                    return false;
-                }
+                    std::vector<VkDescriptorSetLayoutBinding> binding_desc(bindings);
+                    for (uint32_t i = 0; i < bindings; i++)
+                    {
+                        binding_desc[i].binding = i;
+                        binding_desc[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                        binding_desc[i].descriptorCount = 1;
+                        binding_desc[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+                    }
+                    VkDescriptorSetLayoutCreateInfo dslci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+                    dslci.bindingCount = bindings;
+                    dslci.pBindings = binding_desc.data();
+                    if (g.fn.CreateDescriptorSetLayout(g.device, &dslci, nullptr, &set_layout) != VK_SUCCESS)
+                    {
+                        g.error = std::string("vkCreateDescriptorSetLayout failed (") + what + ")";
+                        return false;
+                    }
 
-                VkPushConstantRange push = {};
-                push.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-                push.size = push_size;
+                    VkPushConstantRange push = {};
+                    push.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+                    push.size = push_size;
 
-                VkPipelineLayoutCreateInfo plci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-                plci.setLayoutCount = 1;
-                plci.pSetLayouts = &set_layout;
-                plci.pushConstantRangeCount = 1;
-                plci.pPushConstantRanges = &push;
-                if (g.fn.CreatePipelineLayout(g.device, &plci, nullptr, &pipeline_layout) != VK_SUCCESS)
+                    VkPipelineLayoutCreateInfo plci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+                    plci.setLayoutCount = 1;
+                    plci.pSetLayouts = &set_layout;
+                    plci.pushConstantRangeCount = 1;
+                    plci.pPushConstantRanges = &push;
+                    if (g.fn.CreatePipelineLayout(g.device, &plci, nullptr, &pipeline_layout) != VK_SUCCESS)
+                    {
+                        g.error = std::string("vkCreatePipelineLayout failed (") + what + ")";
+                        return false;
+                    }
+                }
+                else if (pipeline_layout == VK_NULL_HANDLE)
                 {
-                    g.error = std::string("vkCreatePipelineLayout failed (") + what + ")";
+                    g.error = std::string("missing reusable pipeline layout (") + what + ")";
                     return false;
                 }
 
@@ -779,8 +792,13 @@ namespace rad
                 cpci.stage.module = module;
                 cpci.stage.pName = "main";
                 // Specialize away all tap loops in the default gather path.
-                const VkSpecializationMapEntry entry = {0, 0, sizeof(pcf)};
-                const VkSpecializationInfo spec = {1, &entry, sizeof(pcf), &pcf};
+                struct Specialization { int32_t pcf; uint32_t width; };
+                const Specialization data = {pcf, gather_width};
+                static_assert(sizeof(data) == 8, "gather specialization must contain two words");
+                const VkSpecializationMapEntry entries[] = {{0, 0, sizeof(pcf)}, {1, 4, sizeof(gather_width)}};
+                const VkSpecializationInfo spec = {
+                    gather_width ? 2u : 1u, entries, gather_width ? sizeof(data) : sizeof(pcf), &data
+                };
                 if (pcf > 0)
                     cpci.stage.pSpecializationInfo = &spec;
                 cpci.layout = pipeline_layout;
@@ -831,7 +849,8 @@ namespace rad
                 return nullptr;
             }
 
-            bool ensure_gather_pipeline_locked(bool float_normalize, int tree_depth, bool single_style, int32_t pcf)
+            bool ensure_gather_pipeline_locked(bool float_normalize, int tree_depth, bool single_style,
+                                               int32_t pcf, uint32_t width)
             {
                 if (float_normalize)
                 {
@@ -849,48 +868,28 @@ namespace rad
                             + " exceeds the deepest kernel variant (192)";
                         return false;
                     }
-                    if (!g.gather_f32_pipeline || g.gather_f32_depth != v->depth || g.gather_f32_single_style != use_s1 || g.gather_f32_pcf != pcf)
+                    if (!g.gather_f32_pipeline || g.gather_f32_depth != v->depth || g.gather_f32_single_style != use_s1
+                        || g.gather_f32_pcf != pcf || g.gather_f32_width != width)
                     {
                         g.gather_f32_pipeline = VK_NULL_HANDLE;
                         g.gather_f32_depth = v->depth;
                         g.gather_f32_single_style = use_s1;
                         g.gather_f32_pcf = pcf;
+                        g.gather_f32_width = width;
                         if (!ensure_descriptor_pool_locked()
                             || !create_compute_pipeline(v->spirv, v->size,
                                                         11, 32, v->name, g.gather_f32_set_layout,
                                                         g.gather_f32_pipeline_layout,
-                                                        g.gather_f32_pipeline, pcf))
+                                                        g.gather_f32_pipeline, pcf, false, width))
                             return false;
-                    }
-                    if (tree_depth > 32)
-                    {
-                        const gather_variant *fv = pick_gather_variant(tree_depth);
-                        if (!fv)
-                        {
-                            g.error = "gather_begin: bsp tree depth " + std::to_string(tree_depth)
-                                + " exceeds the deepest kernel variant (192)";
-                            return false;
-                        }
-                        if (!g.gather_f32_fallback_pipeline || g.gather_f32_fallback_depth != fv->depth || g.gather_f32_fallback_pcf != pcf)
-                        {
-                            g.gather_f32_fallback_pipeline = VK_NULL_HANDLE;
-                            g.gather_f32_fallback_depth = fv->depth;
-                            g.gather_f32_fallback_pcf = pcf;
-                            VkDescriptorSetLayout dummy_set = g.gather_f32_set_layout;
-                            VkPipelineLayout dummy_pl = g.gather_f32_pipeline_layout;
-                            if (!create_compute_pipeline(fv->spirv, fv->size,
-                                                         11, 32, fv->name, dummy_set,
-                                                         dummy_pl,
-                                                         g.gather_f32_fallback_pipeline, pcf))
-                                return false;
-                        }
                     }
                     return true;
                 }
-                if (g.gather_pipeline && g.gather_pcf == pcf)
+                if (g.gather_pipeline && g.gather_pcf == pcf && g.gather_width == width)
                     return true;
                 g.gather_pipeline = VK_NULL_HANDLE;
                 g.gather_pcf = pcf;
+                g.gather_width = width;
                 if (!g.has_float64)
                 {
                     g.error = "the fp64-parity gather kernel (SDHLT_GPU_FP64_NORMALIZE=1) "
@@ -900,7 +899,36 @@ namespace rad
                 return ensure_descriptor_pool_locked()
                     && create_compute_pipeline(g_gather_spirv, g_gather_spirv_size, 11, 32,
                                                "gather", g.gather_set_layout,
-                                               g.gather_pipeline_layout, g.gather_pipeline, pcf);
+                                               g.gather_pipeline_layout, g.gather_pipeline, pcf, false, width);
+            }
+
+            // Usually only primary d32 is needed, even on a deeper tree.
+            // Create the deep pipeline after the first primary fence reports
+            // a real overflow, and borrow the identically defined layout.
+            bool ensure_gather_fallback_pipeline_locked(const gather_variant &variant, int32_t pcf, uint32_t width,
+                                                        VkDescriptorSetLayout set_layout,
+                                                        VkPipelineLayout pipeline_layout,
+                                                        gather_batch_metrics *metrics)
+            {
+                if (g.gather_f32_fallback_pipeline && g.gather_f32_fallback_depth == variant.depth
+                    && g.gather_f32_fallback_pcf == pcf && g.gather_f32_fallback_width == width)
+                    return true;
+                g.gather_f32_fallback_pipeline = VK_NULL_HANDLE;
+                const auto setup_started = std::chrono::steady_clock::now();
+                if (!create_compute_pipeline(variant.spirv, variant.size, 11, 32, variant.name,
+                                             set_layout, pipeline_layout,
+                                             g.gather_f32_fallback_pipeline, pcf, true, width))
+                    return false;
+                if (metrics)
+                {
+                    metrics->deep_pipeline_created = true;
+                    metrics->deep_pipeline_setup_seconds = std::chrono::duration< double >(
+                        std::chrono::steady_clock::now() - setup_started).count();
+                }
+                g.gather_f32_fallback_depth = variant.depth;
+                g.gather_f32_fallback_pcf = pcf;
+                g.gather_f32_fallback_width = width;
+                return true;
             }
 
             bool ensure_ff_pipeline_locked()
@@ -1280,6 +1308,7 @@ namespace rad
             // must cover the deepest root to leaf path of the tnode tree;
             // keep in sync with trace_stack_size in shaders/trace_libglsl
             constexpr int kernel_trace_stack = 192;
+            constexpr uint32_t gather_stack_overflow = 2u; // trace_lib.glsl
 
             struct gather_session
             {
@@ -1291,7 +1320,9 @@ namespace rad
                                           // sky, vis list, face gap, vis range
                 gpu_buffer item_buf, near_buf, result_buf, readback_buf;
                 VkPipeline pipeline = VK_NULL_HANDLE;              // fp64 or f32 variant
-                VkPipeline fallback_pipeline = VK_NULL_HANDLE;     // deep stack retry if d32 overflows
+                const gather_variant *fallback_variant = nullptr;   // replay only if d32 really overflows
+                int32_t pcf = 1;                                   // identical specialization for both stages
+                uint32_t workgroup_width = 64;
                 VkPipelineLayout pipeline_layout = VK_NULL_HANDLE; // (unowned)
                 uint32_t max_items = 0;
                 uint32_t max_near = 0;
@@ -1324,6 +1355,48 @@ namespace rad
                 uint32_t max_pairs = 0;
             };
             formfactor_session ffsess;
+
+            // The deep dispatch is authoritative for both radiance and its
+            // CPU near work. Replacing neither or only one can silently
+            // consume provisional results. Validate before mutating outputs.
+            const char *commit_gather_retry(std::vector<gather_result_gpu> &results,
+                                            std::vector<near_pair> &near_pairs,
+                                            const std::vector<uint32_t> &retry_idx,
+                                            const gather_result_gpu *retry_results,
+                                            const near_pair *retry_near, uint32_t retry_near_count,
+                                            uint32_t near_capacity)
+            {
+                if (retry_near_count > near_capacity)
+                    return "gather_batch: fallback near pair buffer overflow";
+                for (size_t k = 0; k < retry_idx.size(); ++k)
+                    if ((retry_results[k].pad0 & gather_stack_overflow) != 0u)
+                        return "gather_batch: traversal overflow after fallback";
+                for (const near_pair &pair : near_pairs)
+                    if (pair.item >= results.size())
+                        return "gather_batch: primary near pair item out of range";
+                for (uint32_t p = 0; p < retry_near_count; ++p)
+                    if (retry_near[p].item >= retry_idx.size())
+                        return "gather_batch: fallback near pair item out of range";
+
+                std::vector<uint8_t> is_retry(results.size(), 0);
+                for (size_t k = 0; k < retry_idx.size(); ++k)
+                {
+                    is_retry[retry_idx[k]] = 1;
+                    results[retry_idx[k]] = retry_results[k];
+                }
+                size_t keep = 0;
+                for (const near_pair &pair : near_pairs)
+                    if (!is_retry[pair.item])
+                        near_pairs[keep++] = pair;
+                near_pairs.resize(keep);
+                for (uint32_t p = 0; p < retry_near_count; ++p)
+                {
+                    near_pair pair = retry_near[p];
+                    pair.item = retry_idx[pair.item];
+                    near_pairs.push_back(pair);
+                }
+                return nullptr;
+            }
 
             int tnode_tree_depth(const std::vector<tnode_gpu> &tnodes)
             {
@@ -1415,6 +1488,11 @@ namespace rad
             // results the environment variable enables fp64 comparison
             const char *fp64_env = std::getenv("SDHLT_GPU_FP64_NORMALIZE");
             const bool float_normalize = !(fp64_env && *fp64_env && *fp64_env != '0');
+            // Narrow workgroups can help GPU-heavy scenes. Keep 64 as the
+            // default until whole-map comparisons establish a crossover.
+            const char *width_env = std::getenv("SDHLT_GPU_GATHER_WG");
+            const uint32_t width = width_env && !std::strcmp(width_env, "16") ? 16u
+                                 : width_env && !std::strcmp(width_env, "32") ? 32u : 64u;
             if (max_chunk_items == 0 || scene.tnodes.empty() || scene.lightleafs.empty()
                 || scene.lights.empty() || pvs_words.empty() || !pvs_stride_words || pvs_words.size() % pvs_stride_words)
             {
@@ -1440,7 +1518,7 @@ namespace rad
                     break;
                 }
             }
-            if (!ensure_device_locked() || !ensure_gather_pipeline_locked(float_normalize, depth, single_style, scene.pcf))
+            if (!ensure_device_locked() || !ensure_gather_pipeline_locked(float_normalize, depth, single_style, scene.pcf, width))
                 return false;
 
             // per pvs row, the ascending list of lit leaf indices the row can
@@ -1572,7 +1650,9 @@ namespace rad
                 return false;
             }
             gsess.pipeline = float_normalize ? g.gather_f32_pipeline : g.gather_pipeline;
-            gsess.fallback_pipeline = (float_normalize && depth > 32) ? g.gather_f32_fallback_pipeline : VK_NULL_HANDLE;
+            gsess.fallback_variant = (float_normalize && depth > 32) ? pick_gather_variant(depth) : nullptr;
+            gsess.pcf = scene.pcf;
+            gsess.workgroup_width = width;
             gsess.pipeline_layout = float_normalize ? g.gather_f32_pipeline_layout
                                                     : g.gather_pipeline_layout;
             VkDescriptorSetAllocateInfo dsai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
@@ -1614,9 +1694,12 @@ namespace rad
 
         bool gather_batch(const work_item_gpu *items, size_t count,
                           std::vector<gather_result_gpu> &results,
-                          std::vector<near_pair> &near_pairs)
+                          std::vector<near_pair> &near_pairs,
+                          gather_batch_metrics *metrics)
         {
             std::lock_guard<std::mutex> lock(g_mutex);
+            if (metrics)
+                *metrics = gather_batch_metrics();
             results.clear();
             near_pairs.clear();
             if (g.quarantined)
@@ -1673,7 +1756,8 @@ namespace rad
                                        gsess.pipeline_layout, 0, 1, &gsess.set, 0, nullptr);
             g.fn.CmdPushConstants(g.command_buffer, gsess.pipeline_layout,
                                   VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-            g.fn.CmdDispatch(g.command_buffer, ((uint32_t)count + 63) / 64, 1, 1);
+            const uint32_t wg_width = gsess.workgroup_width;
+            g.fn.CmdDispatch(g.command_buffer, ((uint32_t)count + wg_width - 1u) / wg_width, 1, 1);
 
             VkMemoryBarrier to_copy = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
             to_copy.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -1715,80 +1799,72 @@ namespace rad
             results.resize(count);
             std::memcpy(results.data(), gsess.readback_buf.mapped, (size_t)results_size);
 
-            if (gsess.fallback_pipeline != VK_NULL_HANDLE)
+            std::vector<uint32_t> retry_idx;
+            for (size_t i = 0; i < count; ++i)
+                if ((results[i].pad0 & gather_stack_overflow) != 0u)
+                    retry_idx.push_back((uint32_t)i);
+            if (!retry_idx.empty())
             {
-                std::vector<uint32_t> retry_idx;
-                for (size_t i = 0; i < count; i++)
+                if (!gsess.fallback_variant)
                 {
-                    if ((results[i].pad0 & 2u) != 0u)
-                    {
-                        retry_idx.push_back((uint32_t)i);
-                    }
+                    g.error = "gather_batch: traversal overflow without a deep fallback kernel";
+                    return false;
                 }
-                if (!retry_idx.empty())
-                {
-                    std::vector<work_item_gpu> retry_items(retry_idx.size());
-                    for (size_t k = 0; k < retry_idx.size(); k++)
-                    {
-                        retry_items[k] = items[retry_idx[k]];
-                    }
-                    std::memcpy(gsess.item_buf.mapped, retry_items.data(),
-                                retry_items.size() * sizeof(work_item_gpu));
-                    std::memset(gsess.near_buf.mapped, 0, 16);
-                    push.num_items = (uint32_t)retry_items.size();
-                    const VkDeviceSize retry_res_size = (VkDeviceSize)retry_items.size() * sizeof(gather_result_gpu);
+                if (metrics)
+                    metrics->deep_retry_items = retry_idx.size();
+                if (!ensure_gather_fallback_pipeline_locked(*gsess.fallback_variant, gsess.pcf,
+                                                            wg_width,
+                                                            g.gather_f32_set_layout, gsess.pipeline_layout,
+                                                            metrics))
+                    return false;
 
-                    if (!check_vk_locked("gather_batch [fallback shader]", "vkResetCommandPool",
-                                         g.fn.ResetCommandPool(g.device, g.command_pool, 0))
-                        || !check_vk_locked("gather_batch [fallback shader]", "vkBeginCommandBuffer",
-                                            g.fn.BeginCommandBuffer(g.command_buffer, &cbbi)))
-                        return false;
-                    g.fn.CmdBindPipeline(g.command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, gsess.fallback_pipeline);
-                    g.fn.CmdBindDescriptorSets(g.command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                               gsess.pipeline_layout, 0, 1, &gsess.set, 0, nullptr);
-                    g.fn.CmdPushConstants(g.command_buffer, gsess.pipeline_layout,
-                                          VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-                    g.fn.CmdDispatch(g.command_buffer, ((uint32_t)retry_items.size() + 63) / 64, 1, 1);
-                    g.fn.CmdPipelineBarrier(g.command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &to_copy, 0, nullptr, 0, nullptr);
-                    VkBufferCopy rregion = {0, 0, retry_res_size};
-                    g.fn.CmdCopyBuffer(g.command_buffer, gsess.result_buf.buffer,
-                                       gsess.readback_buf.buffer, 1, &rregion);
-                    g.fn.CmdPipelineBarrier(g.command_buffer,
-                                            VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                            VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &to_host, 0, nullptr, 0, nullptr);
-                    if (!check_vk_locked("gather_batch [fallback shader]", "vkEndCommandBuffer",
-                                         g.fn.EndCommandBuffer(g.command_buffer))
-                        || !check_vk_locked("gather_batch [fallback shader]", "vkResetFences",
-                                            g.fn.ResetFences(g.device, 1, &g.fence))
-                        || !queue_submit_locked("gather_batch [fallback shader]", submit, g.fence)
-                        || !wait_fences_locked("gather_batch [fallback shader]", 1, &g.fence))
-                        return false;
-                    const gather_result_gpu *rptr = (const gather_result_gpu *)gsess.readback_buf.mapped;
-                    for (size_t k = 0; k < retry_idx.size(); k++)
-                    {
-                        results[retry_idx[k]] = rptr[k];
-                    }
-                    const uint32_t rnear = *(const uint32_t *)gsess.near_buf.mapped;
-                    if (rnear > 0 && rnear <= gsess.max_near)
-                    {
-                        std::vector<uint8_t> is_retry(count, 0);
-                        for (uint32_t ri : retry_idx) is_retry[ri] = 1;
-                        size_t w = 0;
-                        for (size_t p = 0; p < near_pairs.size(); p++)
-                        {
-                            if (!is_retry[near_pairs[p].item])
-                                near_pairs[w++] = near_pairs[p];
-                        }
-                        near_pairs.resize(w);
-                        const near_pair *rnptr = (const near_pair *)((const unsigned char *)gsess.near_buf.mapped + 16);
-                        for (uint32_t p = 0; p < rnear; p++)
-                        {
-                            near_pair np = rnptr[p];
-                            np.item = retry_idx[np.item];
-                            near_pairs.push_back(np);
-                        }
-                    }
+                std::vector<work_item_gpu> retry_items(retry_idx.size());
+                for (size_t k = 0; k < retry_idx.size(); k++)
+                {
+                    retry_items[k] = items[retry_idx[k]];
+                }
+                std::memcpy(gsess.item_buf.mapped, retry_items.data(),
+                            retry_items.size() * sizeof(work_item_gpu));
+                std::memset(gsess.near_buf.mapped, 0, 16);
+                push.num_items = (uint32_t)retry_items.size();
+                const VkDeviceSize retry_res_size = (VkDeviceSize)retry_items.size() * sizeof(gather_result_gpu);
+
+                if (!check_vk_locked("gather_batch [fallback shader]", "vkResetCommandPool",
+                                     g.fn.ResetCommandPool(g.device, g.command_pool, 0))
+                    || !check_vk_locked("gather_batch [fallback shader]", "vkBeginCommandBuffer",
+                                        g.fn.BeginCommandBuffer(g.command_buffer, &cbbi)))
+                    return false;
+                g.fn.CmdBindPipeline(g.command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, g.gather_f32_fallback_pipeline);
+                g.fn.CmdBindDescriptorSets(g.command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                           gsess.pipeline_layout, 0, 1, &gsess.set, 0, nullptr);
+                g.fn.CmdPushConstants(g.command_buffer, gsess.pipeline_layout,
+                                      VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+                g.fn.CmdDispatch(g.command_buffer, ((uint32_t)retry_items.size() + wg_width - 1u) / wg_width, 1, 1);
+                g.fn.CmdPipelineBarrier(g.command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &to_copy, 0, nullptr, 0, nullptr);
+                VkBufferCopy rregion = {0, 0, retry_res_size};
+                g.fn.CmdCopyBuffer(g.command_buffer, gsess.result_buf.buffer,
+                                   gsess.readback_buf.buffer, 1, &rregion);
+                g.fn.CmdPipelineBarrier(g.command_buffer,
+                                        VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                        VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &to_host, 0, nullptr, 0, nullptr);
+                if (!check_vk_locked("gather_batch [fallback shader]", "vkEndCommandBuffer",
+                                     g.fn.EndCommandBuffer(g.command_buffer))
+                    || !check_vk_locked("gather_batch [fallback shader]", "vkResetFences",
+                                        g.fn.ResetFences(g.device, 1, &g.fence))
+                    || !queue_submit_locked("gather_batch [fallback shader]", submit, g.fence)
+                    || !wait_fences_locked("gather_batch [fallback shader]", 1, &g.fence))
+                    return false;
+                if (metrics)
+                    metrics->deep_variant_depth = gsess.fallback_variant->depth;
+                const gather_result_gpu *rptr = (const gather_result_gpu *)gsess.readback_buf.mapped;
+                const uint32_t rnear = *(const uint32_t *)gsess.near_buf.mapped;
+                const near_pair *rnptr = (const near_pair *)((const unsigned char *)gsess.near_buf.mapped + 16);
+                if (const char *error = commit_gather_retry(results, near_pairs, retry_idx,
+                                                            rptr, rnptr, rnear, gsess.max_near))
+                {
+                    g.error = error;
+                    return false;
                 }
             }
             return true;

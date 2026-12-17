@@ -3,6 +3,50 @@
     std::string face_path;
     bool face_gpu = false;
 
+    struct FaceCacheReader
+    {
+        FILE *file;
+        uint64_t checksum, expected;
+        size_t remaining;
+        byte block[64u << 10];
+        size_t next = 0, end = 0;
+
+        bool take (void *out, size_t n)
+        {
+            auto *dest = static_cast<byte *> (out);
+            while (n)
+            {
+                if (next == end)
+                {
+                    end = (std::min) (remaining, sizeof block);
+                    if (!end || fread (block, 1, end, file) != end)
+                        return false;
+                    checksum = DirectCache::hash (checksum, block, end);
+                    remaining -= end;
+                    next = 0;
+                }
+                const size_t count = (std::min) (n, end - next);
+                memcpy (dest, block + next, count);
+                next += count;
+                dest += count;
+                n -= count;
+            }
+            return true;
+        }
+
+        static bool read (void *reader, void *out, size_t n)
+        {
+            return static_cast<FaceCacheReader *> (reader)->take (out, n);
+        }
+
+        static bool verify (void *reader)
+        {
+            const auto &self = *static_cast<const FaceCacheReader *> (reader);
+            return self.next == self.end && !self.remaining && self.checksum == self.expected &&
+                fgetc (self.file) == EOF && !ferror (self.file);
+        }
+    };
+
     int load_faces (bool gpu)
     {
         if (!g_facecache || g_circus || g_drawsample || g_drawpatch || g_drawedge || g_data->compact_to_style[0] != 0 ||
@@ -51,17 +95,15 @@
         if (len < 0 || len > (512 << 20) || size_t (len) < prefix + sizeof header) return 0;
         rewind (file.get ());
         if (fread (header, sizeof header, 1, file.get ()) != 1 || header[0] != face_key) return 0;
-        std::vector<byte> data (len - sizeof header);
-        if (fread (data.data (), 1, data.size (), file.get ()) != data.size () ||
-            hash (face_key, data.data (), data.size ()) != header[1]) return 0;
+        FaceCacheReader reader{file.get (), face_key, header[1], size_t (len) - sizeof header};
         uint64_t dirty = 0;
         for (size_t i = 0; i < energy.size (); ++i)
         {
             uint64_t old;
-            memcpy (&old, data.data () + i * sizeof old, sizeof old);
+            if (!reader.take (&old, sizeof old)) return 0;
             if (old != energy[i]) dirty |= UINT64_C(1) << (i & 63);
         }
-        memcpy (masks.data (), data.data () + energy.size () * 8, masks.size () * 8);
+        if (!reader.take (masks.data (), masks.size () * sizeof (uint64_t))) return 0;
         std::vector<byte> reuse (g_numfaces);
         int hits = 0;
         for (int f = 0; f < g_numfaces; ++f)
@@ -69,10 +111,13 @@
             reuse[f] = !(dirty & masks[f]);
             hits += reuse[f];
         }
-        if (!hits || !RadUnpackFaces (data.data () + prefix, data.data () + data.size (), reuse))
+        if (!hits || !RadUnpackFaces (&reader, FaceCacheReader::read, FaceCacheReader::verify, reuse))
             return 0;
         g_data->cached.swap (reuse);
         Log ("Face cache: %d/%d faces reused\n", hits, g_numfaces);
+        if (g_profile)
+            Log ("  Face cache: read %zu payload bytes using %zu input scratch bytes\n",
+                 size_t (len) - sizeof header, sizeof reader.block);
         return hits;
     }
 
@@ -92,14 +137,70 @@ public:
         }
     }
 
+    static constexpr size_t FaceCachePayloadLimit = (512u << 20) - 2 * sizeof (uint64_t);
+
+    // Stage one bounded block instead of duplicating the complete lighting
+    // cache in RAM. Keep the exact record order and incremental FNV checksum,
+    // so 1.0.1 readers can read this format and the old cache stays usable.
+    struct FaceCacheWriter
+    {
+        FILE *file;
+        uint64_t checksum;
+        byte block[64u << 10];
+        size_t used = 0;
+        size_t size = 0;
+        bool oversized = false;
+        bool failed = false;
+
+        bool flush ()
+        {
+            if (!used) return true;
+            if (fwrite (block, 1, used, file) != used)
+            {
+                failed = true;
+                return false;
+            }
+            checksum = DirectCache::hash (checksum, block, used);
+            used = 0;
+            return true;
+        }
+
+        bool append (const void *src, size_t n)
+        {
+            if (n > FaceCachePayloadLimit - size)
+            {
+                oversized = true;
+                return false;
+            }
+            size += n;
+            auto *data = static_cast<const byte *> (src);
+            while (n)
+            {
+                if (used == sizeof block && !flush ()) return false;
+                const size_t count = (std::min) (n, sizeof block - used);
+                memcpy (block + used, data, count);
+                used += count;
+                data += count;
+                n -= count;
+            }
+            return true;
+        }
+
+        static bool write (void *writer, const void *src, size_t n)
+        {
+            return static_cast<FaceCacheWriter *> (writer)->append (src, n);
+        }
+    };
+
     void save_faces (bool gpu)
     {
         if (face_path.empty () || gpu != face_gpu) return;
-        std::vector<byte> data ((energy.size () + masks.size ()) * 8);
-        if (!energy.empty ()) memcpy (data.data (), energy.data (), energy.size () * 8);
-        memcpy (data.data () + energy.size () * 8, masks.data (), masks.size () * 8);
-        if (!RadPackFaces (data)) { Log ("Face cache bypassed: unsupported face styles\n"); return; }
-        const uint64_t header[] = {face_key, hash (face_key, data.data (), data.size ())};
+        size_t expected = (energy.size () + masks.size ()) * sizeof (uint64_t);
+        if (expected > FaceCachePayloadLimit || !RadFaceCacheFits (expected, FaceCachePayloadLimit))
+        {
+            Log ("Face cache bypassed: unsupported styles or payload size\n");
+            return;
+        }
 #ifdef _WIN32
         const auto pid = GetCurrentProcessId ();
 #else
@@ -108,16 +209,40 @@ public:
         const auto name = face_path + "." + std::to_string (pid) + ".tmp";
         FILE *file = fopen (name.c_str (), "wbx");
         if (!file) { Warning ("Cannot create face cache"); return; }
-        const bool written = fwrite (header, sizeof header, 1, file) == 1 &&
-            fwrite (data.data (), 1, data.size (), file) == data.size ();
+        uint64_t header[] = {face_key, 0};
+        FaceCacheWriter writer{file, face_key};
+        const bool started = fwrite (header, sizeof header, 1, file) == 1;
+        const bool packed = started &&
+            writer.append (energy.data (), energy.size () * sizeof (uint64_t)) &&
+            writer.append (masks.data (), masks.size () * sizeof (uint64_t)) &&
+            RadPackFaces (&writer, FaceCacheWriter::write);
+        bool written = false;
+        if (packed && writer.size == expected && writer.flush ())
+        {
+            header[1] = writer.checksum;
+            written = fseek (file, 0, SEEK_SET) == 0 &&
+                fwrite (header, sizeof header, 1, file) == 1;
+        }
         if (fclose (file) == 0 && written)
         {
 #ifdef _WIN32
-            if (MoveFileExA (name.c_str (), face_path.c_str (), MOVEFILE_REPLACE_EXISTING)) return;
+            const bool published = MoveFileExA (name.c_str (), face_path.c_str (), MOVEFILE_REPLACE_EXISTING);
 #else
-            if (!std::rename (name.c_str (), face_path.c_str ())) return;
+            const bool published = std::rename (name.c_str (), face_path.c_str ()) == 0;
 #endif
+            if (published)
+            {
+                if (g_profile)
+                    Log ("  Face cache: streamed %zu payload bytes using %zu scratch bytes\n",
+                         writer.size, sizeof writer.block);
+                return;
+            }
         }
         std::remove (name.c_str ());
-        Warning ("Cannot publish face cache");
+        if (writer.oversized)
+            Log ("Face cache bypassed: payload exceeds size limit\n");
+        else if (started && !packed && !writer.failed)
+            Log ("Face cache bypassed: unsupported face styles\n");
+        else
+            Warning ("Cannot publish face cache");
     }

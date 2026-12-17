@@ -3068,9 +3068,28 @@ static float PCFVisibility (const vec3_t pos, const pcfplane_t *p, pcf_cache_t &
 	return (float)visible / (float)tested;
 }
 
-static float PCFShadowPoint (const vec3_t pos, const vec3_t target, const pcfplane_t *p, pcf_cache_t &cache)
+static float PCFShadowPoint (const vec3_t pos, const vec3_t target, const pcfplane_t *p, pcf_cache_t &cache,
+                             signed char *beam = NULL, const double (*corners)[3] = NULL)
 {
-	return PCFVisibility (pos, p, cache, [&](const vec3_t tap) { return TestLine (tap, target) == CONTENTS_EMPTY; });
+	if (beam)
+	{
+		if (*beam == BEAM_CLEAR)
+			return 1.0f;
+		if (*beam == BEAM_BLOCKED)
+			return 0.0f;
+	}
+	if (!beam || *beam == BEAM_MIXED)
+		return PCFVisibility (pos, p, cache, [&](const vec3_t tap) { return TestLine (tap, target) == CONTENTS_EMPTY; });
+	return PCFVisibility (pos, p, cache, [&](const vec3_t tap)
+	{
+		if (*beam == BEAM_MIXED)
+			return TestLine (tap, target) == CONTENTS_EMPTY;
+		const double apex[1][3] = {{target[0], target[1], target[2]}};
+		const bool blocked = BeamRayBlocked (tap, target, beam, corners, 8, apex, 1);
+		if (*beam != BEAM_CLEAR && *beam != BEAM_BLOCKED)
+			*beam = BEAM_MIXED; // at most one proof attempt per tile/light
+		return !blocked;
+	});
 }
 
 float RadGpuPCFNear (const vec3_t pos, const vec3_t target, int face)
@@ -3194,9 +3213,65 @@ struct gathertile_t
     double          center[3];              // a sphere around the box, for the quick test
     double          radius;
     int             step;
+    int             face;
+    signed char     pcf_hull;               // zero until tried, one if finite/safe, minus one otherwise
     unsigned long long key;                 // the PVS list the lights were taken from
     std::vector<tilelight_t> lights;
 };
+
+// In PCF mode only, replace the unused center hull by one enclosing all
+// possible tap starts, including the center fallback. Only samples using the
+// tile's own face may use it: a nudged luxel can adopt another face's basis.
+static bool     PreparePCFTileHull(gathertile_t* tile, const pcfplane_t* p)
+{
+    if (tile->pcf_hull)
+        return tile->pcf_hull > 0;
+    tile->pcf_hull = -1;
+    double worldscale = 0;
+    for (int a = 0; a < 3; ++a)
+    {
+        for (int b = 0; b < 3; ++b)
+        {
+            const double d = DotProduct(tile->axis[a], tile->axis[b]);
+            if (!(fabs(d - (a == b ? 1.0 : 0.0)) < 2e-6))
+                return false;
+        }
+        if (!std::isfinite(tile->lo[a]) || !std::isfinite(tile->hi[a]) || tile->lo[a] > tile->hi[a])
+            return false;
+        worldscale += qmax(fabs(tile->lo[a]), fabs(tile->hi[a]));
+        worldscale += (fabs(p->textoworld[0][a]) + fabs(p->textoworld[1][a])) * TEXTURE_STEP;
+    }
+    if (!(worldscale < 1e6)) // reject non-finite or exceptional projection
+        return false;
+    // The tap is a linear function of two grid offsets: its extremum on
+    // any of the tile axes is at a grid corner. Pad before reconstruction
+    // for vec_t rounding of the two VectorMAs and the near-orthonormal frame.
+    const vec_t step = (vec_t)TEXTURE_STEP / g_pcf;
+    const vec_t start = -TEXTURE_STEP / 2.0 + step / 2.0;
+    const vec_t rot = 0.70710678118;
+    double extent[3] = {0, 0, 0};
+    for (int c = 0; c < 4; ++c)
+    {
+        const vec_t s = start + ((c & 1) ? g_pcf - 1 : 0) * step;
+        const vec_t t = start + ((c & 2) ? g_pcf - 1 : 0) * step;
+        vec3_t offset = {0, 0, 0};
+        VectorMA(offset, s * rot - t * rot, p->textoworld[0], offset);
+        VectorMA(offset, s * rot + t * rot, p->textoworld[1], offset);
+        for (int a = 0; a < 3; ++a)
+            extent[a] = qmax(extent[a], fabs(DotProduct(offset, tile->axis[a])));
+    }
+    const double pad = 0.04 + 4e-5 * worldscale;
+    for (int c = 0; c < 8; ++c)
+    {
+        double e[3];
+        for (int a = 0; a < 3; ++a)
+            e[a] = c & (1 << a) ? tile->hi[a] + extent[a] + pad : tile->lo[a] - extent[a] - pad;
+        for (int k = 0; k < 3; ++k)
+            tile->corners[c][k] = e[0] * tile->axis[0][k] + e[1] * tile->axis[1][k] + e[2] * tile->axis[2][k];
+    }
+    tile->pcf_hull = 1;
+    return true;
+}
 
 static double   TileDistance(const gathertile_t* tile, const double p[3])
 {
@@ -3372,7 +3447,7 @@ static bool     TileSkipsLight(const gathertile_t* tile, const directlight_t* l,
 // The PCF taps only change the later visibility test. Cull a light for the
 // tile only when the existing squared-distance test rejects every center.
 // Do not use the legacy angular proof (a clamped distance is not a lower
-// bound for normalizing a delta shorter than one), or reuse a beam result.
+// bound for normalizing a delta shorter than one).
 static bool     TileSkipsPcfLight(const gathertile_t* tile, const directlight_t* l, double lightingpower, double lightingscale)
 {
     if ((int)l->topatch != tile->step || !(l->intensity[0] || l->intensity[1] || l->intensity[2]))
@@ -3461,6 +3536,23 @@ static void     TileLightsFor(gathertile_t* tile, const std::vector<directlight_
 }
 
 
+static bool PcfTileUseful(size_t lights)
+{
+    return lights >= 64 && g_lightskip > 0 && std::isfinite(g_lightskip);
+}
+
+static bool CanUsePCFTileBeam(const gathertile_t* tile, int face)
+{
+    if (!tile || g_pcf < 3 || tile->face != face)
+        return false;
+    // A kill switch allows a byte-identical A/B with the same executable.
+    static const bool enabled = [] {
+        const char *s = getenv("SDHLT_CPU_PCF_BEAM");
+        return !(s && !strcmp(s, "0"));
+    }();
+    return enabled;
+}
+
 static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const vec3_t normal, vec3_t* sample
 								  , byte* styles
 								  , int step
@@ -3531,13 +3623,13 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 	float pcf_budget = adaptive_pcf ? 0.25f : 0.0f;
 	const pcfplane_t *pcfplane = pcf ? GetPCFPlaneForFace (texlightgap_surfacenum) : NULL;
 
-	// The light list is for the tile's sample centers. PCF uses a conservative
-	// subset of the list culls and never calls the non-PCF beam branch below.
+	// Tile culling still concerns sample centers. The separate PCF ray hull
+	// also encloses the taps, and is used only for stable point/spot targets.
 	unsigned long long pvslistkey;
 	const std::vector<directlight_t*>& pvslights = GatherLightsForPVS (pvs, &pvslistkey);
 	// On sparse lists the saved per-sample work cannot repay the tile setup.
 	// A disabled cutoff also leaves no distance work for the PCF list to save.
-	if (tile && pcf && (pvslights.size() < 64 || !(g_lightskip > 0) || !std::isfinite(g_lightskip)))
+	if (tile && pcf && !PcfTileUseful(pvslights.size()))
 	{
 		tile = NULL;
 	}
@@ -3548,6 +3640,7 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 		TileLightsFor (tile, pvslights, pvslistkey, tilepower, lighting_scale, pcf);
 	}
 	const size_t numgather = tile? tile->lights.size (): pvslights.size ();
+	const bool can_pcf_beam = pcf && CanUsePCFTileBeam(tile, texlightgap_surfacenum);
 
     {
         {
@@ -4103,6 +4196,9 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 								pcf_budget -= energy;
 								shadowvis = TestLine (pos, testline_origin) == CONTENTS_EMPTY ? 1.0f : 0.0f;
 							}
+							else if (can_pcf_beam && tl->beam != BEAM_MIXED
+								&& (l->type == emit_point || l->type == emit_spotlight) && PreparePCFTileHull(tile, pcfplane))
+								shadowvis = PCFShadowPoint (pos, testline_origin, pcfplane, pcf_cache, &tl->beam, tile->corners);
 							else
 								shadowvis = PCFShadowPoint (pos, testline_origin, pcfplane, pcf_cache);
 							if (shadowvis <= 0.0f)
@@ -4965,6 +5061,8 @@ static void BuildGatherTiles (const lightinfo_t *l, const std::vector<lmsample_t
 			gathertile_t &tile = tiles[tx + ty * tw];
 			memcpy (tile.axis, axis, sizeof (axis));
 			tile.step = step;
+			tile.face = l->surfnum;
+			tile.pcf_hull = 0;
 			tile.key = 0;
 			tile.lights.clear ();
 			double lo[3] = {1e30, 1e30, 1e30}, hi[3] = {-1e30, -1e30, -1e30};
@@ -5437,9 +5535,10 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 		{
 			if (!g_visdatasize)
 			{
-				if (i == 0)
+				if (lastoffset == -2)
 				{
 					memset (pvs, 255, (g_dmodels[0].visleafs + 7) / 8);
+					lastoffset = 0;
 				}
 			}
 			else
@@ -5462,9 +5561,10 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 			{
 				if (!g_visdatasize)
 				{
-					if (i == 0)
+					if (lastoffset2 == -2)
 					{
 						memset (pvs2, 255, (g_dmodels[0].visleafs + 7) / 8);
+						lastoffset2 = 0;
 					}
 				}
 				else
@@ -6586,6 +6686,7 @@ void            PrecompLightmapOffsets()
 			}
 			unsigned char oldstyles[MAXLIGHTMAPS];
 			sample_t *oldsamples[MAXLIGHTMAPS];
+			bool reused[MAXLIGHTMAPS] = {};
 			for (k = 0; k < MAXLIGHTMAPS; k++)
 			{
 				oldstyles[k] = f->styles[k];
@@ -6614,8 +6715,6 @@ void            PrecompLightmapOffsets()
 				{
 					maxlights[beststyle] = 0;
 					f->styles[k] = beststyle;
-					fl->samples[k] = (sample_t *)malloc (fl->numsamples * sizeof (sample_t));
-					hlassume (fl->samples[k] != NULL, assume_NoMemory);
 					for (i = 0; i < MAXLIGHTMAPS && oldstyles[i] != 255; i++)
 					{
 						if (oldstyles[i] == f->styles[k])
@@ -6625,10 +6724,15 @@ void            PrecompLightmapOffsets()
 					}
 					if (i < MAXLIGHTMAPS && oldstyles[i] != 255)
 					{
-						memcpy (fl->samples[k], oldsamples[i], fl->numsamples * sizeof (sample_t));
+						// A surviving style keeps its existing sample buffer. The
+						// old table remains valid until all new styles are built.
+						fl->samples[k] = oldsamples[i];
+						reused[i] = true;
 					}
 					else
 					{
+						fl->samples[k] = (sample_t *)malloc (fl->numsamples * sizeof (sample_t));
+						hlassume (fl->samples[k] != NULL, assume_NoMemory);
 						memcpy (fl->samples[k], oldsamples[0], fl->numsamples * sizeof (sample_t)); // copy 'sample.pos' from style 0 to the new style - because 'sample.pos' is actually the same for all styles! (why did we decide to store it in many places?)
 						for (j = 0; j < fl->numsamples; j++)
 						{
@@ -6652,7 +6756,8 @@ void            PrecompLightmapOffsets()
 			}
 			for (k = 0; k < MAXLIGHTMAPS && oldstyles[k] != 255; k++)
 			{
-				free (oldsamples[k]);
+				if (!reused[k])
+					free (oldsamples[k]);
 			}
 		}
 
@@ -6677,9 +6782,6 @@ void            PrecompLightmapOffsets()
 }
 void ReduceLightmap ()
 {
-	byte *oldlightdata = (byte *)malloc (g_lightdatasize);
-	hlassume (oldlightdata != NULL, assume_NoMemory);
-	memcpy (oldlightdata, g_dlightdata, g_lightdatasize);
 	g_lightdatasize = 0;
 
 	int facenum;
@@ -6740,7 +6842,7 @@ void ReduceLightmap ()
 			continue;
 		}
 
-		int i, k;
+		int k;
 		int oldofs;
 		unsigned char oldstyles[MAXLIGHTMAPS];
 		oldofs = f->lightofs;
@@ -6753,24 +6855,26 @@ void ReduceLightmap ()
 		int numstyles = 0;
 		for (k = 0; k < MAXLIGHTMAPS && oldstyles[k] != 255; k++)
 		{
-			unsigned char maxb = 0;
-			for (i = 0; i < fl->numsamples; i++)
-			{
-				unsigned char *v = &oldlightdata[oldofs + fl->numsamples * 3 * k + i * 3];
-				maxb = qmax (maxb, VectorMaximum (v));
-			}
-			if (maxb <= 0) // black
+			const int styleBytes = fl->numsamples * 3;
+			const byte *source = &g_dlightdata[oldofs + styleBytes * k];
+			int j = 0;
+			while (j < styleBytes && source[j] == 0)
+				++j;
+			if (j == styleBytes) // black
 			{
 				continue;
 			}
 			f->styles[numstyles] = oldstyles[k];
 			hlassume (g_lightdatasize + fl->numsamples * 3 * (numstyles + 1) <= g_max_map_lightdata, assume_MAX_MAP_LIGHTING);
-			memcpy (&g_dlightdata[f->lightofs + fl->numsamples * 3 * numstyles], &oldlightdata[oldofs + fl->numsamples * 3 * k], fl->numsamples * 3);
+			// Faces are stored in this same order. The output only shrinks,
+			// so a move never overwrites unread styles, including this face.
+			byte *dest = &g_dlightdata[f->lightofs + styleBytes * numstyles];
+			if (dest != source)
+				memmove (dest, source, styleBytes);
 			numstyles++;
 		}
 		g_lightdatasize += fl->numsamples * 3 * numstyles;
 	}
-	free (oldlightdata);
 }
 
 
