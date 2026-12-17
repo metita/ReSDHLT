@@ -89,17 +89,20 @@ jobs:
         ${{ github.workspace }}/tools/sdHLRAD nomap 2>&1 | tee rad.log || true
         grep -q "Error opening nomap.bsp" rad.log
 
-    - name: Run the RAD lightmap regression
+    - name: Run geometry and RAD regressions on Linux
       if: runner.os == 'Linux'
       run: |
+        python3 tests/geometry_pipeline.py --tools-dir tools
         python3 tests/lightmap_output.py --tools-dir tools
         python3 tests/rad_presets.py --tools-dir tools
         python3 tests/incremental_rad.py --tools-dir tools
 
-    - name: Run RAD regressions on Windows
+    - name: Run geometry and RAD regressions on Windows
       if: runner.os == 'Windows'
       shell: pwsh
       run: |
+        python tests/geometry_pipeline.py --tools-dir tools/Release
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
         python tests/lightmap_output.py --tools-dir tools/Release
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
         python tests/rad_presets.py --tools-dir tools/Release
