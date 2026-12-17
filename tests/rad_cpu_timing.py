@@ -29,7 +29,9 @@ def main():
     rad = {"A": args.reference_rad.resolve(), "B": find_tool(tools, "sdHLRAD")}
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("SDHLT_")}
     flags = ["-extra", "-skylevel", "6", "-blurclamp", "1", "-softsky", "1",
-             "-vismatrix", "sparse", "-pre25", "-noestimate", "-aoall", "-studioshadowall"]
+             "-vismatrix", "sparse", "-pre25", "-aoall", "-studioshadowall"]
+    if os.name == "posix":
+        flags.append("-noestimate")
     flags += (["-bounce", "16", "-aolevel", "5", "-pcf", "4"] if args.preset == "cinematic"
               else ["-bounce", "12", "-aolevel", "3", "-pcf", "2"])
 

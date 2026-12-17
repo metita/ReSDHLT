@@ -68,7 +68,7 @@ def check(tools, source, grid, tilted=False):
     run(tools, source, "sdHLVIS", ["-full"])
     bsp = source / "room.bsp"
     unlit = bsp.read_bytes()
-    fixed = ["-extra", "-bounce", "2", "-softsky", "1", "-skylevel", "4", "-pre25", "-noestimate"]
+    fixed = ["-extra", "-bounce", "2", "-softsky", "1", "-skylevel", "4", "-pre25"]
 
     def render(label, flags, **kwargs):
         case = source / label
