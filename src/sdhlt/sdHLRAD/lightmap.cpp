@@ -2,6 +2,7 @@
 #include "profiling.h"
 #include "raybench.h"
 #include "gpu_gather.h"
+#include <cmath>
 #include <vector>
 
 edgeshare_t     g_edgeshare[MAX_MAP_EDGES];
@@ -3368,9 +3369,80 @@ static bool     TileSkipsLight(const gathertile_t* tile, const directlight_t* l,
     return bound * 1.001 < g_lightskip;
 }
 
+// The PCF taps only change the later visibility test. Cull a light for the
+// tile only when the existing squared-distance test rejects every center.
+// Do not use the legacy angular proof (a clamped distance is not a lower
+// bound for normalizing a delta shorter than one), or reuse a beam result.
+static bool     TileSkipsPcfLight(const gathertile_t* tile, const directlight_t* l, double lightingpower, double lightingscale)
+{
+    if ((int)l->topatch != tile->step || !(l->intensity[0] || l->intensity[1] || l->intensity[2]))
+    {
+        return true;
+    }
+
+    const bool surface = l->type == emit_surface;
+    if (!surface && (l->type != emit_point && l->type != emit_spotlight))
+    {
+        return false;
+    }
+    if (!surface && (!(l->fade > 0) || !std::isfinite(l->fade)))
+    {
+        return false;
+    }
+    const float skip = g_lightskip;
+    if (!(skip > 0.0f) || !std::isfinite(skip) || !(lightingpower >= 0)
+        || !std::isfinite(lightingpower) || !(lightingscale >= 0) || !std::isfinite(lightingscale))
+    {
+        return false;
+    }
+    double origin[3];
+    for (int k = 0; k < 3; k++)
+    {
+        if (!(l->intensity[k] >= 0) || !std::isfinite(l->intensity[k]))
+        {
+            return false;
+        }
+        origin[k] = l->origin[k];
+        if (surface)
+        {
+            origin[k] -= PATCH_HUNT_OFFSET * l->normal[k];
+        }
+    }
+
+    const double dc[3] = {origin[0] - tile->center[0], origin[1] - tile->center[1], origin[2] - tile->center[2]};
+    // Same broad positional slack as the ordinary tile's sphere test, then
+    // leave a further margin before converting to the float sample cutoff.
+    const double slack = 0.001 + 1e-5 * (fabs(tile->center[0]) + fabs(tile->center[1]) + fabs(tile->center[2]) + 2 * tile->radius
+        + fabs(origin[0]) + fabs(origin[1]) + fabs(origin[2]));
+    const double lower = sqrt(dc[0] * dc[0] + dc[1] * dc[1] + dc[2] * dc[2]) - tile->radius - slack;
+    if (!(lower > 1.0))
+    {
+        return false;
+    }
+    const float lower2 = (float)(0.98 * lower * lower);
+    if (!(lower2 > 1.0f) || !std::isfinite(lower2))
+    {
+        return false;
+    }
+    // Preserve the order/types of the existing per-sample float comparison.
+    // A too-small bound can only leave more lights on the list.
+    const float scale_bound = lightingpower > 0 ? (float)lightingscale : 1.0f;
+    const float max_i = VectorMaximum(l->intensity) * scale_bound;
+    if (!std::isfinite(max_i))
+    {
+        return false;
+    }
+    if (surface)
+    {
+        const float er = l->patch_emitter_range * 2.0f + 1.0f;
+        return lower2 > er * er && max_i < skip * 0.95f * lower2;
+    }
+    return max_i < skip * 0.95f * l->fade * lower2;
+}
+
 // The block's list for the PVS list a sample brings: rebuilt only when that
 // changes, which inside one block is rare.
-static void     TileLightsFor(gathertile_t* tile, const std::vector<directlight_t*>& pvslights, unsigned long long key, double lightingpower, double lightingscale)
+static void     TileLightsFor(gathertile_t* tile, const std::vector<directlight_t*>& pvslights, unsigned long long key, double lightingpower, double lightingscale, bool pcf)
 {
     if (tile->key == key)
     {
@@ -3380,7 +3452,8 @@ static void     TileLightsFor(gathertile_t* tile, const std::vector<directlight_
     tile->lights.clear();
     for (directlight_t* l : pvslights)
     {
-        if (l->type == emit_skylight || !TileSkipsLight(tile, l, lightingpower, lightingscale))
+        if (l->type == emit_skylight || !(pcf ? TileSkipsPcfLight(tile, l, lightingpower, lightingscale)
+            : TileSkipsLight(tile, l, lightingpower, lightingscale)))
         {
             tile->lights.push_back({l, BEAM_UNTRIED});
         }
@@ -3458,19 +3531,21 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 	float pcf_budget = adaptive_pcf ? 0.25f : 0.0f;
 	const pcfplane_t *pcfplane = pcf ? GetPCFPlaneForFace (texlightgap_surfacenum) : NULL;
 
-	// The block's lights only make sense for its own samples, and the shadow
-	// rays it saves are TestLine's, which PCF does not use.
-	if (pcf)
+	// The light list is for the tile's sample centers. PCF uses a conservative
+	// subset of the list culls and never calls the non-PCF beam branch below.
+	unsigned long long pvslistkey;
+	const std::vector<directlight_t*>& pvslights = GatherLightsForPVS (pvs, &pvslistkey);
+	// On sparse lists the saved per-sample work cannot repay the tile setup.
+	// A disabled cutoff also leaves no distance work for the PCF list to save.
+	if (tile && pcf && (pvslights.size() < 64 || !(g_lightskip > 0) || !std::isfinite(g_lightskip)))
 	{
 		tile = NULL;
 	}
-	unsigned long long pvslistkey;
-	const std::vector<directlight_t*>& pvslights = GatherLightsForPVS (pvs, &pvslistkey);
 	if (tile)
 	{
 		// 0: plain cosine; -1: a cone the bound cannot follow
 		const double tilepower = !lighting_diversify? 0.0: lighting_power > 0? (double)lighting_power: -1.0;
-		TileLightsFor (tile, pvslights, pvslistkey, tilepower, lighting_scale);
+		TileLightsFor (tile, pvslights, pvslistkey, tilepower, lighting_scale, pcf);
 	}
 	const size_t numgather = tile? tile->lights.size (): pvslights.size ();
 
