@@ -95,6 +95,7 @@ jobs:
         python3 tests/geometry_pipeline.py --tools-dir tools --grid 10 --legacy-merge
         python3 tests/lightmap_output.py --tools-dir tools
         python3 tests/rad_presets.py --tools-dir tools
+        python3 tests/rad_cpu_shadows.py --tools-dir tools
         python3 tests/incremental_rad.py --tools-dir tools
 
     - name: Run geometry and RAD regressions on Windows
@@ -106,5 +107,7 @@ jobs:
         python tests/lightmap_output.py --tools-dir tools/Release
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
         python tests/rad_presets.py --tools-dir tools/Release
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        python tests/rad_cpu_shadows.py --tools-dir tools/Release
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
         python tests/incremental_rad.py --tools-dir tools/Release

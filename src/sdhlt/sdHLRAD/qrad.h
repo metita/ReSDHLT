@@ -568,6 +568,7 @@ extern int      TestLine(const vec3_t start, const vec3_t stop
 						 , vec_t *skyhitout = NULL
 						 );
 extern int      FindTnodeForSphere(const vec3_t center, vec_t radius);
+extern int      RefineTnodeForAxialBounds(int node, const vec3_t mins, const vec3_t maxs);
 extern int      TestLineFromNode(int start_node, const vec3_t start, const vec3_t stop
 						 , vec_t *skyhitout = NULL
 						 );

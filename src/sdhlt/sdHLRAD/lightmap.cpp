@@ -3627,9 +3627,15 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 	// also encloses the taps, and is used only for stable point/spot targets.
 	unsigned long long pvslistkey;
 	const std::vector<directlight_t*>& pvslights = GatherLightsForPVS (pvs, &pvslistkey);
-	// On sparse lists the saved per-sample work cannot repay the tile setup.
-	// A disabled cutoff also leaves no distance work for the PCF list to save.
-	if (tile && pcf && !PcfTileUseful(pvslights.size()))
+	// A short PVS list does not amortize distance culling by itself. But
+	// dense PCF grids can still reuse a tile's visibility proof even with
+	// a few lights, particularly in rooms with small local PVS lists.
+	static const bool sparse_pcf_beam = [] {
+		const char* v = getenv("SDHLT_CPU_PCF_SPARSE_BEAM");
+		return !(v && !strcmp(v, "0"));
+	}();
+	if (tile && pcf && !PcfTileUseful(pvslights.size()) &&
+	    !(sparse_pcf_beam && pvslights.size() >= 2 && CanUsePCFTileBeam(tile, texlightgap_surfacenum)))
 	{
 		tile = NULL;
 	}
@@ -4877,6 +4883,90 @@ static void FillAdaptiveInterpolated (lightinfo_t *l, const unsigned char *lmfla
 //      weighted share that hits world or opaque entities, shaped by -aogain and scaled
 //      by -aoopacity, is how far the sample is blended towards the AO color.
 // =====================================================================================
+// Luxels on flat surfaces often share exactly the same normal. The AO
+// hemisphere and weights depend on that normal, not on the sample position.
+// Reuse the ordered weighted ray list while still tracing from each sample.
+struct AORay
+{
+	unsigned int direction, octant;
+	vec_t weight;
+};
+
+struct AORaySchedule
+{
+	vec3_t normal, dirmin, dirmax;
+	vec3_t octant_min[8], octant_max[8];
+	std::vector<AORay> rays;
+	vec_t total = 0, minweight = 0;
+	int level = 0;
+	bool valid = false;
+};
+
+static const AORaySchedule& GetAORaySchedule(const vec3_t normal)
+{
+	static thread_local AORaySchedule cache[4];
+	// The most recently used entry is checked first; nearby faces often share
+	// their exact normal even when a thread alternates between them.
+	static thread_local unsigned recent = 0, next = 0;
+	const vec3_t* dirs = g_skynormals[g_ao_level];
+	const vec_t* weights = g_skynormalsizes[g_ao_level];
+	for (unsigned i = 0; i < 4; ++i)
+	{
+		const unsigned item = (recent + i) & 3u;
+		const AORaySchedule& e = cache[item];
+		if (e.valid && e.level == g_ao_level && e.minweight == g_ao_minweight &&
+		    e.normal[0] == normal[0] && e.normal[1] == normal[1] && e.normal[2] == normal[2])
+		{
+			recent = item;
+			return e;
+		}
+	}
+	recent = next++ & 3u;
+	AORaySchedule& e = cache[recent];
+	e.valid = true;
+	e.level = g_ao_level;
+	e.minweight = g_ao_minweight;
+	VectorCopy(normal, e.normal);
+	VectorClear(e.dirmin);
+	VectorClear(e.dirmax);
+	for (unsigned i = 0; i < 8; ++i)
+	{
+		VectorClear(e.octant_min[i]);
+		VectorClear(e.octant_max[i]);
+	}
+	e.rays.clear();
+	e.total = 0;
+	for (int i = 0; i < g_numskynormals[g_ao_level]; ++i)
+	{
+		const vec_t dot = DotProduct(normal, dirs[i]);
+		if (dot <= NORMAL_EPSILON)
+			continue;
+		const vec_t weight = dot * weights[i];
+		e.total += weight;
+		const unsigned octant = (dirs[i][0] < 0 ? 1u : 0u) |
+			(dirs[i][1] < 0 ? 2u : 0u) | (dirs[i][2] < 0 ? 4u : 0u);
+		e.rays.push_back({static_cast<unsigned>(i), octant, weight});
+	}
+	const vec_t cutoff = g_ao_minweight * e.total / qmax(static_cast<int>(e.rays.size()), 1);
+	size_t kept = 0;
+	for (const AORay& ray : e.rays)
+	{
+		if (ray.weight < cutoff)
+			continue;
+		for (int k = 0; k < 3; ++k)
+		{
+			const vec_t d = dirs[ray.direction][k];
+			e.dirmin[k] = qmin(e.dirmin[k], d);
+			e.dirmax[k] = qmax(e.dirmax[k], d);
+			e.octant_min[ray.octant][k] = qmin(e.octant_min[ray.octant][k], d);
+			e.octant_max[ray.octant][k] = qmax(e.octant_max[ray.octant][k], d);
+		}
+		e.rays[kept++] = ray;
+	}
+	e.rays.resize(kept);
+	return e;
+}
+
 static vec_t AmbientOcclusionAlpha (const vec3_t spot, const vec3_t pointnormal)
 {
 	// Exact BSP sphere classification + opaque/studio AABB check:
@@ -4886,10 +4976,81 @@ static vec_t AmbientOcclusionAlpha (const vec3_t spot, const vec3_t pointnormal)
 	// - Otherwise start every world AO ray from ao_root (lowest enclosing tnode)
 	//   instead of world root 0.
 	const bool check_opaque = StudioSphereNearAny (spot, g_ao_scale);
-	const int ao_root = FindTnodeForSphere (spot, g_ao_scale);
+	int ao_root = FindTnodeForSphere (spot, g_ao_scale);
 	if (ao_root < 0 && ao_root != CONTENTS_SOLID && !check_opaque)
 	{
 		return 0.0;
+	}
+
+	// Diagnostic switch for exact same-binary comparisons. The legacy path
+	// also handles exceptional normals without caching them.
+	static const bool schedule_enabled = [] {
+		const char* v = getenv("SDHLT_CPU_AO_BATCH");
+		return !(v && !strcmp(v, "0"));
+	}();
+	if (schedule_enabled && std::isfinite(pointnormal[0]) && std::isfinite(pointnormal[1])
+	    && std::isfinite(pointnormal[2]) && std::isfinite(g_ao_scale) && g_ao_scale >= 0)
+	{
+		const AORaySchedule& batch = GetAORaySchedule(pointnormal);
+		if (batch.total <= 0 || batch.rays.empty())
+			return 0.0;
+		vec3_t mins, maxs;
+		VectorMA(spot, g_ao_scale, batch.dirmin, mins);
+		VectorMA(spot, g_ao_scale, batch.dirmax, maxs);
+		ao_root = RefineTnodeForAxialBounds(ao_root, mins, maxs);
+		if (ao_root < 0 && ao_root != CONTENTS_SOLID && !check_opaque)
+			return 0.0;
+
+		const vec3_t* dirs = g_skynormals[g_ao_level];
+		const vec_t saturlimit = batch.total * (1.0 - AO_SATURATION_EPSILON);
+		vec_t occluded = 0;
+		// First descend together, then refine once per spatial octant.
+		// Iterate in the original ray order so weights and the saturation
+		// check keep the same arithmetic, even when one octant is all clear.
+		const bool use_octants = ao_root >= 0 && batch.rays.size() >= 64;
+		int roots[8] = {};
+		unsigned resolved = 0;
+		for (const AORay& ray : batch.rays)
+		{
+			int node = ao_root;
+			if (use_octants)
+			{
+				const unsigned bit = 1u << ray.octant;
+				if (!(resolved & bit))
+				{
+					VectorMA(spot, g_ao_scale, batch.octant_min[ray.octant], mins);
+					VectorMA(spot, g_ao_scale, batch.octant_max[ray.octant], maxs);
+					roots[ray.octant] = RefineTnodeForAxialBounds(ao_root, mins, maxs);
+					resolved |= bit;
+				}
+				node = roots[ray.octant];
+			}
+			if (node < 0 && node != CONTENTS_SOLID && !check_opaque)
+				continue;
+			vec3_t dest;
+			VectorMA(spot, g_ao_scale, dirs[ray.direction], dest);
+			bool hit = (node < 0) ? (node == CONTENTS_SOLID)
+				: (TestLineFromNode(node, spot, dest) == CONTENTS_SOLID);
+			if (!hit && check_opaque)
+			{
+				vec3_t transparency;
+				int opaquestyle;
+				hit = TestSegmentAgainstOpaqueList(spot, dest, transparency, opaquestyle);
+			}
+			if (hit)
+			{
+				occluded += ray.weight;
+				if (occluded >= saturlimit)
+				{
+					occluded = batch.total;
+					break;
+				}
+			}
+		}
+		vec_t occlusion = occluded / batch.total;
+		if (g_ao_gain != 1.0)
+			occlusion = pow(occlusion, g_ao_gain);
+		return occlusion * g_ao_opacity;
 	}
 
 	const vec3_t *aonormals = g_skynormals[g_ao_level];

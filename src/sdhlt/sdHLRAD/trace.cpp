@@ -521,6 +521,28 @@ int             FindTnodeForSphere(const vec3_t center, vec_t radius)
     return node;
 }
 
+// Descend only when every endpoint would take the exact same axial branch
+// as TestLine_r. A tilted plane or contact with the split band stops proof.
+int             RefineTnodeForAxialBounds(int node, const vec3_t mins, const vec3_t maxs)
+{
+    while (node >= 0)
+    {
+        const tnode_t* tnode = &tnodes[node];
+        if (tnode->type > plane_z)
+            break;
+        const int axis = tnode->type;
+        const float lo = mins[axis] - tnode->dist;
+        const float hi = maxs[axis] - tnode->dist;
+        if (lo > ON_EPSILON/2)
+            node = tnode->children[0];
+        else if (hi < -ON_EPSILON/2)
+            node = tnode->children[1];
+        else
+            break;
+    }
+    return node;
+}
+
 int             TestLineFromNode(int start_node, const vec3_t start, const vec3_t stop
 						 , vec_t *skyhit
 						 )
