@@ -51,6 +51,11 @@ namespace gpu
             }
             first_ = lesser (ceiling_, extreme ? 32 : (dense || unknown_device ? workgroup_items : 128));
             hint_ = first_;
+            // A partially occupied group still launches a whole group. Keep
+            // dense warmups intact while completed calls are comfortably below
+            // the conservative wall budget, even when above the tuning target.
+            if (dense && ceiling_ >= workgroup_items)
+                dense_floor_ = first_;
         }
 
         void begin_chunk ()
@@ -59,6 +64,7 @@ namespace gpu
             // cost distribution; keep the conservative global ceiling.
             hint_ = lesser (hint_, first_);
             stable_ = 0;
+            prior_near_budget_ = 0.0;
         }
 
         std::size_t next (std::size_t remaining) const { return lesser (remaining, hint_); }
@@ -70,13 +76,45 @@ namespace gpu
             if (!count || !(seconds > 1e-6) || !std::isfinite (seconds))
                 return;
 
-            // A measured slow call has finished, so it is now safe to use
-            // its wall time to size *different* pending work. There is no
-            // artificial 256/64-item floor; fewer than one group's worth of
-            // active items may be needed on costly faces.
+            if (dense_floor_)
+            {
+                // Tails do not tell us the cost of a full batch. Use only
+                // completed calls; this includes host and any deep pass, not
+                // just one GPU dispatch and not an estimate of the OS timeout.
+                if (count != hint_)
+                    return;
+
+                constexpr double near_budget = 1.10;
+                if (count == dense_floor_ && seconds > near_budget)
+                {
+                    if (prior_near_budget_ > 0.0)
+                    {
+                        const double observed = seconds < prior_near_budget_ ? seconds : prior_near_budget_;
+                        // Try half a group only after repeated slow calls. Go
+                        // smaller only if the last step substantially reduced
+                        // the wall cost; never whittle down to one active lane.
+                        if (dense_floor_ > 16 &&
+                            (before_subgroup_ == 0.0 || observed <= 0.75 * before_subgroup_))
+                        {
+                            before_subgroup_ = observed;
+                            dense_floor_ /= 2;
+                            ceiling_ = hint_ = dense_floor_;
+                            stable_ = 0;
+                            prior_near_budget_ = 0.0;
+                            return;
+                        }
+                    }
+                    prior_near_budget_ = seconds;
+                }
+                else
+                    prior_near_budget_ = 0.0;
+            }
+
+            // Size different pending work; no retry on failure.
             if (seconds > target_)
             {
-                const std::size_t smaller = bounded (static_cast<double> (count) * target_ / seconds);
+                std::size_t smaller = bounded (static_cast<double> (count) * target_ / seconds);
+                if (smaller < dense_floor_) smaller = dense_floor_;
                 if (seconds > 2 * target_)
                     ceiling_ = lesser (ceiling_, smaller);
                 hint_ = lesser (hint_, lesser (ceiling_, smaller));
@@ -107,7 +145,10 @@ namespace gpu
         std::size_t first_ = 1;
         std::size_t hint_ = 1;
         std::size_t ceiling_ = 1;
+        std::size_t dense_floor_ = 0;
         unsigned stable_ = 0;
+        double prior_near_budget_ = 0.0;
+        double before_subgroup_ = 0.0;
         double target_ = 0.25;
         double growth_ = 1.50;
     };

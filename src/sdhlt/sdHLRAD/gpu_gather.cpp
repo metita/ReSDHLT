@@ -761,7 +761,7 @@ namespace
     struct gather_dispatch_stats
     {
         size_t completed_items = 0;
-        size_t next_progress = 2048;
+        size_t next_progress = 1;
         size_t dispatches = 0;
         double spent = 0.0;
         double slowest = 0.0;
@@ -788,6 +788,9 @@ namespace
             }
             std::vector< rad::gpu::gather_result_gpu > chunk_results;
             std::vector< rad::gpu::near_pair > chunk_near;
+            if (g_profile && stats.dispatches == 0)
+                Log ("  Vulkan direct stage: first gather_batch start (%zu items, %zu pending)\n",
+                     count, total - base);
             const std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now ();
             const bool ok = rad::gpu::gather_batch (partial ? compact.data () : &c.items[base], count, chunk_results, chunk_near);
             const double elapsed = std::chrono::duration< double > (std::chrono::steady_clock::now () - started).count ();
@@ -1370,7 +1373,9 @@ bool GpuBuildFacelights ()
         GpuGatherFinish ();
         return true;
     }
+    if (g_profile) Log ("  Vulkan direct stage: position maps start\n");
     RadEnsurePositionMaps ();
+    if (g_profile) Log ("  Vulkan direct stage: position maps complete\n");
     AoCache ao_cache;
     if (g_data->cached.empty ()) ao_cache.begin (ao_gpu_active, g_data->ao_models);
     const size_t statesize = RadGpuFaceStateSize ();
@@ -1417,7 +1422,11 @@ bool GpuBuildFacelights ()
         g_active_chunk = c.get ();
         g_gpu_phase = 1;
         double t0 = I_FloatTime ();
+        if (g_profile && c->base == 0)
+            Log ("  Vulkan direct stage: first face sample collection start (%d faces)\n", c->count);
         RunThreadsOnIndividual (c->count, false, ChunkCollect);
+        if (g_profile && c->base == 0)
+            Log ("  Vulkan direct stage: first face sample collection complete\n");
         t_collect += I_FloatTime () - t0;
 
         for (int i = 0; i < c->count; i++)
@@ -1477,7 +1486,14 @@ bool GpuBuildFacelights ()
             memcpy (&pvs_words[r * stride_words], &c.pvs_rows[r][0], g_data->rowbytes);
         }
         const size_t cap = qmin (c.items.size (), GATHER_CHUNK_ITEMS);
-        if (!rad::gpu::gather_begin (scene, pvs_words, stride_words, (uint32_t)cap, true))
+        const bool trace_begin = g_profile && dispatch_stats.dispatches == 0;
+        if (trace_begin)
+            Log ("  Vulkan direct stage: first gather_begin start (%zu work items, %zu buffer cap)\n",
+                 c.items.size (), cap);
+        const bool ready = rad::gpu::gather_begin (scene, pvs_words, stride_words, (uint32_t)cap, true);
+        if (trace_begin)
+            Log ("  Vulkan direct stage: first gather_begin complete (ok=%d)\n", ready ? 1 : 0);
+        if (!ready)
         {
             Warning ("-gpu: %s; using the CPU path", rad::gpu::last_error ().c_str ());
             return false;
@@ -1518,7 +1534,11 @@ bool GpuBuildFacelights ()
             g_active_chunk = cur.get ();
             g_gpu_phase = 1;
             double t0 = I_FloatTime ();
+            if (g_profile && cur->base == 0)
+                Log ("  Vulkan direct stage: first adaptive sample collection start (%d faces)\n", cur->count);
             RunThreadsOnIndividual (cur->count, false, ChunkCollectAdaptive);
+            if (g_profile && cur->base == 0)
+                Log ("  Vulkan direct stage: first adaptive sample collection complete\n");
             t_collect += I_FloatTime () - t0;
 
             for (int i = 0; i < cur->count; i++)

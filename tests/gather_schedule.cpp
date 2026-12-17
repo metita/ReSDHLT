@@ -121,11 +121,36 @@ int main ()
         nvidia.completed (64, std::numeric_limits<double>::infinity ());
         nvidia.completed (64, 0);
         check (nvidia.next (1000) == 64, "invalid timing changed the schedule");
-        nvidia.completed (64, 0.7);
-        const auto below_group = nvidia.next (1000);
-        check (below_group && below_group < 64, "hot batch did not shrink below a group");
+        // Measured local Tides sequence: one group at 0.866 s vs
+        // one active lane at 0.452/0.402 s. Do not starve the next batch.
+        nvidia.completed (64, 0.866);
+        nvidia.completed (1, 0.452);
+        nvidia.completed (1, 0.402);
+        check (nvidia.next (1000) == 64 && nvidia.ceiling () == 64, "Tides lost a completed group");
+        nvidia.completed (64, 1.16);
+        check (nvidia.next (1000) == 64, "single slow group shrank");
+        nvidia.completed (64, 0.95);
+        nvidia.completed (64, 1.19);
+        check (nvidia.next (1000) == 64, "nonconsecutive slow groups shrank");
         nvidia.begin_chunk ();
-        check (nvidia.next (1000) <= below_group && nvidia.ceiling () == below_group, "slow cap must persist");
+        nvidia.completed (64, 1.22);
+        check (nvidia.next (1000) == 64, "previous chunk counted towards slow runs");
+        nvidia.completed (64, 1.20);
+        check (nvidia.next (1000) == 32 && nvidia.ceiling () == 32, "repeated near-budget group did not shrink");
+        for (int i = 0; i != 10; ++i) nvidia.completed (32, 1.17);
+        nvidia.begin_chunk ();
+        check (nvidia.next (1000) == 32 && nvidia.ceiling () == 32, "fixed-cost subgroup shrank again");
+        DirectGatherSchedule scales (65536, 13931, 3, "any adapter");
+        scales.completed (64, 1.90);
+        scales.completed (64, 1.80);
+        scales.completed (32, 1.32);
+        scales.completed (32, 1.30);
+        check (scales.next (1000) == 16, "meaningful subgroup reduction not retained");
+        scales.completed (16, 1.30);
+        scales.completed (16, 1.30);
+        check (scales.next (1000) == 16, "dense policy starved the workgroup");
+        light.completed (128, 0.5);
+        check (light.next (1000) == 64 && light.ceiling () == 65536, "non-dense policy changed");
         tiny.completed (1, 4.0);
         check (tiny.next (99) == 1 && tiny.ceiling () == 1, "cannot shrink below one work item");
 
