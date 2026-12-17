@@ -57,3 +57,16 @@ The release workflow must exercise both packaged Windows variants.
 - Original Tides on GTX 1060, bounded same-work samples: optional width
   16 used 17.5–20.5% less time than width 64 in reversed test orders.
   A complete original-map run and RX 580 performance are not verified.
+
+The standalone deep-gather regression forces a 49-node stack overflow,
+exercises a partially filled workgroup, and confirms exact radiance,
+near-light remapping and reuse of the compiled deep pipeline:
+
+```sh
+gpu=src/sdhlt/sdHLRAD/gpu
+c++ -std=c++17 -O2 -I "$gpu" tests/vulkan_deep_gather.cpp "$gpu/gpu.cpp" -ldl -o /tmp/rad-deep
+for width in 16 32 64; do SDHLT_GPU_GATHER_WG=$width /tmp/rad-deep || exit; done
+```
+
+To run the Windows package builds before publishing, dispatch the release
+workflow from the candidate branch. Only version-tag runs may publish.

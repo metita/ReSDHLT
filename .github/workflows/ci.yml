@@ -95,3 +95,13 @@ jobs:
         python3 tests/lightmap_output.py --tools-dir tools
         python3 tests/rad_presets.py --tools-dir tools
         python3 tests/incremental_rad.py --tools-dir tools
+
+    - name: Run RAD regressions on Windows
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        python tests/lightmap_output.py --tools-dir tools/Release
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        python tests/rad_presets.py --tools-dir tools/Release
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        python tests/incremental_rad.py --tools-dir tools/Release

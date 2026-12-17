@@ -48,9 +48,9 @@ jobs:
             if ($LASTEXITCODE) { throw "CMake install failed for $variant" }
 
             # Exercise the binaries that will actually go into the archive.
-            python tests/lightmap_output.py --tools-dir "staging/$variant/tools"
+            python tests/lightmap_output.py --tools-dir "staging/$variant"
             if ($LASTEXITCODE) { throw "RAD lightmap regression failed for $variant" }
-            python tests/rad_presets.py --tools-dir "staging/$variant/tools"
+            python tests/rad_presets.py --tools-dir "staging/$variant"
             if ($LASTEXITCODE) { throw "RAD preset regression failed for $variant" }
 
             $symbolDir = "symbols/$variant/tools"
@@ -126,6 +126,7 @@ jobs:
           retention-days: 1
 
   publish:
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: [tools, gui]
     runs-on: windows-latest
 
@@ -173,7 +174,7 @@ jobs:
             New-Item -ItemType Directory -Force -Path "$pkg/docs" | Out-Null
             New-Item -ItemType Directory -Force -Path "$pkg/media" | Out-Null
             Copy-Item "media/workspace.png", "media/banner.png" "$pkg/media/" -Force
-            Copy-Item "docs/FINAL_LIGHTING.md" "$pkg/docs/" -Force
+            Copy-Item "docs/FINAL_LIGHTING.md", "docs/RAD_2_VALIDATION.md" "$pkg/docs/" -Force
             if (Test-Path "gui/LEEME.txt") { Copy-Item "gui/LEEME.txt" $pkg -Force }
 
             [IO.File]::WriteAllText(
