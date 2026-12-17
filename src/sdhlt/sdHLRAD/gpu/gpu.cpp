@@ -151,6 +151,10 @@ namespace rad
 
                 std::string name;
                 std::string error;
+                // Outstanding work may still reference these objects. Leave this
+                // device and its resources to process exit, not Vulkan cleanup.
+                bool quarantined = false;
+                std::string quarantine_error;
                 int adapter_override = -1;
                 bool initialized = false;
                 bool ok = false;
@@ -162,6 +166,53 @@ namespace rad
             // Finite fence wait (15 s) so a wedged/TDR GPU driver (e.g. AMD Polaris)
             // never hangs sdHLRAD indefinitely and instead falls back to CPU cleanly.
             constexpr uint64_t GPU_FENCE_TIMEOUT_NS = 15ull * 1000000000ull;
+
+            enum class vk_call { recording, submit, fence };
+
+            // Caller holds g_mutex. Only QueueSubmit OOM explicitly guarantees
+            // that no submitted resource / fence state was changed by failure.
+            bool check_vk_locked(const char *scope, const char *call, VkResult result,
+                                 vk_call kind = vk_call::recording)
+            {
+                if (result == VK_SUCCESS)
+                    return true;
+                const char *name = "unrecognized VkResult";
+                switch (result)
+                {
+                case VK_NOT_READY: name = "VK_NOT_READY"; break;
+                case VK_TIMEOUT: name = "VK_TIMEOUT"; break;
+                case VK_ERROR_OUT_OF_HOST_MEMORY: name = "VK_ERROR_OUT_OF_HOST_MEMORY"; break;
+                case VK_ERROR_OUT_OF_DEVICE_MEMORY: name = "VK_ERROR_OUT_OF_DEVICE_MEMORY"; break;
+                case VK_ERROR_INITIALIZATION_FAILED: name = "VK_ERROR_INITIALIZATION_FAILED"; break;
+                case VK_ERROR_DEVICE_LOST: name = "VK_ERROR_DEVICE_LOST"; break;
+                default: break;
+                }
+                g.error = std::string(scope) + ": " + call + " returned " +
+                    name + " (" + std::to_string(static_cast<int>(result)) + ")";
+                const bool submit_oom = result == VK_ERROR_OUT_OF_HOST_MEMORY ||
+                                        result == VK_ERROR_OUT_OF_DEVICE_MEMORY;
+                if (result == VK_ERROR_DEVICE_LOST || kind == vk_call::fence ||
+                    (kind == vk_call::submit && !submit_oom))
+                {
+                    g.quarantined = true;
+                    g.ok = false;
+                    g.quarantine_error = g.error + "; Vulkan disabled for this RAD process";
+                }
+                return false;
+            }
+
+            bool queue_submit_locked(const char *scope, const VkSubmitInfo &submit, VkFence fence)
+            {
+                return !g.quarantined && check_vk_locked(scope, "vkQueueSubmit",
+                    g.fn.QueueSubmit(g.queue, 1, &submit, fence), vk_call::submit);
+            }
+
+            bool wait_fences_locked(const char *scope, uint32_t count, const VkFence *fences)
+            {
+                return !g.quarantined && check_vk_locked(scope, "vkWaitForFences",
+                    g.fn.WaitForFences(g.device, count, fences, VK_TRUE, GPU_FENCE_TIMEOUT_NS),
+                    vk_call::fence);
+            }
 
             bool env_flag(const char *name)
             {
@@ -470,6 +521,8 @@ namespace rad
 
             bool ensure_device_locked()
             {
+                if (g.quarantined)
+                    return false;
                 if (!g.initialized)
                 {
                     g.initialized = true;
@@ -503,6 +556,8 @@ namespace rad
 
                 void destroy()
                 {
+                    if (g.quarantined)
+                        return;
                     if (buffer)
                         g.fn.DestroyBuffer(g.device, buffer, nullptr);
                     if (memory)
@@ -531,6 +586,8 @@ namespace rad
             bool create_buffer(gpu_buffer &out, VkDeviceSize size, VkBufferUsageFlags usage,
                                VkMemoryPropertyFlags properties, bool map)
             {
+                if (g.quarantined)
+                    return false;
                 VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
                 bci.size = size;
                 bci.usage = usage;
@@ -589,14 +646,14 @@ namespace rad
             bool submit_copy_locked(VkBuffer source, VkBuffer destination, VkDeviceSize size,
                                     const char *what)
             {
-                g.fn.ResetCommandPool(g.device, g.command_pool, 0);
+                if (g.quarantined || !check_vk_locked(what, "vkResetCommandPool",
+                        g.fn.ResetCommandPool(g.device, g.command_pool, 0)))
+                    return false;
                 VkCommandBufferBeginInfo cbbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
                 cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-                if (g.fn.BeginCommandBuffer(g.command_buffer, &cbbi) != VK_SUCCESS)
-                {
-                    g.error = std::string(what) + ": vkBeginCommandBuffer failed";
+                if (!check_vk_locked(what, "vkBeginCommandBuffer",
+                        g.fn.BeginCommandBuffer(g.command_buffer, &cbbi)))
                     return false;
-                }
                 VkBufferCopy region = {0, 0, size};
                 g.fn.CmdCopyBuffer(g.command_buffer, source, destination, 1, &region);
                 VkMemoryBarrier to_compute = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -605,26 +662,14 @@ namespace rad
                 g.fn.CmdPipelineBarrier(g.command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
                                         &to_compute, 0, nullptr, 0, nullptr);
-                if (g.fn.EndCommandBuffer(g.command_buffer) != VK_SUCCESS)
-                {
-                    g.error = std::string(what) + ": vkEndCommandBuffer failed";
+                if (!check_vk_locked(what, "vkEndCommandBuffer", g.fn.EndCommandBuffer(g.command_buffer))
+                    || !check_vk_locked(what, "vkResetFences", g.fn.ResetFences(g.device, 1, &g.fence)))
                     return false;
-                }
-                g.fn.ResetFences(g.device, 1, &g.fence);
                 VkSubmitInfo submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
                 submit.commandBufferCount = 1;
                 submit.pCommandBuffers = &g.command_buffer;
-                if (g.fn.QueueSubmit(g.queue, 1, &submit, g.fence) != VK_SUCCESS)
-                {
-                    g.error = std::string(what) + ": vkQueueSubmit failed";
-                    return false;
-                }
-                if (g.fn.WaitForFences(g.device, 1, &g.fence, VK_TRUE, GPU_FENCE_TIMEOUT_NS) != VK_SUCCESS)
-                {
-                    g.error = std::string(what) + ": vkWaitForFences failed (device lost?)";
-                    return false;
-                }
-                return true;
+                return queue_submit_locked(what, submit, g.fence) &&
+                       wait_fences_locked(what, 1, &g.fence);
             }
 
             bool upload_device_buffer_locked(gpu_buffer &destination, const void *data,
@@ -906,7 +951,7 @@ namespace rad
         std::string last_error()
         {
             std::lock_guard<std::mutex> lock(g_mutex);
-            return g.error;
+            return g.quarantined ? g.quarantine_error : g.error;
         }
 
         bool trace_batch(const std::vector<tnode_gpu> &tnodes,
@@ -915,6 +960,8 @@ namespace rad
         {
             std::lock_guard<std::mutex> lock(g_mutex);
             results.clear();
+            if (g.quarantined)
+                return false;
             if (!ensure_device_locked() || !ensure_trace_pipeline_locked())
                 return false;
             if (tnodes.empty() || segments.empty())
@@ -953,7 +1000,12 @@ namespace rad
             std::memcpy(tnode_buf.mapped, tnodes.data(), tnodes.size() * sizeof(tnode_gpu));
             std::memcpy(segment_buf.mapped, segments.data(), segments.size() * sizeof(trace_segment));
 
-            g.fn.ResetDescriptorPool(g.device, g.descriptor_pool, 0);
+            if (!check_vk_locked("trace_batch", "vkResetDescriptorPool",
+                    g.fn.ResetDescriptorPool(g.device, g.descriptor_pool, 0)))
+            {
+                destroy_all();
+                return false;
+            }
             VkDescriptorSetAllocateInfo dsai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
             dsai.descriptorPool = g.descriptor_pool;
             dsai.descriptorSetCount = 1;
@@ -983,10 +1035,20 @@ namespace rad
             }
             g.fn.UpdateDescriptorSets(g.device, 3, writes, 0, nullptr);
 
-            g.fn.ResetCommandPool(g.device, g.command_pool, 0);
+            if (!check_vk_locked("trace_batch", "vkResetCommandPool",
+                    g.fn.ResetCommandPool(g.device, g.command_pool, 0)))
+            {
+                destroy_all();
+                return false;
+            }
             VkCommandBufferBeginInfo cbbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
             cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-            g.fn.BeginCommandBuffer(g.command_buffer, &cbbi);
+            if (!check_vk_locked("trace_batch", "vkBeginCommandBuffer",
+                    g.fn.BeginCommandBuffer(g.command_buffer, &cbbi)))
+            {
+                destroy_all();
+                return false;
+            }
             g.fn.CmdBindPipeline(g.command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, g.trace_pipeline);
             g.fn.CmdBindDescriptorSets(g.command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
                                        g.trace_pipeline_layout, 0, 1, &set, 0, nullptr);
@@ -1007,22 +1069,25 @@ namespace rad
             to_host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
             g.fn.CmdPipelineBarrier(g.command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                     VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &to_host, 0, nullptr, 0, nullptr);
-            g.fn.EndCommandBuffer(g.command_buffer);
-
-            g.fn.ResetFences(g.device, 1, &g.fence);
-            VkSubmitInfo submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
-            submit.commandBufferCount = 1;
-            submit.pCommandBuffers = &g.command_buffer;
-            if (g.fn.QueueSubmit(g.queue, 1, &submit, g.fence) != VK_SUCCESS)
+            if (!check_vk_locked("trace_batch", "vkEndCommandBuffer",
+                    g.fn.EndCommandBuffer(g.command_buffer)))
             {
-                g.error = "trace_batch: vkQueueSubmit failed";
                 destroy_all();
                 return false;
             }
-            VkResult wait = g.fn.WaitForFences(g.device, 1, &g.fence, VK_TRUE, GPU_FENCE_TIMEOUT_NS);
-            if (wait != VK_SUCCESS)
+
+            if (!check_vk_locked("trace_batch", "vkResetFences",
+                    g.fn.ResetFences(g.device, 1, &g.fence)))
             {
-                g.error = "trace_batch: vkWaitForFences failed (device lost?)";
+                destroy_all();
+                return false;
+            }
+            VkSubmitInfo submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            submit.commandBufferCount = 1;
+            submit.pCommandBuffers = &g.command_buffer;
+            if (!queue_submit_locked("trace_batch", submit, g.fence) ||
+                !wait_fences_locked("trace_batch", 1, &g.fence))
+            {
                 destroy_all();
                 return false;
             }
@@ -1048,6 +1113,8 @@ namespace rad
 
             void trace_end_locked()
             {
+                if (g.quarantined)
+                    return;
                 tsess.tnode_buf.destroy();
                 tsess.segment_buf.destroy();
                 tsess.result_buf.destroy();
@@ -1066,6 +1133,8 @@ namespace rad
         bool trace_begin(const std::vector<tnode_gpu> &tnodes, uint32_t max_segments)
         {
             std::lock_guard<std::mutex> lock(g_mutex);
+            if (g.quarantined)
+                return false;
             trace_end_locked();
             if (!ensure_device_locked() || !ensure_trace_pipeline_locked())
                 return false;
@@ -1142,6 +1211,8 @@ namespace rad
         {
             std::lock_guard<std::mutex> lock(g_mutex);
             results.clear();
+            if (g.quarantined)
+                return false;
             if (!tsess.active || count == 0 || count > tsess.max_segments)
             {
                 g.error = "trace_run: invalid session or count";
@@ -1150,10 +1221,14 @@ namespace rad
             const VkDeviceSize res_size = (VkDeviceSize)count * sizeof(trace_result);
             std::memcpy(tsess.segment_buf.mapped, segments, count * sizeof(trace_segment));
 
-            g.fn.ResetCommandPool(g.device, g.command_pool, 0);
+            if (!check_vk_locked("trace_run", "vkResetCommandPool",
+                    g.fn.ResetCommandPool(g.device, g.command_pool, 0)))
+                return false;
             VkCommandBufferBeginInfo cbbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
             cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-            g.fn.BeginCommandBuffer(g.command_buffer, &cbbi);
+            if (!check_vk_locked("trace_run", "vkBeginCommandBuffer",
+                    g.fn.BeginCommandBuffer(g.command_buffer, &cbbi)))
+                return false;
             g.fn.CmdBindPipeline(g.command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, g.trace_pipeline);
             g.fn.CmdBindDescriptorSets(g.command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
                                        g.trace_pipeline_layout, 0, 1, &tsess.set, 0, nullptr);
@@ -1174,18 +1249,19 @@ namespace rad
             to_host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
             g.fn.CmdPipelineBarrier(g.command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                     VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &to_host, 0, nullptr, 0, nullptr);
-            g.fn.EndCommandBuffer(g.command_buffer);
+            if (!check_vk_locked("trace_run", "vkEndCommandBuffer",
+                    g.fn.EndCommandBuffer(g.command_buffer)))
+                return false;
 
-            g.fn.ResetFences(g.device, 1, &g.fence);
+            if (!check_vk_locked("trace_run", "vkResetFences",
+                    g.fn.ResetFences(g.device, 1, &g.fence)))
+                return false;
             VkSubmitInfo submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
             submit.commandBufferCount = 1;
             submit.pCommandBuffers = &g.command_buffer;
-            if (g.fn.QueueSubmit(g.queue, 1, &submit, g.fence) != VK_SUCCESS
-                || g.fn.WaitForFences(g.device, 1, &g.fence, VK_TRUE, GPU_FENCE_TIMEOUT_NS) != VK_SUCCESS)
-            {
-                g.error = "trace_run: submit or wait failed";
+            if (!queue_submit_locked("trace_run", submit, g.fence) ||
+                !wait_fences_locked("trace_run", 1, &g.fence))
                 return false;
-            }
             results.resize(count);
             std::memcpy(results.data(), tsess.readback_buf.mapped, (size_t)res_size);
             return true;
@@ -1272,6 +1348,8 @@ namespace rad
 
             void gather_end_locked()
             {
+                if (g.quarantined)
+                    return;
                 // Partial uploads also own buffers, even before pool allocation.
                 for (gpu_buffer &b : gsess.scene_bufs)
                     b.destroy();
@@ -1286,12 +1364,27 @@ namespace rad
 
             void formfactor_end_locked()
             {
-                if (!ffsess.active && !ffsess.pool)
+                if (g.quarantined)
                     return;
+                // Both slots can still reference the shared scene. Prove all
+                // submitted slots finished before releasing either slot.
+                VkFence pending[2];
+                uint32_t count = 0;
+                for (const formfactor_session::slot &slot : ffsess.slots)
+                    if (slot.submitted)
+                        pending[count++] = slot.fence;
+                if (count)
+                {
+                    const std::string previous = g.error;
+                    if (!wait_fences_locked("formfactor_end", count, pending))
+                    {
+                        if (!previous.empty())
+                            g.quarantine_error = previous + "; cleanup: " + g.quarantine_error;
+                        return;
+                    }
+                }
                 for (formfactor_session::slot &slot : ffsess.slots)
                 {
-                    if (slot.submitted && slot.fence)
-                        g.fn.WaitForFences(g.device, 1, &slot.fence, VK_TRUE, GPU_FENCE_TIMEOUT_NS);
                     slot.pair_buf.destroy();
                     slot.result_buf.destroy();
                     slot.readback_buf.destroy();
@@ -1312,6 +1405,8 @@ namespace rad
                           uint32_t max_chunk_items, bool same_scene)
         {
             std::lock_guard<std::mutex> lock(g_mutex);
+            if (g.quarantined)
+                return false;
             // Only the chunk scheduler opts in, between begin/end on a single
             // immutable scene. gather_batch waits for its fence before returning.
             const bool reuse = same_scene && gsess.active && max_chunk_items <= gsess.max_items;
@@ -1517,28 +1612,6 @@ namespace rad
             return true;
         }
 
-        // Keep the exact failing Vulkan call and status. In particular, a
-        // bounded fence timeout is not the same failure as device loss.
-        static bool check_gather_vk(const char *pass, const char *call, VkResult result)
-        {
-            if (result == VK_SUCCESS)
-                return true;
-            const char *name = "unrecognized VkResult";
-            switch (result)
-            {
-            case VK_NOT_READY: name = "VK_NOT_READY"; break;
-            case VK_TIMEOUT: name = "VK_TIMEOUT"; break;
-            case VK_ERROR_OUT_OF_HOST_MEMORY: name = "VK_ERROR_OUT_OF_HOST_MEMORY"; break;
-            case VK_ERROR_OUT_OF_DEVICE_MEMORY: name = "VK_ERROR_OUT_OF_DEVICE_MEMORY"; break;
-            case VK_ERROR_INITIALIZATION_FAILED: name = "VK_ERROR_INITIALIZATION_FAILED"; break;
-            case VK_ERROR_DEVICE_LOST: name = "VK_ERROR_DEVICE_LOST"; break;
-            default: break;
-            }
-            g.error = std::string("gather_batch [") + pass + "]: " + call + " returned " +
-                name + " (" + std::to_string(static_cast<int>(result)) + ")";
-            return false;
-        }
-
         bool gather_batch(const work_item_gpu *items, size_t count,
                           std::vector<gather_result_gpu> &results,
                           std::vector<near_pair> &near_pairs)
@@ -1546,6 +1619,8 @@ namespace rad
             std::lock_guard<std::mutex> lock(g_mutex);
             results.clear();
             near_pairs.clear();
+            if (g.quarantined)
+                return false;
             if (!gsess.active)
             {
                 g.error = "gather_batch: no active gather session";
@@ -1585,12 +1660,12 @@ namespace rad
 
             const VkDeviceSize results_size = (VkDeviceSize)count * sizeof(gather_result_gpu);
 
-            if (!check_gather_vk("primary", "vkResetCommandPool",
+            if (!check_vk_locked("gather_batch [primary]", "vkResetCommandPool",
                                  g.fn.ResetCommandPool(g.device, g.command_pool, 0)))
                 return false;
             VkCommandBufferBeginInfo cbbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
             cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-            if (!check_gather_vk("primary", "vkBeginCommandBuffer",
+            if (!check_vk_locked("gather_batch [primary]", "vkBeginCommandBuffer",
                                  g.fn.BeginCommandBuffer(g.command_buffer, &cbbi)))
                 return false;
             g.fn.CmdBindPipeline(g.command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, gsess.pipeline);
@@ -1614,19 +1689,17 @@ namespace rad
             g.fn.CmdPipelineBarrier(g.command_buffer,
                                     VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                     VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &to_host, 0, nullptr, 0, nullptr);
-            if (!check_gather_vk("primary", "vkEndCommandBuffer",
+            if (!check_vk_locked("gather_batch [primary]", "vkEndCommandBuffer",
                                  g.fn.EndCommandBuffer(g.command_buffer)))
                 return false;
 
             VkSubmitInfo submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
             submit.commandBufferCount = 1;
             submit.pCommandBuffers = &g.command_buffer;
-            if (!check_gather_vk("primary", "vkResetFences",
+            if (!check_vk_locked("gather_batch [primary]", "vkResetFences",
                                  g.fn.ResetFences(g.device, 1, &g.fence))
-                || !check_gather_vk("primary", "vkQueueSubmit",
-                                    g.fn.QueueSubmit(g.queue, 1, &submit, g.fence))
-                || !check_gather_vk("primary", "vkWaitForFences",
-                                    g.fn.WaitForFences(g.device, 1, &g.fence, VK_TRUE, GPU_FENCE_TIMEOUT_NS)))
+                || !queue_submit_locked("gather_batch [primary]", submit, g.fence)
+                || !wait_fences_locked("gather_batch [primary]", 1, &g.fence))
                 return false;
 
             const uint32_t near_count = *(const uint32_t *)gsess.near_buf.mapped;
@@ -1665,9 +1738,9 @@ namespace rad
                     push.num_items = (uint32_t)retry_items.size();
                     const VkDeviceSize retry_res_size = (VkDeviceSize)retry_items.size() * sizeof(gather_result_gpu);
 
-                    if (!check_gather_vk("fallback shader", "vkResetCommandPool",
+                    if (!check_vk_locked("gather_batch [fallback shader]", "vkResetCommandPool",
                                          g.fn.ResetCommandPool(g.device, g.command_pool, 0))
-                        || !check_gather_vk("fallback shader", "vkBeginCommandBuffer",
+                        || !check_vk_locked("gather_batch [fallback shader]", "vkBeginCommandBuffer",
                                             g.fn.BeginCommandBuffer(g.command_buffer, &cbbi)))
                         return false;
                     g.fn.CmdBindPipeline(g.command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, gsess.fallback_pipeline);
@@ -1684,14 +1757,12 @@ namespace rad
                     g.fn.CmdPipelineBarrier(g.command_buffer,
                                             VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                             VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &to_host, 0, nullptr, 0, nullptr);
-                    if (!check_gather_vk("fallback shader", "vkEndCommandBuffer",
+                    if (!check_vk_locked("gather_batch [fallback shader]", "vkEndCommandBuffer",
                                          g.fn.EndCommandBuffer(g.command_buffer))
-                        || !check_gather_vk("fallback shader", "vkResetFences",
+                        || !check_vk_locked("gather_batch [fallback shader]", "vkResetFences",
                                             g.fn.ResetFences(g.device, 1, &g.fence))
-                        || !check_gather_vk("fallback shader", "vkQueueSubmit",
-                                            g.fn.QueueSubmit(g.queue, 1, &submit, g.fence))
-                        || !check_gather_vk("fallback shader", "vkWaitForFences",
-                                            g.fn.WaitForFences(g.device, 1, &g.fence, VK_TRUE, GPU_FENCE_TIMEOUT_NS)))
+                        || !queue_submit_locked("gather_batch [fallback shader]", submit, g.fence)
+                        || !wait_fences_locked("gather_batch [fallback shader]", 1, &g.fence))
                         return false;
                     const gather_result_gpu *rptr = (const gather_result_gpu *)gsess.readback_buf.mapped;
                     for (size_t k = 0; k < retry_idx.size(); k++)
@@ -1746,8 +1817,10 @@ namespace rad
         bool formfactor_begin(const formfactor_scene &scene, uint32_t max_pairs)
         {
             std::lock_guard<std::mutex> lock(g_mutex);
+            if (g.quarantined)
+                return false;
             formfactor_end_locked();
-            if (!ensure_device_locked() || !ensure_ff_pipeline_locked())
+            if (g.quarantined || !ensure_device_locked() || !ensure_ff_pipeline_locked())
                 return false;
             if (scene.patches.empty() || max_pairs == 0)
             {
@@ -1871,6 +1944,8 @@ namespace rad
                                uint32_t slot_index)
         {
             std::lock_guard<std::mutex> lock(g_mutex);
+            if (g.quarantined)
+                return false;
             if (!ffsess.active)
             {
                 g.error = "formfactor_submit: no active form factor session";
@@ -1892,13 +1967,14 @@ namespace rad
             const uint32_t count = (uint32_t)pair_count;
             const VkDeviceSize out_size = (VkDeviceSize)pair_count * sizeof(float);
 
-            if (g.fn.ResetCommandBuffer)
-                g.fn.ResetCommandBuffer(slot.command_buffer, 0);
+            if (g.fn.ResetCommandBuffer && !check_vk_locked("formfactor_submit", "vkResetCommandBuffer",
+                    g.fn.ResetCommandBuffer(slot.command_buffer, 0)))
+                return false;
             VkCommandBufferBeginInfo cbbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
             cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-            if (g.fn.BeginCommandBuffer(slot.command_buffer, &cbbi) != VK_SUCCESS)
+            if (!check_vk_locked("formfactor_submit", "vkBeginCommandBuffer",
+                    g.fn.BeginCommandBuffer(slot.command_buffer, &cbbi)))
             {
-                g.error = "formfactor_submit: vkBeginCommandBuffer failed";
                 return false;
             }
             g.fn.CmdBindPipeline(slot.command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, g.ff_pipeline);
@@ -1921,21 +1997,20 @@ namespace rad
             to_host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
             g.fn.CmdPipelineBarrier(slot.command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                     VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &to_host, 0, nullptr, 0, nullptr);
-            if (g.fn.EndCommandBuffer(slot.command_buffer) != VK_SUCCESS)
+            if (!check_vk_locked("formfactor_submit", "vkEndCommandBuffer",
+                    g.fn.EndCommandBuffer(slot.command_buffer)))
             {
-                g.error = "formfactor_submit: vkEndCommandBuffer failed";
                 return false;
             }
 
-            g.fn.ResetFences(g.device, 1, &slot.fence);
+            if (!check_vk_locked("formfactor_submit", "vkResetFences",
+                    g.fn.ResetFences(g.device, 1, &slot.fence)))
+                return false;
             VkSubmitInfo submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
             submit.commandBufferCount = 1;
             submit.pCommandBuffers = &slot.command_buffer;
-            if (g.fn.QueueSubmit(g.queue, 1, &submit, slot.fence) != VK_SUCCESS)
-            {
-                g.error = "formfactor_submit: vkQueueSubmit failed";
+            if (!queue_submit_locked("formfactor_submit", submit, slot.fence))
                 return false;
-            }
             slot.pair_count = count;
             slot.submitted = true;
             return true;
@@ -1945,6 +2020,8 @@ namespace rad
         {
             std::lock_guard<std::mutex> lock(g_mutex);
             trans.clear();
+            if (g.quarantined)
+                return false;
             if (!ffsess.active || slot_index >= 2)
             {
                 g.error = "formfactor_collect: no active session or bad slot";
@@ -1956,11 +2033,8 @@ namespace rad
                 g.error = "formfactor_collect: slot is not in flight";
                 return false;
             }
-            if (g.fn.WaitForFences(g.device, 1, &slot.fence, VK_TRUE, GPU_FENCE_TIMEOUT_NS) != VK_SUCCESS)
-            {
-                g.error = "formfactor_collect: vkWaitForFences failed (device lost?)";
+            if (!wait_fences_locked("formfactor_collect", 1, &slot.fence))
                 return false;
-            }
             trans.resize(slot.pair_count);
             std::memcpy(trans.data(), slot.readback_buf.mapped,
                         (size_t)slot.pair_count * sizeof(float));
@@ -2003,6 +2077,8 @@ namespace rad
             std::lock_guard<std::mutex> lock(g_mutex);
             completed = 0;
             results.clear();
+            if (g.quarantined)
+                return false;
             if (!iterations || patches.empty() || row_offsets.size() != patches.size() + 1
                 || emitters.size() != factors.size()
                 || patches.size() > UINT32_MAX || emitters.size() > UINT32_MAX)
@@ -2063,7 +2139,12 @@ namespace rad
                 return false;
             }
 
-            g.fn.ResetDescriptorPool(g.device, g.descriptor_pool, 0);
+            if (!check_vk_locked("bounce_batch", "vkResetDescriptorPool",
+                    g.fn.ResetDescriptorPool(g.device, g.descriptor_pool, 0)))
+            {
+                destroy_buffers();
+                return false;
+            }
             VkDescriptorSetAllocateInfo dsai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
             dsai.descriptorPool = g.descriptor_pool;
             dsai.descriptorSetCount = 1;
@@ -2096,12 +2177,14 @@ namespace rad
             // submission per iteration bounds watchdog exposure on older GPUs.
             auto dispatch = [&](uint32_t iteration, bool read_back)
             {
-                g.fn.ResetCommandPool(g.device, g.command_pool, 0);
+                if (!check_vk_locked("bounce_batch", "vkResetCommandPool",
+                        g.fn.ResetCommandPool(g.device, g.command_pool, 0)))
+                    return false;
                 VkCommandBufferBeginInfo cbbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
                 cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-                if (g.fn.BeginCommandBuffer(g.command_buffer, &cbbi) != VK_SUCCESS)
+                if (!check_vk_locked("bounce_batch", "vkBeginCommandBuffer",
+                        g.fn.BeginCommandBuffer(g.command_buffer, &cbbi)))
                 {
-                    g.error = "bounce_batch: vkBeginCommandBuffer failed";
                     return false;
                 }
                 g.fn.CmdBindPipeline(g.command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -2132,22 +2215,21 @@ namespace rad
                                             VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &to_host,
                                             0, nullptr, 0, nullptr);
                 }
-                if (g.fn.EndCommandBuffer(g.command_buffer) != VK_SUCCESS)
+                if (!check_vk_locked("bounce_batch", "vkEndCommandBuffer",
+                        g.fn.EndCommandBuffer(g.command_buffer)))
                 {
-                    g.error = "bounce_batch: vkEndCommandBuffer failed";
                     return false;
                 }
 
-                g.fn.ResetFences(g.device, 1, &g.fence);
+                if (!check_vk_locked("bounce_batch", "vkResetFences",
+                        g.fn.ResetFences(g.device, 1, &g.fence)))
+                    return false;
                 VkSubmitInfo submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
                 submit.commandBufferCount = 1;
                 submit.pCommandBuffers = &g.command_buffer;
-                if (g.fn.QueueSubmit(g.queue, 1, &submit, g.fence) != VK_SUCCESS
-                    || g.fn.WaitForFences(g.device, 1, &g.fence, VK_TRUE, GPU_FENCE_TIMEOUT_NS) != VK_SUCCESS)
-                {
-                    g.error = "bounce_batch: Vulkan dispatch failed (device lost?)";
+                if (!queue_submit_locked("bounce_batch", submit, g.fence) ||
+                    !wait_fences_locked("bounce_batch", 1, &g.fence))
                     return false;
-                }
 
                 return true;
             };
@@ -2211,6 +2293,8 @@ namespace rad
 
             void ao_end_locked()
             {
+                if (g.quarantined)
+                    return;
                 aosess.tnode_buf.destroy();
                 aosess.geometry_buf.destroy();
                 aosess.studio_box_ofs = 0;
@@ -2235,6 +2319,8 @@ namespace rad
                       uint32_t max_samples)
         {
             std::lock_guard<std::mutex> lock(g_mutex);
+            if (g.quarantined)
+                return false;
             ao_end_locked();
             if (!ensure_device_locked() || !ensure_ao_pipeline_locked())
                 return false;
@@ -2365,6 +2451,8 @@ namespace rad
         {
             std::lock_guard<std::mutex> lock(g_mutex);
             alphas.clear();
+            if (g.quarantined)
+                return false;
             if (!aosess.active || count == 0 || count > aosess.max_samples)
             {
                 g.error = "ao_run: invalid session or count";
@@ -2393,10 +2481,14 @@ namespace rad
             const VkDeviceSize out_size = (VkDeviceSize)count * sizeof(float);
             std::memcpy(aosess.sample_buf.mapped, samples, count * sizeof(ao_sample));
 
-            g.fn.ResetCommandPool(g.device, g.command_pool, 0);
+            if (!check_vk_locked("ao_run", "vkResetCommandPool",
+                    g.fn.ResetCommandPool(g.device, g.command_pool, 0)))
+                return false;
             VkCommandBufferBeginInfo cbbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
             cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-            g.fn.BeginCommandBuffer(g.command_buffer, &cbbi);
+            if (!check_vk_locked("ao_run", "vkBeginCommandBuffer",
+                    g.fn.BeginCommandBuffer(g.command_buffer, &cbbi)))
+                return false;
             g.fn.CmdBindPipeline(g.command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, g.ao_pipeline);
             g.fn.CmdBindDescriptorSets(g.command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
                                        g.ao_pipeline_layout, 0, 1, &aosess.set, 0, nullptr);
@@ -2416,18 +2508,19 @@ namespace rad
             to_host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
             g.fn.CmdPipelineBarrier(g.command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                     VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &to_host, 0, nullptr, 0, nullptr);
-            g.fn.EndCommandBuffer(g.command_buffer);
+            if (!check_vk_locked("ao_run", "vkEndCommandBuffer",
+                    g.fn.EndCommandBuffer(g.command_buffer)))
+                return false;
 
-            g.fn.ResetFences(g.device, 1, &g.fence);
+            if (!check_vk_locked("ao_run", "vkResetFences",
+                    g.fn.ResetFences(g.device, 1, &g.fence)))
+                return false;
             VkSubmitInfo submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
             submit.commandBufferCount = 1;
             submit.pCommandBuffers = &g.command_buffer;
-            if (g.fn.QueueSubmit(g.queue, 1, &submit, g.fence) != VK_SUCCESS
-                || g.fn.WaitForFences(g.device, 1, &g.fence, VK_TRUE, GPU_FENCE_TIMEOUT_NS) != VK_SUCCESS)
-            {
-                g.error = "ao_run: submit or wait failed";
+            if (!queue_submit_locked("ao_run", submit, g.fence) ||
+                !wait_fences_locked("ao_run", 1, &g.fence))
                 return false;
-            }
             alphas.resize(count);
             std::memcpy(alphas.data(), aosess.readback_buf.mapped, (size_t)out_size);
             return true;
