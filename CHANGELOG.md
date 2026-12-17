@@ -5,7 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [2.3.0] - 2026-12-17
+## [2.4.0] - 2026-12-17
+
+- Vulkan direct lighting can recover from a slow, successful first submit.
+  Dense-scene limits and failure quarantine are unchanged; no failed work
+  is resubmitted.
+- Batch Vulkan gather table transfers when the staging budget permits, and
+  retain visible-leaf buffers between chunks when their capacity suffices.
+- Includes the CPU RAD optimizations below. Fixes the Windows test invocation
+  that prevented 2.3.0 from being packaged.
+
+## [2.3.0] - 2026-12-17 (source tag only)
 
 - CPU RAD reuses ordered ambient-occlusion ray weights for exactly matching
   normals, and skips only BSP traversal already proven common to each ray
