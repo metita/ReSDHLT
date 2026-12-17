@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0] - 2026-12-17
+
+- CSG indexes brush bounds per collision hull, testing nearby brushes in the
+  original order instead of scanning the whole model for every brush.
+- BSP indexes long T-junction edge lists and stops rescanning edges that did
+  not change after inserting a point.
+- VIS uses exact winding bounds for axial portals, keeps the polygon test for
+  tilted portals, and assembles visibility rows without redundant leaf scans.
+- Windows packages run a CSG, BSP and VIS geometry regression in addition to
+  the RAD preset tests before signing. Project presets and cache formats are
+  unchanged.
+
 ## [2.0.0] - 2026-12-17
 
 - Stream validated incremental face caches through bounded I/O buffers.
