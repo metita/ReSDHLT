@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.7.0] - 2026-12-18
+
+- Major byte-exact CPU RAD speedups across Draft, Recommended, Release, and
+  Cinematic presets (iterative `TestLine_r`, exact sky/sun beam proofs with
+  opaque/studio Minkowski culling, exact valid-tap PCF tile/sub-tile hulls
+  enabled from `-pcf 2`, thin-wall virtual single-leaf-pair AO with contiguous
+  SoA rays, lazy diffuse sky tables, SBO `Winding`, and right-sized setup buffers).
+- Harden Vulkan direct gather and AO against `VK_ERROR_DEVICE_LOST` on AMD
+  Polaris (e.g. RX 570) and older drivers: account for diffuse sky dome rays
+  and studio/opaque BVH models in `DirectGatherSchedule`, validate
+  `maxStorageBufferRange` and workgroup limits in `gather_begin`/`ao_begin`,
+  defensively ensure sky parent tables, and sanitize alpha texture dimensions
+  and UVs in `ExportStudioBVH`.
+
 ## [2.6.0] - 2026-12-17
 
 - Reuse exact BSP geometry, portal and extent files, and VIS lump/leaf offsets
