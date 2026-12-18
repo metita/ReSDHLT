@@ -3,6 +3,9 @@
 #include "raybench.h"
 #include "gpu_gather.h"
 #include <cmath>
+#include <climits>
+#include <cstddef>
+#include <cstdint>
 #include <vector>
 #include <algorithm>
 #include <cstdio>
@@ -275,7 +278,8 @@ void            PairEdges()
     dface_t*        f;
     edgeshare_t*    e;
 
-    memset(&g_edgeshare, 0, sizeof(g_edgeshare));
+    const size_t n_edges = qmin((size_t)g_numedges + 1, (size_t)MAX_MAP_EDGES);
+    memset(&g_edgeshare, 0, n_edges * sizeof(edgeshare_t));
 
     f = g_dfaces;
     for (i = 0; i < g_numfaces; i++, f++)
@@ -513,7 +517,7 @@ void            PairEdges()
 			}
 		}
 	}
-	memset(s_face_has_smooth, 0, sizeof(s_face_has_smooth));
+	memset(s_face_has_smooth, 0, (size_t)g_numfaces * sizeof(s_face_has_smooth[0]));
 	for (int fidx = 0; fidx < g_numfaces; fidx++)
 	{
 		const dface_t *df = &g_dfaces[fidx];
@@ -1013,18 +1017,27 @@ void ChopFrag (samplefrag_t *frag)
 		frag->mywinding->Clip (frag->myrect.planes[x], false);
 	}
 
-	frag->winding = new Winding (frag->mywinding->m_NumPoints);
-	for (int x = 0; x < frag->mywinding->m_NumPoints; x++)
+	if (frag->parentfrag == NULL)
 	{
-		ApplyMatrix (frag->mycoordtocoord, frag->mywinding->m_Points[x], frag->winding->m_Points[x]);
+		frag->winding = new Winding (*frag->mywinding);
+		frag->winding->RemoveColinearPoints ();
+		frag->windingplane = frag->mywindingplane;
 	}
-	frag->winding->RemoveColinearPoints ();
-	VectorCopy (frag->mywindingplane.normal, frag->windingplane.normal);
-	if (CalcMatrixSign (frag->mycoordtocoord) < 0.0)
+	else
 	{
-		frag->windingplane.normal[2] *= -1;
+		frag->winding = new Winding (frag->mywinding->m_NumPoints);
+		for (int x = 0; x < frag->mywinding->m_NumPoints; x++)
+		{
+			ApplyMatrix (frag->mycoordtocoord, frag->mywinding->m_Points[x], frag->winding->m_Points[x]);
+		}
+		frag->winding->RemoveColinearPoints ();
+		VectorCopy (frag->mywindingplane.normal, frag->windingplane.normal);
+		if (CalcMatrixSign (frag->mycoordtocoord) < 0.0)
+		{
+			frag->windingplane.normal[2] *= -1;
+		}
+		frag->windingplane.dist = 0.0;
 	}
-	frag->windingplane.dist = 0.0;
 
 	// find the edges where the fragment can grow in the future
 	frag->numedges = 0;
@@ -1072,12 +1085,22 @@ void ChopFrag (samplefrag_t *frag)
 		de = &g_dedges[e->edgenum];
 		dv1 = &g_dvertexes[de->v[e->edgeside]];
 		dv2 = &g_dvertexes[de->v[1-e->edgeside]];
-		ApplyMatrix (worldtotex, dv1->point, tmp);
-		ApplyMatrix (frag->mycoordtocoord, tmp, e->point1);
-		e->point1[2] = 0.0;
-		ApplyMatrix (worldtotex, dv2->point, tmp);
-		ApplyMatrix (frag->mycoordtocoord, tmp, e->point2);
-		e->point2[2] = 0.0;
+		if (frag->parentfrag == NULL)
+		{
+			ApplyMatrix (worldtotex, dv1->point, e->point1);
+			e->point1[2] = 0.0;
+			ApplyMatrix (worldtotex, dv2->point, e->point2);
+			e->point2[2] = 0.0;
+		}
+		else
+		{
+			ApplyMatrix (worldtotex, dv1->point, tmp);
+			ApplyMatrix (frag->mycoordtocoord, tmp, e->point1);
+			e->point1[2] = 0.0;
+			ApplyMatrix (worldtotex, dv2->point, tmp);
+			ApplyMatrix (frag->mycoordtocoord, tmp, e->point2);
+			e->point2[2] = 0.0;
+		}
 		VectorSubtract (e->point2, e->point1, e->direction);
 		edgelen = VectorNormalize (e->direction);
 		if (edgelen <= ON_EPSILON)
@@ -1258,11 +1281,12 @@ static samplefrag_t *GrowSingleFrag (const samplefraginfo_t *info, samplefrag_t 
 	return frag;
 }
 
-static bool FindBestEdge (samplefraginfo_t *info, samplefrag_t *&bestfrag, samplefragedge_t *&bestedge)
+static bool FindBestEdge (samplefraginfo_t *info, samplefrag_t *&bestfrag, samplefragedge_t *&bestedge, int *untried_count = NULL)
 {
 	samplefrag_t *f;
 	samplefragedge_t *e;
 	bool found;
+	int untried = 0;
 
 	found = false;
 
@@ -1274,6 +1298,7 @@ static bool FindBestEdge (samplefraginfo_t *info, samplefrag_t *&bestfrag, sampl
 			{
 				continue;
 			}
+			untried++;
 
 			bool better;
 
@@ -1311,12 +1336,17 @@ static bool FindBestEdge (samplefraginfo_t *info, samplefrag_t *&bestfrag, sampl
 		}
 	}
 
+	if (untried_count)
+	{
+		*untried_count = untried;
+	}
 	return found;
 }
 
 static samplefraginfo_t *CreateSampleFrag (int facenum, vec_t s, vec_t t, 
 	const vec_t square[2][2],
-	int maxsize)
+	int maxsize,
+	bool *origin_independent = NULL)
 {
 	samplefraginfo_t *info;
 	const vec3_t v_s = {1, 0, 0};
@@ -1375,15 +1405,21 @@ static samplefraginfo_t *CreateSampleFrag (int facenum, vec_t s, vec_t t,
 		}
 	}
 
+	bool deterministic = true;
 	while (info->size < info->maxsize)
 	{
 		samplefrag_t *bestfrag;
 		samplefragedge_t *bestedge;
 		samplefrag_t *newfrag;
+		int untried = 0;
 
-		if (!FindBestEdge (info, bestfrag, bestedge))
+		if (!FindBestEdge (info, bestfrag, bestedge, &untried))
 		{
 			break;
+		}
+		if (untried > 1)
+		{
+			deterministic = false;
 		}
 
 		newfrag = GrowSingleFrag (info, bestfrag, bestedge);
@@ -1418,6 +1454,10 @@ static samplefraginfo_t *CreateSampleFrag (int facenum, vec_t s, vec_t t,
 		}
 	}
 
+	if (origin_independent)
+	{
+		*origin_independent = deterministic;
+	}
 	return info;
 }
 
@@ -1477,9 +1517,10 @@ static light_flag_t SetSampleFromST(vec_t* const point,
 		}
 	}
 	
-	// Several dense samples share a clipping rectangle. Only cache empty
-	// rectangles and roots with no candidate edges. Growth priorities use
-	// the exact origin, so any root with a candidate must be rebuilt.
+	// Several dense samples share a clipping rectangle. Cache empty rectangles,
+	// single-face roots, and multi-face graphs whose growth never had to choose
+	// between two untried edges (so their topology and windings depend only on
+	// facenum and square, not on the sample origin).
 	struct RootSlot
 	{
 		int face = -1;
@@ -1494,16 +1535,28 @@ static light_flag_t SetSampleFromST(vec_t* const point,
 	if (slot.face == facenum && !memcmp (slot.rect, square, sizeof slot.rect))
 	{
 		fraginfo = slot.info;
-		if (fraginfo->head)
+		for (samplefrag_t *cf = fraginfo->head; cf; cf = cf->next)
 		{
-			fraginfo->head->origin[0] = fraginfo->head->myorigin[0] = original_s;
-			fraginfo->head->origin[1] = fraginfo->head->myorigin[1] = original_t;
+			cf->origin[0] = original_s;
+			cf->origin[1] = original_t;
+			cf->origin[2] = 0.0;
+			if (cf->parentfrag == NULL)
+			{
+				cf->myorigin[0] = original_s;
+				cf->myorigin[1] = original_t;
+				cf->myorigin[2] = 0.0;
+			}
+			else
+			{
+				ApplyMatrix (cf->coordtomycoord, cf->origin, cf->myorigin);
+			}
 		}
 	}
 	else
 	{
-		fraginfo = CreateSampleFrag (facenum, original_s, original_t, square, 100);
-		if (!fraginfo->head || (fraginfo->size == 1 && !fraginfo->head->numedges))
+		bool origin_independent = false;
+		fraginfo = CreateSampleFrag (facenum, original_s, original_t, square, 100, &origin_independent);
+		if (origin_independent)
 		{
 			if (slot.info) DeleteSampleFrag (slot.info);
 			slot.info = fraginfo;
@@ -2224,6 +2277,7 @@ void            CreateDirectLights()
 				}
 				if (dl->sunspreadangle > 0.0)
 				{
+					EnsureSkyLevel (SUNSPREAD_SKYLEVEL);
 					int i;
 					vec_t testangle = dl->sunspreadangle;
 					if (dl->sunspreadangle < SUNSPREAD_THRESHOLD)
@@ -2535,15 +2589,29 @@ void            CreateDirectLights()
 		reserve_style (g_opaque_face_list[oi].style);
 
 	g_has_step1_lights = false;
+	bool has_any_skylight = false;
 	for (int leaf_i = 0; leaf_i < 1 + g_dmodels[0].visleafs; leaf_i++)
 	{
 		for (directlight_t* dl_chk = directlights[leaf_i]; dl_chk; dl_chk = dl_chk->next)
 		{
 			reserve_style (dl_chk->style);
+			if (dl_chk->type == emit_skylight)
+			{
+				has_any_skylight = true;
+			}
 			if (dl_chk->topatch || (dl_chk->type == emit_skylight && (g_softsky || g_fastmode)))
 			{
 				g_has_step1_lights = true;
 			}
+		}
+	}
+	if (has_any_skylight)
+	{
+		const int active_skylevel = g_softsky ? g_skylevel : SKYLEVEL_SOFTSKYOFF;
+		EnsureSkyLevel (active_skylevel);
+		if (active_skylevel >= 5)
+		{
+			EnsureSkyParents (active_skylevel);
 		}
 	}
 	if (g_sky_lighting_fix)
@@ -2655,14 +2723,35 @@ void CopyToSkynormals (int skylevel, int numpoints, point_t *points, int numedge
 	}
 #endif
 }
-void BuildDiffuseNormals ()
+static int g_skylevel_built = 0;
+
+void EnsureSkyLevel (int maxlevel)
 {
+	if (maxlevel > SKYLEVELMAX)
+	{
+		maxlevel = SKYLEVELMAX;
+	}
+	if (maxlevel <= g_skylevel_built)
+	{
+		return;
+	}
 	int i, j, k;
-	g_numskynormals[0] = 0;
-	g_skynormals[0] = NULL; //don't use this
-	g_skynormalsizes[0] = NULL;
+	if (g_skylevel_built == 0)
+	{
+		g_numskynormals[0] = 0;
+		g_skynormals[0] = NULL; //don't use this
+		g_skynormalsizes[0] = NULL;
+		for (int lv = 1; lv <= SKYLEVELMAX; lv++)
+		{
+			g_numskynormals[lv] = 0;
+			g_skynormals[lv] = NULL;
+			g_skynormalsizes[lv] = NULL;
+			g_skyparents[lv] = NULL;
+		}
+		g_skyparents[0] = NULL;
+	}
 	int numpoints = 6;
-	point_t *points = (point_t *)malloc (((1 << (2 * SKYLEVELMAX)) + 2) * sizeof (point_t));
+	point_t *points = (point_t *)malloc (((1 << (2 * maxlevel)) + 2) * sizeof (point_t));
 	hlassume (points != NULL, assume_NoMemory);
 	points[0][0] = 1, points[0][1] = 0, points[0][2] = 0;
 	points[1][0] = -1,points[1][1] = 0, points[1][2] = 0;
@@ -2671,7 +2760,7 @@ void BuildDiffuseNormals ()
 	points[4][0] = 0, points[4][1] = 0, points[4][2] = 1;
 	points[5][0] = 0, points[5][1] = 0, points[5][2] = -1;
 	int numedges = 12;
-	edge_t *edges = (edge_t *)malloc (((1 << (2 * SKYLEVELMAX)) * 4 - 4) * sizeof (edge_t));
+	edge_t *edges = (edge_t *)malloc (((1 << (2 * maxlevel)) * 4 - 4) * sizeof (edge_t));
 	hlassume (edges != NULL, assume_NoMemory);
 	edges[0].point[0] = 0, edges[0].point[1] = 2, edges[0].divided = false;
 	edges[1].point[0] = 2, edges[1].point[1] = 1, edges[1].divided = false;
@@ -2686,7 +2775,7 @@ void BuildDiffuseNormals ()
 	edges[10].point[0] = 5, edges[10].point[1] = 1, edges[10].divided = false;
 	edges[11].point[0] = 1, edges[11].point[1] = 4, edges[11].divided = false;
 	int numtriangles = 8;
-	triangle_t *triangles = (triangle_t *)malloc (((1 << (2 * SKYLEVELMAX)) * 2) * sizeof (triangle_t));
+	triangle_t *triangles = (triangle_t *)malloc (((1 << (2 * maxlevel)) * 2) * sizeof (triangle_t));
 	hlassume (triangles != NULL, assume_NoMemory);
 	triangles[0].edge[0] = 0, triangles[0].dir[0] = 0, triangles[0].edge[1] = 4, triangles[0].dir[1] = 0, triangles[0].edge[2] = 8, triangles[0].dir[2] = 0;
 	triangles[1].edge[0] = 1, triangles[1].dir[0] = 0, triangles[1].edge[1] = 11, triangles[1].dir[1] = 0, triangles[1].edge[2] = 4, triangles[1].dir[2] = 1;
@@ -2696,15 +2785,18 @@ void BuildDiffuseNormals ()
 	triangles[5].edge[0] = 1, triangles[5].dir[0] = 1, triangles[5].edge[1] = 7, triangles[5].dir[1] = 1, triangles[5].edge[2] = 10, triangles[5].dir[2] = 0;
 	triangles[6].edge[0] = 2, triangles[6].dir[0] = 1, triangles[6].edge[1] = 10, triangles[6].dir[1] = 1, triangles[6].edge[2] = 6, triangles[6].dir[2] = 1;
 	triangles[7].edge[0] = 3, triangles[7].dir[0] = 1, triangles[7].edge[1] = 6, triangles[7].dir[1] = 0, triangles[7].edge[2] = 9, triangles[7].dir[2] = 1;
-	CopyToSkynormals (1, numpoints, points, numedges, edges, numtriangles, triangles);
-	for (i = 1; i < SKYLEVELMAX; i++)
+	if (g_skylevel_built < 1)
+	{
+		CopyToSkynormals (1, numpoints, points, numedges, edges, numtriangles, triangles);
+	}
+	for (i = 1; i < maxlevel; i++)
 	{
 		int oldnumedges = numedges;
 		for (j = 0; j < oldnumedges; j++)
 		{
 			if (!edges[j].divided)
 			{
-				hlassume (numpoints < (1 << (2 * SKYLEVELMAX)) + 2, assume_first);
+				hlassume (numpoints < (1 << (2 * maxlevel)) + 2, assume_first);
 				point_t mid;
 				double len;
 				VectorAdd (points[edges[j].point[0]], points[edges[j].point[1]], mid);
@@ -2714,13 +2806,13 @@ void BuildDiffuseNormals ()
 				int p2 = numpoints;
 				VectorCopy (mid, points[numpoints]);
 				numpoints++;
-				hlassume (numedges < (1 << (2 * SKYLEVELMAX)) * 4 - 4, assume_first);
+				hlassume (numedges < (1 << (2 * maxlevel)) * 4 - 4, assume_first);
 				edges[j].child[0] = numedges;
 				edges[numedges].divided = false;
 				edges[numedges].point[0] = edges[j].point[0];
 				edges[numedges].point[1] = p2;
 				numedges++;
-				hlassume (numedges < (1 << (2 * SKYLEVELMAX)) * 4 - 4, assume_first);
+				hlassume (numedges < (1 << (2 * maxlevel)) * 4 - 4, assume_first);
 				edges[j].child[1] = numedges;
 				edges[numedges].divided = false;
 				edges[numedges].point[0] = p2;
@@ -2735,7 +2827,7 @@ void BuildDiffuseNormals ()
 			int mid[3];
 			for (k = 0; k < 3; k++)
 			{
-				hlassume (numtriangles < (1 << (2 * SKYLEVELMAX)) * 2, assume_first);
+				hlassume (numtriangles < (1 << (2 * maxlevel)) * 2, assume_first);
 				mid[k] = edges[edges[triangles[j].edge[k]].child[0]].point[1];
 				triangles[numtriangles].edge[0] = edges[triangles[j].edge[k]].child[1 - triangles[j].dir[k]];
 				triangles[numtriangles].dir[0] = triangles[j].dir[k];
@@ -2747,7 +2839,7 @@ void BuildDiffuseNormals ()
 			}
 			for (k = 0; k < 3; k++)
 			{
-				hlassume (numedges < (1 << (2 * SKYLEVELMAX)) * 4 - 4, assume_first);
+				hlassume (numedges < (1 << (2 * maxlevel)) * 4 - 4, assume_first);
 				triangles[j].edge[k] = numedges;
 				triangles[j].dir[k] = 0;
 				edges[numedges].divided = false;
@@ -2756,52 +2848,73 @@ void BuildDiffuseNormals ()
 				numedges++;
 			}
 		}
-		CopyToSkynormals (i + 1, numpoints, points, numedges, edges, numtriangles, triangles);
+		if (i + 1 > g_skylevel_built)
+		{
+			CopyToSkynormals (i + 1, numpoints, points, numedges, edges, numtriangles, triangles);
+		}
 	}
 	free (points);
 	free (edges);
 	free (triangles);
+	g_skylevel_built = maxlevel;
+}
 
-	// For fine sky levels (>= 5), precompute the 3 nearest level-4 (258-vertex)
-	// coarse parents for each fine direction (packed 9+9+9 bits) so CPU and GPU
-	// can skip tracing fine sky rays inside open sky or fully occluded walls.
-	for (int lv = 0; lv <= SKYLEVELMAX; lv++)
+void EnsureSkyParents (int lv)
+{
+	if (lv < 5 || lv > SKYLEVELMAX || g_skyparents[lv] != NULL)
 	{
-		g_skyparents[lv] = NULL;
+		return;
 	}
+	EnsureSkyLevel (lv);
 	const int ncoarse = g_numskynormals[4];
-	for (int lv = 5; lv <= SKYLEVELMAX; lv++)
+	const int n = g_numskynormals[lv];
+	g_skyparents[lv] = (unsigned int *)calloc ((size_t)n, sizeof (unsigned int));
+	hlassume (g_skyparents[lv] != NULL, assume_NoMemory);
+	for (int idx = ncoarse; idx < n; idx++)
 	{
-		const int n = g_numskynormals[lv];
-		g_skyparents[lv] = (unsigned int *)calloc ((size_t)n, sizeof (unsigned int));
-		hlassume (g_skyparents[lv] != NULL, assume_NoMemory);
-		for (int idx = ncoarse; idx < n; idx++)
+		const vec_t *v = g_skynormals[lv][idx];
+		int b0 = 0, b1 = 0, b2 = 0;
+		vec_t d0 = -2.0f, d1 = -2.0f, d2 = -2.0f;
+		for (int c = 0; c < ncoarse; c++)
 		{
-			const vec_t *v = g_skynormals[lv][idx];
-			int b0 = 0, b1 = 0, b2 = 0;
-			vec_t d0 = -2.0f, d1 = -2.0f, d2 = -2.0f;
-			for (int c = 0; c < ncoarse; c++)
+			const vec_t d = DotProduct (v, g_skynormals[4][c]);
+			if (d > d0)
 			{
-				const vec_t d = DotProduct (v, g_skynormals[4][c]);
-				if (d > d0)
-				{
-					d2 = d1; b2 = b1;
-					d1 = d0; b1 = b0;
-					d0 = d;  b0 = c;
-				}
-				else if (d > d1)
-				{
-					d2 = d1; b2 = b1;
-					d1 = d;  b1 = c;
-				}
-				else if (d > d2)
-				{
-					d2 = d;  b2 = c;
-				}
+				d2 = d1; b2 = b1;
+				d1 = d0; b1 = b0;
+				d0 = d;  b0 = c;
 			}
-			g_skyparents[lv][idx] = (unsigned int)b0 | ((unsigned int)b1 << 9) | ((unsigned int)b2 << 18);
+			else if (d > d1)
+			{
+				d2 = d1; b2 = b1;
+				d1 = d;  b1 = c;
+			}
+			else if (d > d2)
+			{
+				d2 = d;  b2 = c;
+			}
+		}
+		g_skyparents[lv][idx] = (unsigned int)b0 | ((unsigned int)b1 << 9) | ((unsigned int)b2 << 18);
+	}
+}
+
+void BuildDiffuseNormals ()
+{
+	int max_needed = qmax (qmax (SKYLEVEL_SOFTSKYOFF, g_skylevel), qmax (g_ao_level, ACCURATEBOUNCE_DEFAULT_SKYLEVEL));
+	for (unsigned p = 0; p < g_num_patches; p++)
+	{
+		// +1 covers spotlight texlight skylevel bump in GatherSampleLight
+		const int need = g_patches[p].emitter_skylevel + 1;
+		if (need > max_needed)
+		{
+			max_needed = need;
 		}
 	}
+	if (max_needed > SKYLEVELMAX)
+	{
+		max_needed = SKYLEVELMAX;
+	}
+	EnsureSkyLevel (max_needed);
 }
 // =====================================================================================
 //  Sky reachability
@@ -2922,6 +3035,7 @@ typedef struct
 	vec3_t worldtotex[2];
 	vec_t  texshift[2];
 	vec_t  texbounds[4]; // smin, smax, tmin, tmax
+	vec_t  tap_radius;   // max distance from pos to any rotated PCF tap
 }
 pcfplane_t;
 
@@ -2947,6 +3061,10 @@ static void PCFPlaneForFace (int facenum, pcfplane_t *p)
 	p->texbounds[1] = bmaxs[0] * TEXTURE_STEP;
 	p->texbounds[2] = bmins[1] * TEXTURE_STEP;
 	p->texbounds[3] = bmaxs[1] * TEXTURE_STEP;
+	const vec_t half_rot = (vec_t)(TEXTURE_STEP * 0.5 * 0.70710678118 * 2.0);
+	const vec_t l0 = VectorLength (p->textoworld[0]);
+	const vec_t l1 = VectorLength (p->textoworld[1]);
+	p->tap_radius = half_rot * (l0 + l1) + ON_EPSILON;
 }
 
 static thread_local int t_pcf_face = -1;
@@ -2988,12 +3106,14 @@ void RadGpuPCFPlane (int face, float *out)
 struct pcf_cache_t
 {
 	unsigned long long checked = 0, valid = 0;
+	int tap_root = INT_MIN;
 	vec3_t taps[MAX_PCF * MAX_PCF];
 };
 static_assert (MAX_PCF * MAX_PCF <= 64, "PCF validity mask overflow");
 
 template <typename Test>
-static float PCFVisibility (const vec3_t pos, const pcfplane_t *p, pcf_cache_t &cache, Test test)
+static float PCFVisibility (const vec3_t pos, const pcfplane_t *p, pcf_cache_t &cache, Test test,
+                            const signed char *early_beam = NULL, bool taps_proven_empty = false)
 {
 	const int n = g_pcf;
 	const vec_t step = (vec_t)TEXTURE_STEP / n;
@@ -3017,8 +3137,22 @@ static float PCFVisibility (const vec3_t pos, const pcfplane_t *p, pcf_cache_t &
 			const vec_t t = DotProduct (tap, p->worldtotex[1]) + p->texshift[1];
 			if (s < p->texbounds[0] || s > p->texbounds[1] || t < p->texbounds[2] || t > p->texbounds[3])
 				return;
-			if (TestLine (pos, tap) == CONTENTS_EMPTY)
+			if (taps_proven_empty)
+			{
 				cache.valid |= bit;
+			}
+			else
+			{
+				if (cache.tap_root == INT_MIN)
+				{
+					cache.tap_root = std::isfinite (p->tap_radius) ? FindTnodeForSphere (pos, p->tap_radius) : 0;
+				}
+				const bool tap_ok = (cache.tap_root < 0)
+					? (cache.tap_root != CONTENTS_SOLID && cache.tap_root != CONTENTS_SKY)
+					: (TestLineFromNode (cache.tap_root, pos, tap) == CONTENTS_EMPTY);
+				if (tap_ok)
+					cache.valid |= bit;
+			}
 		}
 		if (!(cache.valid & bit))
 			return;
@@ -3034,6 +3168,11 @@ static float PCFVisibility (const vec3_t pos, const pcfplane_t *p, pcf_cache_t &
 		// 4-corner probe: if all 4 corners are valid and agree (fully lit or fully shadowed),
 		// skip the remaining (n*n - 4) interior taps.
 		eval_tap (0, 0, tested, visible);
+		if (early_beam)
+		{
+			if (*early_beam == BEAM_CLEAR) return 1.0f;
+			if (*early_beam == BEAM_BLOCKED) return 0.0f;
+		}
 		eval_tap (0, n - 1, tested, visible);
 		eval_tap (n - 1, 0, tested, visible);
 		eval_tap (n - 1, n - 1, tested, visible);
@@ -3063,6 +3202,11 @@ static float PCFVisibility (const vec3_t pos, const pcfplane_t *p, pcf_cache_t &
 			for (int j = 0; j < n; j++)
 			{
 				eval_tap (i, j, tested, visible);
+				if (early_beam)
+				{
+					if (*early_beam == BEAM_CLEAR) return 1.0f;
+					if (*early_beam == BEAM_BLOCKED) return 0.0f;
+				}
 			}
 		}
 	}
@@ -3075,7 +3219,8 @@ static float PCFVisibility (const vec3_t pos, const pcfplane_t *p, pcf_cache_t &
 }
 
 static float PCFShadowPoint (const vec3_t pos, const vec3_t target, const pcfplane_t *p, pcf_cache_t &cache,
-                             signed char *beam = NULL, const double (*corners)[3] = NULL)
+                             signed char *beam = NULL, const double (*corners)[3] = NULL, int start_node = 0,
+                             bool taps_proven_empty = false)
 {
 	if (beam)
 	{
@@ -3085,17 +3230,17 @@ static float PCFShadowPoint (const vec3_t pos, const vec3_t target, const pcfpla
 			return 0.0f;
 	}
 	if (!beam || *beam == BEAM_MIXED)
-		return PCFVisibility (pos, p, cache, [&](const vec3_t tap) { return TestLine (tap, target) == CONTENTS_EMPTY; });
+		return PCFVisibility (pos, p, cache, [&](const vec3_t tap) { return TestLineFromNode (start_node, tap, target) == CONTENTS_EMPTY; }, NULL, taps_proven_empty);
 	return PCFVisibility (pos, p, cache, [&](const vec3_t tap)
 	{
 		if (*beam == BEAM_MIXED)
-			return TestLine (tap, target) == CONTENTS_EMPTY;
+			return TestLineFromNode (start_node, tap, target) == CONTENTS_EMPTY;
 		const double apex[1][3] = {{target[0], target[1], target[2]}};
 		const bool blocked = BeamRayBlocked (tap, target, beam, corners, 8, apex, 1);
 		if (*beam != BEAM_CLEAR && *beam != BEAM_BLOCKED)
 			*beam = BEAM_MIXED; // at most one proof attempt per tile/light
 		return !blocked;
-	});
+	}, beam, taps_proven_empty);
 }
 
 float RadGpuPCFNear (const vec3_t pos, const vec3_t target, int face)
@@ -3104,14 +3249,15 @@ float RadGpuPCFNear (const vec3_t pos, const vec3_t target, int face)
 	return PCFShadowPoint (pos, target, GetPCFPlaneForFace (face), cache);
 }
 
-static float PCFShadowSky (const vec3_t pos, const vec3_t skydir, const pcfplane_t *p, pcf_cache_t &cache)
+static float PCFShadowSky (const vec3_t pos, const vec3_t skydir, const pcfplane_t *p, pcf_cache_t &cache,
+                           bool taps_proven_empty = false)
 {
 	return PCFVisibility (pos, p, cache, [&](const vec3_t tap)
 	{
 		vec3_t end;
 		VectorMA (tap, -BOGUS_RANGE, skydir, end);
 		return TestLine (tap, end) == CONTENTS_SKY;
-	});
+	}, NULL, taps_proven_empty);
 }
 
 // =====================================================================================
@@ -3222,10 +3368,35 @@ static const std::vector<directlight_t*>& GatherLightsForPVS(const byte* const p
 //      is too tight by a rounding error would drop a light a sample keeps.
 // =====================================================================================
 
+// What CalcLightmap works out for one lmcache point before it gathers light:
+// the preparation is done for the whole face first, so that the samples can be
+// grouped into blocks (gathertile_t) before any of them gathers.
+typedef struct
+{
+	vec3_t			spot;
+	vec3_t			pointnormal;
+	vec3_t			spot2;
+	vec3_t			pointnormal2;
+	int				surface;
+	int				visofs;
+	int				visofs2;
+	bool			blocked;
+	bool			nudged;
+}
+lmsample_t;
+
+// Side of a block, in lmcache points. With -extra that is 8/3 luxels: small
+// enough that a block's box stays close to its samples, big enough that one
+// proof or one light list serves dozens of them.
+#define GATHERTILE_SIDE 8
+
 struct tilelight_t
 {
     directlight_t*  l;
     signed char     beam;                   // BEAM_*: the shadow rays from the block to l
+    signed char     opaque_state;           // 0=untried, 1=proven_clear, 2=may_hit
+    int             light_root;             // lazily refined BSP root for BEAM_MIXED (-1 = unset)
+    signed char     subbeam[4];             // 4x4 quadrant BEAM_* when 8x8 beam is BEAM_MIXED
 };
 
 struct gathertile_t
@@ -3235,14 +3406,257 @@ struct gathertile_t
     double          lo[3], hi[3];           // the box, along those axes
     double          nbar[3];                // mean phong normal of the samples
     double          maxdev;                 // no sample normal is farther than this from nbar
+    bool            uniform_normal;         // true iff all non-blocked samples have bit-identical normals
     double          center[3];              // a sphere around the box, for the quick test
     double          radius;
+    vec3_t          aabb_min, aabb_max;     // world-space AABB of samples in this tile
+    vec3_t          hull_aabb_min, hull_aabb_max; // world-space AABB of tile->corners (includes PCF taps when active)
     int             step;
     int             face;
+    const lmsample_t* prep_ptr;             // CalcLightmap's per-face sample array for exact PCF tap hulls
+    int             prep_w, prep_h;
+    int             tile_x0, tile_y0;
     signed char     pcf_hull;               // zero until tried, one if finite/safe, minus one otherwise
+    bool            pcf_taps_all_empty;     // true iff every texbounds-valid tap in tile is proven CONTENTS_EMPTY
+    double          sub_lo[4][3], sub_hi[4][3];
+    signed char     sub_pcf_hull[4];        // per-4x4-quadrant PCF hull state
+    double          sub_corners[4][8][3];
     unsigned long long key;                 // the PVS list the lights were taken from
     std::vector<tilelight_t> lights;
+    // Per-tile AO classification cache (flat tiles with uniform_normal)
+    signed char     ao_state;               // 0=untried, 1=all_clear, 2=active, -1=disabled
+    bool            ao_check_opaque;
+    int             ao_root;
+    bool            ao_root_is_single;
+    single_tnode_t  ao_root_stn;
+    vec3_t          ao_normal;
+    unsigned        ao_oct_resolved;
+    int             ao_oct_roots[8];
+    unsigned        ao_oct_is_single;
+    single_tnode_t  ao_oct_stn[8];
+    unsigned long long ao_cone_resolved;
+    int             ao_cone_roots[48];
+    unsigned long long ao_cone_is_single;
+    single_tnode_t  ao_cone_stn[48];
+    // Per-tile sky direction beam proof cache (allocated only when skylight hits tile)
+    const directlight_t* sun_beam_light;
+    const directlight_t* sky_beam_light;
+    std::vector<signed char> sky_beam;
+    std::vector<signed char> sun_beam;
 };
+
+static bool     BuildExactPCFHullForRange(const gathertile_t* tile, const pcfplane_t* p,
+                                          int x_begin, int x_end, int y_begin, int y_end,
+                                          double out_corners[8][3],
+                                          vec3_t* out_aabb_min, vec3_t* out_aabb_max,
+                                          bool* out_all_empty)
+{
+    if (!tile->prep_ptr)
+        return false;
+    for (int a = 0; a < 3; ++a)
+    {
+        for (int b = 0; b < 3; ++b)
+        {
+            const double d = DotProduct(tile->axis[a], tile->axis[b]);
+            if (!(fabs(d - (a == b ? 1.0 : 0.0)) < 2e-6))
+                return false;
+        }
+    }
+    const int n = g_pcf;
+    const vec_t step = (vec_t)TEXTURE_STEP / n;
+    const vec_t start = -TEXTURE_STEP / 2.0 + step / 2.0;
+    const vec_t rot = 0.70710678118;
+    vec_t tap_u[MAX_PCF * MAX_PCF];
+    vec_t tap_v[MAX_PCF * MAX_PCF];
+    int ntap = 0;
+    for (int i = 0; i < n; ++i)
+    {
+        const vec_t raw_s = start + i * step;
+        for (int j = 0; j < n; ++j)
+        {
+            const vec_t raw_t = start + j * step;
+            tap_u[ntap] = raw_s * rot - raw_t * rot;
+            tap_v[ntap] = raw_s * rot + raw_t * rot;
+            ntap++;
+        }
+    }
+
+    double lo[3] = {1e30, 1e30, 1e30};
+    double hi[3] = {-1e30, -1e30, -1e30};
+    vec3_t wmin = {(vec_t)1e30, (vec_t)1e30, (vec_t)1e30};
+    vec3_t wmax = {(vec_t)-1e30, (vec_t)-1e30, (vec_t)-1e30};
+    int count = 0;
+    const int y_lim = qmin(tile->prep_h, y_end);
+    const int x_lim = qmin(tile->prep_w, x_end);
+
+    auto include_pt = [&](const vec3_t pt)
+    {
+        for (int a = 0; a < 3; ++a)
+        {
+            const double d = pt[0] * tile->axis[a][0] + pt[1] * tile->axis[a][1] + pt[2] * tile->axis[a][2];
+            if (d < lo[a]) lo[a] = d;
+            if (d > hi[a]) hi[a] = d;
+            if (pt[a] < wmin[a]) wmin[a] = pt[a];
+            if (pt[a] > wmax[a]) wmax[a] = pt[a];
+        }
+    };
+
+    // Pass 1: exact discrete texbounds-valid taps (no BSP calls).
+    for (int y = y_begin; y < y_lim; ++y)
+    {
+        const lmsample_t* row = tile->prep_ptr + y * tile->prep_w;
+        for (int x = x_begin; x < x_lim; ++x)
+        {
+            const lmsample_t& ps = row[x];
+            if (ps.blocked || ps.surface != tile->face)
+                continue;
+            count++;
+            include_pt(ps.spot);
+            for (int ti = 0; ti < ntap; ++ti)
+            {
+                vec3_t tap;
+                VectorCopy(ps.spot, tap);
+                VectorMA(tap, tap_u[ti], p->textoworld[0], tap);
+                VectorMA(tap, tap_v[ti], p->textoworld[1], tap);
+                const vec_t s = DotProduct(tap, p->worldtotex[0]) + p->texshift[0];
+                const vec_t t = DotProduct(tap, p->worldtotex[1]) + p->texshift[1];
+                if (s < p->texbounds[0] || s > p->texbounds[1] || t < p->texbounds[2] || t > p->texbounds[3])
+                    continue;
+                include_pt(tap);
+            }
+        }
+    }
+    if (count == 0)
+        return false;
+
+    vec3_t chk_min = { wmin[0] - (vec_t)0.05, wmin[1] - (vec_t)0.05, wmin[2] - (vec_t)0.05 };
+    vec3_t chk_max = { wmax[0] + (vec_t)0.05, wmax[1] + (vec_t)0.05, wmax[2] + (vec_t)0.05 };
+    int content = 0;
+    int budget = 24;
+    const bool all_empty = TestBoxAllEmpty(0, chk_min, chk_max, content, budget);
+    if (out_all_empty)
+        *out_all_empty = all_empty;
+
+    // Pass 2 (only when a solid brush overlaps texbounds, e.g. pillar or wall on a continuous floor):
+    // exclude taps rejected by TestLine(pos, tap) == CONTENTS_EMPTY so the hull stays out of solid.
+    if (!all_empty)
+    {
+        lo[0] = lo[1] = lo[2] = 1e30;
+        hi[0] = hi[1] = hi[2] = -1e30;
+        wmin[0] = wmin[1] = wmin[2] = (vec_t)1e30;
+        wmax[0] = wmax[1] = wmax[2] = (vec_t)-1e30;
+        for (int y = y_begin; y < y_lim; ++y)
+        {
+            const lmsample_t* row = tile->prep_ptr + y * tile->prep_w;
+            for (int x = x_begin; x < x_lim; ++x)
+            {
+                const lmsample_t& ps = row[x];
+                if (ps.blocked || ps.surface != tile->face)
+                    continue;
+                include_pt(ps.spot);
+                const int tap_root = std::isfinite(p->tap_radius) ? FindTnodeForSphere(ps.spot, p->tap_radius) : 0;
+                const bool sphere_ok = (tap_root < 0 && tap_root != CONTENTS_SOLID && tap_root != CONTENTS_SKY);
+                const bool sphere_bad = (tap_root < 0 && !sphere_ok);
+                if (sphere_bad)
+                    continue;
+                for (int ti = 0; ti < ntap; ++ti)
+                {
+                    vec3_t tap;
+                    VectorCopy(ps.spot, tap);
+                    VectorMA(tap, tap_u[ti], p->textoworld[0], tap);
+                    VectorMA(tap, tap_v[ti], p->textoworld[1], tap);
+                    const vec_t s = DotProduct(tap, p->worldtotex[0]) + p->texshift[0];
+                    const vec_t t = DotProduct(tap, p->worldtotex[1]) + p->texshift[1];
+                    if (s < p->texbounds[0] || s > p->texbounds[1] || t < p->texbounds[2] || t > p->texbounds[3])
+                        continue;
+                    if (!sphere_ok && TestLineFromNode(tap_root, ps.spot, tap) != CONTENTS_EMPTY)
+                        continue;
+                    include_pt(tap);
+                }
+            }
+        }
+    }
+
+    double worldscale = 0;
+    for (int a = 0; a < 3; ++a)
+    {
+        if (!std::isfinite(lo[a]) || !std::isfinite(hi[a]) || lo[a] > hi[a])
+            return false;
+        worldscale += qmax(fabs(lo[a]), fabs(hi[a]));
+    }
+    if (!(worldscale < 1e6))
+        return false;
+    const double pad = 0.02 + 2e-5 * worldscale;
+    if (out_aabb_min && out_aabb_max)
+    {
+        (*out_aabb_min)[0] = (*out_aabb_min)[1] = (*out_aabb_min)[2] = (vec_t)1e30;
+        (*out_aabb_max)[0] = (*out_aabb_max)[1] = (*out_aabb_max)[2] = (vec_t)-1e30;
+    }
+    for (int c = 0; c < 8; ++c)
+    {
+        double e[3];
+        for (int a = 0; a < 3; ++a)
+            e[a] = (c & (1 << a)) ? (hi[a] + pad) : (lo[a] - pad);
+        for (int k = 0; k < 3; ++k)
+        {
+            const double v = e[0] * tile->axis[0][k] + e[1] * tile->axis[1][k] + e[2] * tile->axis[2][k];
+            out_corners[c][k] = v;
+            if (out_aabb_min && out_aabb_max)
+            {
+                if ((vec_t)v < (*out_aabb_min)[k]) (*out_aabb_min)[k] = (vec_t)v;
+                if ((vec_t)v > (*out_aabb_max)[k]) (*out_aabb_max)[k] = (vec_t)v;
+            }
+        }
+    }
+    return true;
+}
+
+static bool     PreparePCFTileHull(gathertile_t* tile, const pcfplane_t* p);
+
+static bool     PreparePCFSubTileHull(gathertile_t* tile, int q, const pcfplane_t* p)
+{
+    if (tile->sub_pcf_hull[q])
+        return tile->sub_pcf_hull[q] > 0;
+    tile->sub_pcf_hull[q] = -1;
+    if (!PreparePCFTileHull(tile, p))
+        return false;
+    const int x0 = tile->tile_x0 + ((q & 1) ? (GATHERTILE_SIDE / 2) : 0);
+    const int y0 = tile->tile_y0 + ((q & 2) ? (GATHERTILE_SIDE / 2) : 0);
+    if (BuildExactPCFHullForRange(tile, p, x0, x0 + (GATHERTILE_SIDE / 2), y0, y0 + (GATHERTILE_SIDE / 2),
+                                  tile->sub_corners[q], NULL, NULL, NULL))
+    {
+        tile->sub_pcf_hull[q] = 1;
+        return true;
+    }
+    return false;
+}
+
+static int      TileLightStartNode(tilelight_t* tl, const gathertile_t* tile, const vec3_t target)
+{
+    if (tl->light_root != -1)
+        return tl->light_root;
+    vec3_t lo = { target[0], target[1], target[2] };
+    vec3_t hi = { target[0], target[1], target[2] };
+    for (int c = 0; c < 8; ++c)
+    {
+        for (int k = 0; k < 3; ++k)
+        {
+            const vec_t v = (vec_t)tile->corners[c][k];
+            if (v < lo[k]) lo[k] = v;
+            if (v > hi[k]) hi[k] = v;
+        }
+    }
+    const vec_t pad = 0.05f;
+    for (int k = 0; k < 3; ++k)
+    {
+        lo[k] -= pad;
+        hi[k] += pad;
+    }
+    tl->light_root = RefineTnodeForBounds(0, lo, hi);
+    if (tl->light_root < 0)
+        tl->light_root = 0;
+    return tl->light_root;
+}
 
 // In PCF mode only, replace the unused center hull by one enclosing all
 // possible tap starts, including the center fallback. Only samples using the
@@ -3252,50 +3666,17 @@ static bool     PreparePCFTileHull(gathertile_t* tile, const pcfplane_t* p)
     if (tile->pcf_hull)
         return tile->pcf_hull > 0;
     tile->pcf_hull = -1;
-    double worldscale = 0;
-    for (int a = 0; a < 3; ++a)
+    tile->pcf_taps_all_empty = false;
+    if (BuildExactPCFHullForRange(tile, p,
+                                  tile->tile_x0, tile->tile_x0 + GATHERTILE_SIDE,
+                                  tile->tile_y0, tile->tile_y0 + GATHERTILE_SIDE,
+                                  tile->corners, &tile->hull_aabb_min, &tile->hull_aabb_max,
+                                  &tile->pcf_taps_all_empty))
     {
-        for (int b = 0; b < 3; ++b)
-        {
-            const double d = DotProduct(tile->axis[a], tile->axis[b]);
-            if (!(fabs(d - (a == b ? 1.0 : 0.0)) < 2e-6))
-                return false;
-        }
-        if (!std::isfinite(tile->lo[a]) || !std::isfinite(tile->hi[a]) || tile->lo[a] > tile->hi[a])
-            return false;
-        worldscale += qmax(fabs(tile->lo[a]), fabs(tile->hi[a]));
-        worldscale += (fabs(p->textoworld[0][a]) + fabs(p->textoworld[1][a])) * TEXTURE_STEP;
+        tile->pcf_hull = 1;
+        return true;
     }
-    if (!(worldscale < 1e6)) // reject non-finite or exceptional projection
-        return false;
-    // The tap is a linear function of two grid offsets: its extremum on
-    // any of the tile axes is at a grid corner. Pad before reconstruction
-    // for vec_t rounding of the two VectorMAs and the near-orthonormal frame.
-    const vec_t step = (vec_t)TEXTURE_STEP / g_pcf;
-    const vec_t start = -TEXTURE_STEP / 2.0 + step / 2.0;
-    const vec_t rot = 0.70710678118;
-    double extent[3] = {0, 0, 0};
-    for (int c = 0; c < 4; ++c)
-    {
-        const vec_t s = start + ((c & 1) ? g_pcf - 1 : 0) * step;
-        const vec_t t = start + ((c & 2) ? g_pcf - 1 : 0) * step;
-        vec3_t offset = {0, 0, 0};
-        VectorMA(offset, s * rot - t * rot, p->textoworld[0], offset);
-        VectorMA(offset, s * rot + t * rot, p->textoworld[1], offset);
-        for (int a = 0; a < 3; ++a)
-            extent[a] = qmax(extent[a], fabs(DotProduct(offset, tile->axis[a])));
-    }
-    const double pad = 0.04 + 4e-5 * worldscale;
-    for (int c = 0; c < 8; ++c)
-    {
-        double e[3];
-        for (int a = 0; a < 3; ++a)
-            e[a] = c & (1 << a) ? tile->hi[a] + extent[a] + pad : tile->lo[a] - extent[a] - pad;
-        for (int k = 0; k < 3; ++k)
-            tile->corners[c][k] = e[0] * tile->axis[0][k] + e[1] * tile->axis[1][k] + e[2] * tile->axis[2][k];
-    }
-    tile->pcf_hull = 1;
-    return true;
+    return false;
 }
 
 static double   TileDistance(const gathertile_t* tile, const double p[3])
@@ -3512,12 +3893,40 @@ static bool     TileSkipsPcfLight(const gathertile_t* tile, const directlight_t*
     const double dc[3] = {origin[0] - tile->center[0], origin[1] - tile->center[1], origin[2] - tile->center[2]};
     // Same broad positional slack as the ordinary tile's sphere test, then
     // leave a further margin before converting to the float sample cutoff.
-    const double slack = 0.001 + 1e-5 * (fabs(tile->center[0]) + fabs(tile->center[1]) + fabs(tile->center[2]) + 2 * tile->radius
-        + fabs(origin[0]) + fabs(origin[1]) + fabs(origin[2]));
+    const double coord_scale = fabs(tile->center[0]) + fabs(tile->center[1]) + fabs(tile->center[2]) + 2 * tile->radius
+        + fabs(origin[0]) + fabs(origin[1]) + fabs(origin[2]);
+    const double slack = 0.001 + 1e-5 * coord_scale;
+
+    // Exact pre-normalization behind-plane reject (matches GatherSampleLight's raw-delta check):
+    // valid regardless of distance clamping.
+    if (surface)
+    {
+        const double ln[3] = {l->normal[0], l->normal[1], l->normal[2]};
+        double mindot_s = dc[0] * ln[0] + dc[1] * ln[1] + dc[2] * ln[2] - tile->radius;
+        if (mindot_s > 0.05 + 1e-4 * coord_scale)
+            return true;
+    }
+    else
+    {
+        const double dcenter = sqrt(dc[0] * dc[0] + dc[1] * dc[1] + dc[2] * dc[2]);
+        const double maxdist = dcenter + tile->radius;
+        const double maxdot = dc[0] * tile->nbar[0] + dc[1] * tile->nbar[1] + dc[2] * tile->nbar[2]
+            + tile->radius + maxdist * tile->maxdev;
+        if (maxdot < -0.05 - 1e-4 * coord_scale)
+            return true;
+    }
+
     const double lower = sqrt(dc[0] * dc[0] + dc[1] * dc[1] + dc[2] * dc[2]) - tile->radius - slack;
     if (!(lower > 1.0))
     {
         return false;
+    }
+    if (l->type == emit_spotlight)
+    {
+        const double mindot2 = dc[0] * l->normal[0] + dc[1] * l->normal[1] + dc[2] * l->normal[2] - tile->radius;
+        const double cos2max = qmin(1.0, qmax(0.0, -mindot2) / lower);
+        if (cos2max <= l->stopdot2 - 1e-4)
+            return true;
     }
     const float lower2 = (float)(0.98 * lower * lower);
     if (!(lower2 > 1.0f) || !std::isfinite(lower2))
@@ -3555,7 +3964,7 @@ static void     TileLightsFor(gathertile_t* tile, const std::vector<directlight_
         if (l->type == emit_skylight || !(pcf ? TileSkipsPcfLight(tile, l, lightingpower, lightingscale)
             : TileSkipsLight(tile, l, lightingpower, lightingscale)))
         {
-            tile->lights.push_back({l, BEAM_UNTRIED});
+            tile->lights.push_back({l, BEAM_UNTRIED, 0, -1, {BEAM_UNTRIED, BEAM_UNTRIED, BEAM_UNTRIED, BEAM_UNTRIED}});
         }
     }
 }
@@ -3568,7 +3977,7 @@ static bool PcfTileUseful(size_t lights)
 
 static bool CanUsePCFTileBeam(const gathertile_t* tile, int face)
 {
-    if (!tile || g_pcf < 3 || tile->face != face)
+    if (!tile || g_pcf < 2 || tile->face != face)
         return false;
     // A kill switch allows a byte-identical A/B with the same executable.
     static const bool enabled = [] {
@@ -3585,6 +3994,7 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 								  , int texlightgap_surfacenum
 								  , vec3_t* emitteroccl = NULL // -ao: texlight light AO must not darken, per style slot
 								  , gathertile_t* tile = NULL // the block of samples pos belongs to, if any
+								  , int tile_subq = -1 // 4x4 quadrant index (0..3) inside tile, if any
 								  )
 {
     PROF_SCOPE(PROF_GATHERSAMPLELIGHT);
@@ -3619,13 +4029,14 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 	// adds[]; adding a write without it would read uninitialised stack.
 	int				touched[ALLSTYLES];
 	int				numtouched = 0;
-	bool			istouched[ALLSTYLES];
-	memset (istouched, 0, sizeof (istouched));
+	static_assert (ALLSTYLES <= 64, "touched_mask requires ALLSTYLES <= 64");
+	uint64_t		touched_mask = 0;
 	auto touch_style = [&](int st)
 	{
-		if (!istouched[st])
+		const uint64_t bit = 1ULL << st;
+		if (!(touched_mask & bit))
 		{
-			istouched[st] = true;
+			touched_mask |= bit;
 			touched[numtouched++] = st;
 			VectorClear (adds[st]);
 			VectorClear (emitteradds[st]);
@@ -3660,7 +4071,7 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 		return !(v && !strcmp(v, "0"));
 	}();
 	if (tile && pcf && !PcfTileUseful(pvslights.size()) &&
-	    !(sparse_pcf_beam && pvslights.size() >= 2 && CanUsePCFTileBeam(tile, texlightgap_surfacenum)))
+	    !(sparse_pcf_beam && pvslights.size() >= 1 && CanUsePCFTileBeam(tile, texlightgap_surfacenum)))
 	{
 		tile = NULL;
 	}
@@ -3714,6 +4125,13 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 						  // loop over the normals (with 13-probe adaptive sun cone early-out)
 						  extern int num_models;
 						  const bool use_sun_probe = (l->numsunnormals > 16 && !pcf && g_opaque_face_count == 0 && num_models == 0);
+						  const bool can_sun_tile_beam = tile && tile->face == texlightgap_surfacenum
+							&& !g_raybench && (!pcf || (can_pcf_beam && PreparePCFTileHull (tile, pcfplane)));
+						  if (can_sun_tile_beam && (tile->sun_beam_light != l || (int)tile->sun_beam.size () != l->numsunnormals))
+						  {
+							tile->sun_beam_light = l;
+							tile->sun_beam.assign (l->numsunnormals, BEAM_UNTRIED);
+						  }
 						  int probe_tested = 0;
 						  int probe_hits = 0;
 						  bool probe_all_sky = false;
@@ -3732,12 +4150,45 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 
 							if (!probe_all_sky)
 							{
-								// search back to see if we can hit a sky brush
-								VectorScale (l->sunnormals[j], -BOGUS_RANGE, delta);
-								VectorAdd(pos, delta, delta);
+								const bool has_opaque = (g_opaque_face_count > 0 || num_models > 0);
+								signed char* const sb = can_sun_tile_beam ? &tile->sun_beam[j] : NULL;
+								bool hit_sky = false;
+								bool beam_sky_proven = false;
+								bool skip_opaque = false;
 								vec3_t skyhit;
-								VectorCopy (delta, skyhit);
-								const bool hit_sky = (TestLine(pos, delta, skyhit) == CONTENTS_SKY);
+
+								if (sb && *sb == BEAM_BLOCKED)
+								{
+									hit_sky = false;
+								}
+								else if (sb && *sb == BEAM_CLEAR)
+								{
+									hit_sky = true;
+									beam_sky_proven = true;
+									skip_opaque = true;
+								}
+								else
+								{
+									// search back to see if we can hit a sky brush
+									vec3_t ray_vec;
+									VectorScale (l->sunnormals[j], -BOGUS_RANGE, ray_vec);
+									VectorAdd (pos, ray_vec, delta);
+									VectorCopy (delta, skyhit);
+									hit_sky = (TestLine (pos, delta, skyhit) == CONTENTS_SKY);
+									if (sb && *sb == BEAM_UNTRIED)
+									{
+										double sky_tmax = 1.0;
+										signed char proof = TestBeamSkyProof (tile->corners, 8, ray_vec, pos, delta, hit_sky, 256, &sky_tmax);
+										if (proof == BEAM_CLEAR && has_opaque
+											&& SkyBeamMayHitOpaque (tile->hull_aabb_min, tile->hull_aabb_max, ray_vec, sky_tmax))
+										{
+											proof = SKYBEAM_CLEAR_NEED_OPAQUE;
+										}
+										*sb = proof;
+									}
+									beam_sky_proven = (sb && (*sb == BEAM_CLEAR || *sb == SKYBEAM_CLEAR_NEED_OPAQUE));
+									skip_opaque = (sb && *sb == BEAM_CLEAR);
+								}
 								if (use_sun_probe && j < 13)
 								{
 									probe_tested++;
@@ -3755,7 +4206,7 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 									continue;                      // occluded
 								}
 
-								if (TestSegmentAgainstOpaqueList(pos, 
+								if (has_opaque && !skip_opaque && TestSegmentAgainstOpaqueList(pos, 
 									skyhit
 									, transparency
 									, opaquestyle
@@ -3763,7 +4214,7 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 								{
 									continue;
 								}
-								skyvis = pcf? PCFShadowSky (pos, l->sunnormals[j], pcfplane, pcf_cache): 1.0f;
+								skyvis = (pcf && !beam_sky_proven)? PCFShadowSky (pos, l->sunnormals[j], pcfplane, pcf_cache, can_sun_tile_beam && tile->pcf_taps_all_empty): 1.0f;
 								if (skyvis <= 0.0f)
 								{
 									continue;
@@ -3825,6 +4276,14 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 							const bool adaptive_sky = adaptive_pcf && skylevel >= 5 && g_skyparents[skylevel] && !g_raybench;
 							const bool use_coarse_sky = (skylevel >= 5 && g_skyparents[skylevel] != NULL
 								&& !pcf && !g_raybench && g_opaque_face_count == 0 && num_models == 0);
+							const bool can_sky_tile_beam = tile && tile->face == texlightgap_surfacenum
+								&& !g_raybench && (!pcf || (can_pcf_beam && PreparePCFTileHull (tile, pcfplane)));
+							if (can_sky_tile_beam && (tile->sky_beam_light != l || (int)tile->sky_beam.size () != numsky))
+							{
+								tile->sky_beam_light = l;
+								tile->sky_beam.assign (numsky, BEAM_UNTRIED);
+							}
+							const bool has_opaque_sky = (g_opaque_face_count > 0 || num_models > 0);
 							unsigned int coarse_sky[9] = {0};
 							unsigned int coarse_blk[9] = {0};
 							int coarse_tested = 0, coarse_hits = 0;
@@ -3884,16 +4343,48 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 
 								if (need_trace)
 								{
-									// search back to see if we can hit a sky brush
-									VectorScale (skynormals[j], -BOGUS_RANGE, delta);
-									VectorAdd(pos, delta, delta);
+									signed char* const sb = can_sky_tile_beam ? &tile->sky_beam[j] : NULL;
+									bool hit_sky = false;
+									bool beam_sky_proven = false;
+									bool skip_opaque = false;
 									vec3_t skyhit;
-									VectorCopy (delta, skyhit);
-									if (g_raybench)
+
+									if (sb && *sb == BEAM_BLOCKED)
 									{
-										RayBenchCapture (pos, delta);
+										hit_sky = false;
 									}
-									const bool hit_sky = (TestLine(pos, delta, skyhit) == CONTENTS_SKY);
+									else if (sb && *sb == BEAM_CLEAR)
+									{
+										hit_sky = true;
+										beam_sky_proven = true;
+										skip_opaque = true;
+									}
+									else
+									{
+										// search back to see if we can hit a sky brush
+										vec3_t ray_vec;
+										VectorScale (skynormals[j], -BOGUS_RANGE, ray_vec);
+										VectorAdd (pos, ray_vec, delta);
+										VectorCopy (delta, skyhit);
+										if (g_raybench)
+										{
+											RayBenchCapture (pos, delta);
+										}
+										hit_sky = (TestLine (pos, delta, skyhit) == CONTENTS_SKY);
+										if (sb && *sb == BEAM_UNTRIED)
+										{
+											double sky_tmax = 1.0;
+											signed char proof = TestBeamSkyProof (tile->corners, 8, ray_vec, pos, delta, hit_sky, 256, &sky_tmax);
+											if (proof == BEAM_CLEAR && has_opaque_sky
+												&& SkyBeamMayHitOpaque (tile->hull_aabb_min, tile->hull_aabb_max, ray_vec, sky_tmax))
+											{
+												proof = SKYBEAM_CLEAR_NEED_OPAQUE;
+											}
+											*sb = proof;
+										}
+										beam_sky_proven = (sb && (*sb == BEAM_CLEAR || *sb == SKYBEAM_CLEAR_NEED_OPAQUE));
+										skip_opaque = (sb && *sb == BEAM_CLEAR);
+									}
 									if (use_coarse_sky && j < 258)
 									{
 										coarse_tested++;
@@ -3912,7 +4403,7 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 										continue;                                  // occluded
 									}
 
-									if (TestSegmentAgainstOpaqueList(pos,
+									if (has_opaque_sky && !skip_opaque && TestSegmentAgainstOpaqueList(pos,
 										skyhit
 										, transparency
 										, opaquestyle
@@ -3920,7 +4411,7 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 									{
 										continue;
 									}
-									skyvis = pcf && !skip_filter ? PCFShadowSky (pos, skynormals[j], pcfplane, pcf_cache) : 1.0f;
+									skyvis = (pcf && !skip_filter && !beam_sky_proven) ? PCFShadowSky (pos, skynormals[j], pcfplane, pcf_cache, can_sky_tile_beam && tile->pcf_taps_all_empty) : 1.0f;
 									if (adaptive_sky && j < 258 && skyvis == 1.0f)
 										coarse_sky[j >> 5] |= (1u << (j & 31));
 									if (skyvis <= 0.0f)
@@ -4227,9 +4718,21 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 								pcf_budget -= energy;
 								shadowvis = TestLine (pos, testline_origin) == CONTENTS_EMPTY ? 1.0f : 0.0f;
 							}
-							else if (can_pcf_beam && tl->beam != BEAM_MIXED
+							else if (can_pcf_beam
 								&& (l->type == emit_point || l->type == emit_spotlight) && PreparePCFTileHull(tile, pcfplane))
-								shadowvis = PCFShadowPoint (pos, testline_origin, pcfplane, pcf_cache, &tl->beam, tile->corners);
+							{
+								const bool taps_empty = tile->pcf_taps_all_empty;
+								if (tl->beam == BEAM_MIXED && tile_subq >= 0 && PreparePCFSubTileHull(tile, tile_subq, pcfplane))
+								{
+									const int start_node = TileLightStartNode (tl, tile, testline_origin);
+									shadowvis = PCFShadowPoint (pos, testline_origin, pcfplane, pcf_cache, &tl->subbeam[tile_subq], tile->sub_corners[tile_subq], start_node, taps_empty);
+								}
+								else
+								{
+									const int start_node = (tl->beam == BEAM_MIXED) ? TileLightStartNode (tl, tile, testline_origin) : 0;
+									shadowvis = PCFShadowPoint (pos, testline_origin, pcfplane, pcf_cache, &tl->beam, tile->corners, start_node, taps_empty);
+								}
+							}
 							else
 								shadowvis = PCFShadowPoint (pos, testline_origin, pcfplane, pcf_cache);
 							if (shadowvis <= 0.0f)
@@ -4245,8 +4748,16 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 							bool blocked;
 							if (beam)
 							{
-								const double apex[1][3] = {{l->origin[0], l->origin[1], l->origin[2]}};
-								blocked = BeamRayBlocked (pos, testline_origin, &tl->beam, tile->corners, 8, apex, 1);
+								if (tl->beam == BEAM_MIXED)
+								{
+									const int start_node = TileLightStartNode (tl, tile, testline_origin);
+									blocked = TestLineFromNode (start_node, pos, testline_origin) != CONTENTS_EMPTY;
+								}
+								else
+								{
+									const double apex[1][3] = {{l->origin[0], l->origin[1], l->origin[2]}};
+									blocked = BeamRayBlocked (pos, testline_origin, &tl->beam, tile->corners, 8, apex, 1);
+								}
 							}
 							else
 							{
@@ -4262,12 +4773,30 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 						vec3_t transparency = { 1.0f, 1.0f, 1.0f };
 						int opaquestyle = -1;
 						extern int num_models;
-						if ((g_opaque_face_count > 0 || num_models > 0) && TestSegmentAgainstOpaqueList (pos, 
-							testline_origin
-							, transparency
-							, opaquestyle))
+						if (g_opaque_face_count > 0 || num_models > 0)
 						{
-							continue;
+							bool need_opaque = true;
+							if (tl && testline_origin[0] == l->origin[0] && testline_origin[1] == l->origin[1] && testline_origin[2] == l->origin[2])
+							{
+								if (tl->opaque_state == 0)
+								{
+									vec3_t olo, ohi;
+									for (int k = 0; k < 3; k++)
+									{
+										olo[k] = qmin (tile->aabb_min[k], l->origin[k]);
+										ohi[k] = qmax (tile->aabb_max[k], l->origin[k]);
+									}
+									tl->opaque_state = SegmentBoxMayHitOpaque (olo, ohi) ? 2 : 1;
+								}
+								need_opaque = (tl->opaque_state != 1);
+							}
+							if (need_opaque && TestSegmentAgainstOpaqueList (pos, 
+								testline_origin
+								, transparency
+								, opaquestyle))
+							{
+								continue;
+							}
 						}
 						VectorMultiply (add, transparency, add);
 						if (pcf)
@@ -4371,7 +4900,14 @@ static void AddSamplesToPatches (const sample_t **samples, const unsigned char *
 	patch_t *patch;
 	int i, j, m, k;
 	int numtexwindings;
-	struct PatchFootprint { Winding *shape; vec3_t lo, hi; };
+	struct PatchEdge2D { vec_t nx, ny, dist; };
+	struct PatchFootprint
+	{
+		Winding *shape;
+		vec3_t lo, hi;
+		int numedges;
+		PatchEdge2D edges[16];
+	};
 	static thread_local std::vector<PatchFootprint> texwindings;
 
 	numtexwindings = 0;
@@ -4396,8 +4932,44 @@ static void AddSamplesToPatches (const sample_t **samples, const unsigned char *
 		}
 		w->RemoveColinearPoints ();
 		texwindings[j].shape = w;
+		texwindings[j].numedges = 0;
 		if (w->m_NumPoints)
+		{
 			w->getBounds (texwindings[j].lo, texwindings[j].hi);
+			if (w->m_NumPoints >= 3 && w->m_NumPoints <= 16)
+			{
+				const int npts = (int)w->m_NumPoints;
+				vec_t cx = 0.0, cy = 0.0;
+				for (int e = 0; e < npts; e++)
+				{
+					cx += w->m_Points[e][0];
+					cy += w->m_Points[e][1];
+				}
+				cx /= (vec_t)npts;
+				cy /= (vec_t)npts;
+				bool ok = true;
+				for (int e = 0; e < npts; e++)
+				{
+					const vec_t *p0 = w->m_Points[e];
+					const vec_t *p1 = w->m_Points[(e + 1) % npts];
+					const vec_t dx = p1[0] - p0[0];
+					const vec_t dy = p1[1] - p0[1];
+					const vec_t len = sqrt (dx * dx + dy * dy);
+					if (len <= ON_EPSILON) { ok = false; break; }
+					vec_t nx = -dy / len;
+					vec_t ny = dx / len;
+					vec_t d = nx * p0[0] + ny * p0[1];
+					const vec_t cd = nx * cx + ny * cy - d;
+					if (fabs (cd) <= ON_EPSILON) { ok = false; break; }
+					if (cd < 0.0) { nx = -nx; ny = -ny; d = -d; }
+					texwindings[j].edges[e] = { nx, ny, d };
+				}
+				if (ok)
+				{
+					texwindings[j].numedges = npts;
+				}
+			}
+		}
 	}
 	
 	for (i = 0; i < l->numsurfpt; i++)
@@ -4406,20 +4978,24 @@ static void AddSamplesToPatches (const sample_t **samples, const unsigned char *
 		vec_t s_vec, t_vec;
 		s_vec = l->texmins[0] * TEXTURE_STEP + (i % (l->texsize[0] + 1)) * TEXTURE_STEP;
 		t_vec = l->texmins[1] * TEXTURE_STEP + (i / (l->texsize[0] + 1)) * TEXTURE_STEP;
+		const vec_t s_lo = s_vec - 0.5f * TEXTURE_STEP;
+		const vec_t s_hi = s_vec + 0.5f * TEXTURE_STEP;
+		const vec_t t_lo = t_vec - 0.5f * TEXTURE_STEP;
+		const vec_t t_hi = t_vec + 0.5f * TEXTURE_STEP;
 
 		dplane_t clipplanes[4];
 		VectorClear (clipplanes[0].normal);
 		clipplanes[0].normal[0] = 1;
-		clipplanes[0].dist = s_vec - 0.5 * TEXTURE_STEP;
+		clipplanes[0].dist = s_lo;
 		VectorClear (clipplanes[1].normal);
 		clipplanes[1].normal[0] = -1;
-		clipplanes[1].dist = -(s_vec + 0.5 * TEXTURE_STEP);
+		clipplanes[1].dist = -s_hi;
 		VectorClear (clipplanes[2].normal);
 		clipplanes[2].normal[1] = 1;
-		clipplanes[2].dist = t_vec - 0.5 * TEXTURE_STEP;
+		clipplanes[2].dist = t_lo;
 		VectorClear (clipplanes[3].normal);
 		clipplanes[3].normal[1] = -1;
-		clipplanes[3].dist = -(t_vec + 0.5 * TEXTURE_STEP);
+		clipplanes[3].dist = -t_hi;
 
 		// clip each patch
 		for (j = 0, patch = g_face_patches[facenum]; j < numtexwindings; j++, patch = patch->next)
@@ -4428,24 +5004,67 @@ static void AddSamplesToPatches (const sample_t **samples, const unsigned char *
 			// original four clips and patch accumulation order.
 			const auto &footprint = texwindings[j];
 			if (!footprint.shape->m_NumPoints ||
-				footprint.hi[0] < clipplanes[0].dist - ON_EPSILON ||
-				footprint.lo[0] > -clipplanes[1].dist + ON_EPSILON ||
-				footprint.hi[1] < clipplanes[2].dist - ON_EPSILON ||
-				footprint.lo[1] > -clipplanes[3].dist + ON_EPSILON)
+				footprint.hi[0] < s_lo - ON_EPSILON ||
+				footprint.lo[0] > s_hi + ON_EPSILON ||
+				footprint.hi[1] < t_lo - ON_EPSILON ||
+				footprint.lo[1] > t_hi + ON_EPSILON)
 				continue;
-			Winding clipped (*footprint.shape);
-			Winding *w = &clipped;
-			for (k = 0; k < 4; k++)
+
+			vec_t area = 0.0;
+			bool has_area = false;
+			if (footprint.numedges > 0)
 			{
-				if (w->m_NumPoints)
+				const vec_t margin = 2 * ON_EPSILON;
+				bool cell_inside = true;
+				bool cell_outside = false;
+				for (int e = 0; e < footprint.numedges; e++)
 				{
-					w->Clip (clipplanes[k], false);
+					const vec_t nx = footprint.edges[e].nx;
+					const vec_t ny = footprint.edges[e].ny;
+					const vec_t d = footprint.edges[e].dist;
+					const vec_t max_dot = (nx > 0 ? nx * s_hi : nx * s_lo) + (ny > 0 ? ny * t_hi : ny * t_lo) - d;
+					if (max_dot < -margin)
+					{
+						cell_outside = true;
+						break;
+					}
+					if (cell_inside)
+					{
+						const vec_t min_dot = (nx > 0 ? nx * s_lo : nx * s_hi) + (ny > 0 ? ny * t_lo : ny * t_hi) - d;
+						if (min_dot <= margin)
+						{
+							cell_inside = false;
+						}
+					}
+				}
+				if (cell_outside)
+					continue;
+				if (cell_inside)
+				{
+					area = 1.0;
+					has_area = true;
 				}
 			}
-			if (w->m_NumPoints)
+			if (!has_area)
+			{
+				Winding clipped (*footprint.shape);
+				Winding *w = &clipped;
+				for (k = 0; k < 4; k++)
+				{
+					if (w->m_NumPoints)
+					{
+						w->Clip (clipplanes[k], false);
+					}
+				}
+				if (w->m_NumPoints)
+				{
+					area = w->getArea () / (TEXTURE_STEP * TEXTURE_STEP);
+					has_area = true;
+				}
+			}
+			if (has_area)
 			{
 				// add sample to patch
-				vec_t area = w->getArea () / (TEXTURE_STEP * TEXTURE_STEP);
 				patch->samples += area;
 				for (m = 0; m < ALLSTYLES && styles[m] != 255; m++)
 				{
@@ -4913,7 +5532,7 @@ static void FillAdaptiveInterpolated (lightinfo_t *l, const unsigned char *lmfla
 // Reuse the ordered weighted ray list while still tracing from each sample.
 struct AORay
 {
-	unsigned int direction, octant;
+	unsigned int direction, octant, cone;
 	vec_t weight;
 };
 
@@ -4921,11 +5540,37 @@ struct AORaySchedule
 {
 	vec3_t normal, dirmin, dirmax;
 	vec3_t octant_min[8], octant_max[8];
+	vec3_t octant_end_min[8], octant_end_max[8];
+	vec3_t cone_min[48], cone_max[48];
+	vec3_t cone_end_min[48], cone_end_max[48];
 	std::vector<AORay> rays;
+	std::vector<vec_t> dir_axis[3];
+	std::vector<vec_t> ray_weight;
 	vec_t total = 0, minweight = 0;
 	int level = 0;
 	bool valid = false;
 };
+
+static inline unsigned AORayCone(const vec3_t d, unsigned octant)
+{
+	const vec_t ax = fabs(d[0]);
+	const vec_t ay = fabs(d[1]);
+	const vec_t az = fabs(d[2]);
+	unsigned sector;
+	if (ax >= ay)
+	{
+		if (ay >= az) sector = 0;
+		else if (ax >= az) sector = 1;
+		else sector = 5;
+	}
+	else
+	{
+		if (ax >= az) sector = 2;
+		else if (ay >= az) sector = 3;
+		else sector = 4;
+	}
+	return octant * 6u + sector;
+}
 
 static const AORaySchedule& GetAORaySchedule(const vec3_t normal)
 {
@@ -4958,6 +5603,15 @@ static const AORaySchedule& GetAORaySchedule(const vec3_t normal)
 	{
 		VectorClear(e.octant_min[i]);
 		VectorClear(e.octant_max[i]);
+		e.octant_end_min[i][0] = e.octant_end_min[i][1] = e.octant_end_min[i][2] = 1e30f;
+		e.octant_end_max[i][0] = e.octant_end_max[i][1] = e.octant_end_max[i][2] = -1e30f;
+	}
+	for (unsigned i = 0; i < 48; ++i)
+	{
+		VectorClear(e.cone_min[i]);
+		VectorClear(e.cone_max[i]);
+		e.cone_end_min[i][0] = e.cone_end_min[i][1] = e.cone_end_min[i][2] = 1e30f;
+		e.cone_end_max[i][0] = e.cone_end_max[i][1] = e.cone_end_max[i][2] = -1e30f;
 	}
 	e.rays.clear();
 	e.total = 0;
@@ -4970,7 +5624,8 @@ static const AORaySchedule& GetAORaySchedule(const vec3_t normal)
 		e.total += weight;
 		const unsigned octant = (dirs[i][0] < 0 ? 1u : 0u) |
 			(dirs[i][1] < 0 ? 2u : 0u) | (dirs[i][2] < 0 ? 4u : 0u);
-		e.rays.push_back({static_cast<unsigned>(i), octant, weight});
+		const unsigned cone = AORayCone(dirs[i], octant);
+		e.rays.push_back({static_cast<unsigned>(i), octant, cone, weight});
 	}
 	const vec_t cutoff = g_ao_minweight * e.total / qmax(static_cast<int>(e.rays.size()), 1);
 	size_t kept = 0;
@@ -4985,28 +5640,33 @@ static const AORaySchedule& GetAORaySchedule(const vec3_t normal)
 			e.dirmax[k] = qmax(e.dirmax[k], d);
 			e.octant_min[ray.octant][k] = qmin(e.octant_min[ray.octant][k], d);
 			e.octant_max[ray.octant][k] = qmax(e.octant_max[ray.octant][k], d);
+			e.octant_end_min[ray.octant][k] = qmin(e.octant_end_min[ray.octant][k], d);
+			e.octant_end_max[ray.octant][k] = qmax(e.octant_end_max[ray.octant][k], d);
+			e.cone_min[ray.cone][k] = qmin(e.cone_min[ray.cone][k], d);
+			e.cone_max[ray.cone][k] = qmax(e.cone_max[ray.cone][k], d);
+			e.cone_end_min[ray.cone][k] = qmin(e.cone_end_min[ray.cone][k], d);
+			e.cone_end_max[ray.cone][k] = qmax(e.cone_end_max[ray.cone][k], d);
 		}
 		e.rays[kept++] = ray;
 	}
 	e.rays.resize(kept);
+	e.dir_axis[0].resize(kept);
+	e.dir_axis[1].resize(kept);
+	e.dir_axis[2].resize(kept);
+	e.ray_weight.resize(kept);
+	for (size_t i = 0; i < kept; ++i)
+	{
+		const vec_t* d = dirs[e.rays[i].direction];
+		e.dir_axis[0][i] = d[0];
+		e.dir_axis[1][i] = d[1];
+		e.dir_axis[2][i] = d[2];
+		e.ray_weight[i] = e.rays[i].weight;
+	}
 	return e;
 }
 
-static vec_t AmbientOcclusionAlpha (const vec3_t spot, const vec3_t pointnormal)
+static vec_t AmbientOcclusionAlpha (const vec3_t spot, const vec3_t pointnormal, gathertile_t *tile = NULL)
 {
-	// Exact BSP sphere classification + opaque/studio AABB check:
-	// - If the entire g_ao_scale sphere lies strictly inside a single non-solid
-	//   BSP leaf and no opaque brush/studio model is within g_ao_scale, every AO
-	//   ray is mathematically guaranteed to miss -> return 0.0 immediately.
-	// - Otherwise start every world AO ray from ao_root (lowest enclosing tnode)
-	//   instead of world root 0.
-	const bool check_opaque = StudioSphereNearAny (spot, g_ao_scale);
-	int ao_root = FindTnodeForSphere (spot, g_ao_scale);
-	if (ao_root < 0 && ao_root != CONTENTS_SOLID && !check_opaque)
-	{
-		return 0.0;
-	}
-
 	// Diagnostic switch for exact same-binary comparisons. The legacy path
 	// also handles exceptional normals without caching them.
 	static const bool schedule_enabled = [] {
@@ -5019,49 +5679,411 @@ static vec_t AmbientOcclusionAlpha (const vec3_t spot, const vec3_t pointnormal)
 		const AORaySchedule& batch = GetAORaySchedule(pointnormal);
 		if (batch.total <= 0 || batch.rays.empty())
 			return 0.0;
-		vec3_t mins, maxs;
-		VectorMA(spot, g_ao_scale, batch.dirmin, mins);
-		VectorMA(spot, g_ao_scale, batch.dirmax, maxs);
-		ao_root = RefineTnodeForAxialBounds(ao_root, mins, maxs);
-		if (ao_root < 0 && ao_root != CONTENTS_SOLID && !check_opaque)
-			return 0.0;
+
+		// Tile-wide AO pre-classification for flat tiles sharing an exact normal.
+		bool use_tile_ao = false;
+		if (tile && tile->uniform_normal)
+		{
+			if (tile->ao_state == 0)
+			{
+				const vec3_t tcenter = {(vec_t)tile->center[0], (vec_t)tile->center[1], (vec_t)tile->center[2]};
+				tile->ao_check_opaque = StudioSphereNearAny(tcenter, (vec_t)tile->radius + g_ao_scale);
+				VectorCopy(pointnormal, tile->ao_normal);
+				vec3_t tmins, tmaxs;
+				for (int k = 0; k < 3; ++k)
+				{
+					tmins[k] = tile->aabb_min[k] + g_ao_scale * batch.dirmin[k];
+					tmaxs[k] = tile->aabb_max[k] + g_ao_scale * batch.dirmax[k];
+				}
+				tile->ao_root = ClassifyAOBoxFast(0, tmins, tmaxs, tmins, tmaxs, 24, 0);
+				tile->ao_root_is_single = (tile->ao_root >= 0)
+					? TryClassifyAOSingleWall(tile->ao_root, tile->aabb_min, tile->aabb_max, tmins, tmaxs, tile->ao_root_stn, 16)
+					: false;
+				tile->ao_oct_resolved = 0;
+				tile->ao_oct_is_single = 0;
+				tile->ao_cone_resolved = 0;
+				tile->ao_cone_is_single = 0;
+				if (tile->ao_root < 0 && tile->ao_root != CONTENTS_SOLID && !tile->ao_check_opaque)
+					tile->ao_state = 1; // entire tile proven AO == 0
+				else
+					tile->ao_state = 2;
+			}
+			if (tile->ao_state == 1 && tile->ao_normal[0] == pointnormal[0]
+				&& tile->ao_normal[1] == pointnormal[1] && tile->ao_normal[2] == pointnormal[2])
+			{
+				return 0.0;
+			}
+			use_tile_ao = (tile->ao_state == 2 && tile->ao_normal[0] == pointnormal[0]
+				&& tile->ao_normal[1] == pointnormal[1] && tile->ao_normal[2] == pointnormal[2]);
+		}
+
+		const bool check_opaque = (use_tile_ao && !tile->ao_check_opaque)
+			? false
+			: StudioSphereNearAny(spot, g_ao_scale);
 
 		const vec3_t* dirs = g_skynormals[g_ao_level];
 		const vec_t saturlimit = batch.total * (1.0 - AO_SATURATION_EPSILON);
 		vec_t occluded = 0;
-		// First descend together, then refine once per spatial octant.
-		// Iterate in the original ray order so weights and the saturation
-		// check keep the same arithmetic, even when one octant is all clear.
-		const bool use_octants = ao_root >= 0 && batch.rays.size() >= 64;
-		int roots[8] = {};
-		unsigned resolved = 0;
+
+		auto eval_single_tnode_solid = [](const single_tnode_t& stn, float front, float back) -> bool
+		{
+			if (front > ON_EPSILON / 2 && back > ON_EPSILON / 2)
+				return stn.c0 == CONTENTS_SOLID;
+			if (front < -ON_EPSILON / 2 && back < -ON_EPSILON / 2)
+				return stn.c1 == CONTENTS_SOLID;
+			if (fabs(front) <= ON_EPSILON && fabs(back) <= ON_EPSILON)
+			{
+				if (stn.c0 == CONTENTS_SOLID || stn.c1 == CONTENTS_SOLID)
+					return true;
+				if (stn.c0 == CONTENTS_SKY || stn.c1 == CONTENTS_SKY)
+					return false;
+				return stn.c0 != stn.c1;
+			}
+			const int side = (front - back) < 0;
+			const int c_near = side ? stn.c1 : stn.c0;
+			const int c_far = side ? stn.c0 : stn.c1;
+			if (c_near == CONTENTS_SOLID)
+				return true;
+			if (c_near == CONTENTS_SKY)
+				return false;
+			if (c_far == CONTENTS_SOLID)
+				return true;
+			if (c_far == CONTENTS_SKY)
+				return false;
+			return c_far != c_near;
+		};
+
+		auto run_single_wall_ao = [&](const single_tnode_t& root_stn) -> vec_t
+		{
+			if (root_stn.type < plane_anyx)
+			{
+				const int axis = root_stn.type;
+				const vec_t s_a = spot[axis];
+				const float dist = root_stn.dist;
+				const float lo = (float)((s_a + g_ao_scale * batch.dirmin[axis]) - dist);
+				const float hi = (float)((s_a + g_ao_scale * batch.dirmax[axis]) - dist);
+				if (lo > ON_EPSILON / 2 && root_stn.c0 != CONTENTS_SOLID)
+					return 0.0;
+				if (hi < -ON_EPSILON / 2 && root_stn.c1 != CONTENTS_SOLID)
+					return 0.0;
+				const float front = (float)(s_a - dist);
+				const size_t nrays = batch.rays.size();
+				const vec_t* da = batch.dir_axis[axis].data();
+				const vec_t* rw = batch.ray_weight.data();
+				if (root_stn.c0 != CONTENTS_SOLID && root_stn.c0 != CONTENTS_SKY
+					&& root_stn.c1 == CONTENTS_SOLID && front > ON_EPSILON / 2)
+				{
+					for (size_t ri = 0; ri < nrays; ++ri)
+					{
+						const float back = (float)((s_a + g_ao_scale * da[ri]) - dist);
+						if (back <= ON_EPSILON / 2)
+							occluded += rw[ri];
+					}
+					if (occluded >= saturlimit)
+						occluded = batch.total;
+				}
+				else if (root_stn.c0 == CONTENTS_SOLID && root_stn.c1 != CONTENTS_SOLID
+					&& root_stn.c1 != CONTENTS_SKY && front < -ON_EPSILON / 2)
+				{
+					for (size_t ri = 0; ri < nrays; ++ri)
+					{
+						const float back = (float)((s_a + g_ao_scale * da[ri]) - dist);
+						if (back >= -ON_EPSILON / 2)
+							occluded += rw[ri];
+					}
+					if (occluded >= saturlimit)
+						occluded = batch.total;
+				}
+				else
+				{
+					for (size_t ri = 0; ri < nrays; ++ri)
+					{
+						const float back = (float)((s_a + g_ao_scale * da[ri]) - dist);
+						if (eval_single_tnode_solid(root_stn, front, back))
+							occluded += rw[ri];
+					}
+					if (occluded >= saturlimit)
+						occluded = batch.total;
+				}
+			}
+			else
+			{
+				const vec_t n0 = root_stn.normal[0], n1 = root_stn.normal[1], n2 = root_stn.normal[2];
+				const float dist = root_stn.dist;
+				const float front = (float)((spot[0] * n0 + spot[1] * n1 + spot[2] * n2) - dist);
+				for (const AORay& ray : batch.rays)
+				{
+					const vec_t* d = dirs[ray.direction];
+					const vec_t d0 = spot[0] + g_ao_scale * d[0];
+					const vec_t d1 = spot[1] + g_ao_scale * d[1];
+					const vec_t d2 = spot[2] + g_ao_scale * d[2];
+					const float back = (float)((d0 * n0 + d1 * n1 + d2 * n2) - dist);
+					if (eval_single_tnode_solid(root_stn, front, back))
+					{
+						occluded += ray.weight;
+						if (occluded >= saturlimit)
+						{
+							occluded = batch.total;
+							break;
+						}
+					}
+				}
+			}
+			vec_t occlusion = occluded / batch.total;
+			if (g_ao_gain != 1.0)
+				occlusion = pow(occlusion, g_ao_gain);
+			return occlusion * g_ao_opacity;
+		};
+
+		if (!check_opaque && use_tile_ao && tile->ao_root_is_single)
+		{
+			return run_single_wall_ao(tile->ao_root_stn);
+		}
+
+		vec3_t mins, maxs, emins, emaxs;
+		VectorMA(spot, g_ao_scale, batch.dirmin, mins);
+		VectorMA(spot, g_ao_scale, batch.dirmax, maxs);
+		int ao_root = use_tile_ao ? tile->ao_root : 0;
+		if (ao_root >= 0)
+		{
+			ao_root = ClassifyAOBoxFast(ao_root, mins, maxs, mins, maxs, 16, 0);
+		}
+		if (ao_root < 0 && ao_root != CONTENTS_SOLID && !check_opaque)
+			return 0.0;
+
+		// Ultra-fast inline single-wall path: when the entire AO hemisphere only
+		// touches one effective wall plane (including virtual leaf-pair subtrees),
+		// bypass octant/cone classification and evaluate every ray in registers.
+		single_tnode_t root_stn;
+		if (!check_opaque && ao_root >= 0 && TryClassifyAOSingleWall(ao_root, spot, spot, mins, maxs, root_stn, 12))
+		{
+			return run_single_wall_ao(root_stn);
+		}
+
+		// Hierarchical octant -> 48 sub-cone culling with endpoint-solid and virtual single-wall proofs.
+		// Iterate in the exact original ray order so weights and saturation keep identical math.
+		const bool use_octants = ao_root >= 0 && batch.rays.size() >= 16;
+		const bool use_cones = ao_root >= 0 && batch.rays.size() >= 96;
+		int oct_roots[8] = {};
+		unsigned oct_resolved = 0;
+		single_tnode_t oct_single[8];
+		float oct_front[8];
+		unsigned oct_is_single = 0;
+		int cone_roots[48] = {};
+		unsigned long long cone_resolved = 0;
+		single_tnode_t cone_single[48];
+		float cone_front[48];
+		unsigned long long cone_is_single = 0;
+
 		for (const AORay& ray : batch.rays)
 		{
 			int node = ao_root;
+			const single_tnode_t* active_stn = NULL;
+			float active_front = 0.0f;
 			if (use_octants)
 			{
-				const unsigned bit = 1u << ray.octant;
-				if (!(resolved & bit))
+				const unsigned obit = 1u << ray.octant;
+				if (!(oct_resolved & obit))
 				{
-					VectorMA(spot, g_ao_scale, batch.octant_min[ray.octant], mins);
-					VectorMA(spot, g_ao_scale, batch.octant_max[ray.octant], maxs);
-					roots[ray.octant] = RefineTnodeForAxialBounds(ao_root, mins, maxs);
-					resolved |= bit;
+					int start_n = ao_root;
+					bool got_tile_single = false;
+					if (use_tile_ao && tile->ao_root >= 0)
+					{
+						if (!(tile->ao_oct_resolved & obit))
+						{
+							vec3_t tmins, tmaxs, temins, temaxs;
+							for (int k = 0; k < 3; ++k)
+							{
+								tmins[k] = tile->aabb_min[k] + g_ao_scale * batch.octant_min[ray.octant][k];
+								tmaxs[k] = tile->aabb_max[k] + g_ao_scale * batch.octant_max[ray.octant][k];
+								temins[k] = tile->aabb_min[k] + g_ao_scale * batch.octant_end_min[ray.octant][k];
+								temaxs[k] = tile->aabb_max[k] + g_ao_scale * batch.octant_end_max[ray.octant][k];
+							}
+							const int orn = ClassifyAOBoxFast(tile->ao_root, tmins, tmaxs, temins, temaxs, 16, 6);
+							tile->ao_oct_roots[ray.octant] = orn;
+							if (orn >= 0 && TryClassifyAOSingleWall(orn, tile->aabb_min, tile->aabb_max, tmins, tmaxs, tile->ao_oct_stn[ray.octant], 12))
+								tile->ao_oct_is_single |= obit;
+							tile->ao_oct_resolved |= obit;
+						}
+						if (tile->ao_oct_is_single & obit)
+						{
+							oct_roots[ray.octant] = tile->ao_oct_roots[ray.octant];
+							oct_single[ray.octant] = tile->ao_oct_stn[ray.octant];
+							const single_tnode_t& stn = oct_single[ray.octant];
+							oct_front[ray.octant] = (stn.type < plane_anyx)
+								? (float)(spot[stn.type] - stn.dist)
+								: (float)((spot[0] * stn.normal[0] + spot[1] * stn.normal[1] + spot[2] * stn.normal[2]) - stn.dist);
+							oct_is_single |= obit;
+							got_tile_single = true;
+						}
+						else
+						{
+							const int tn = tile->ao_oct_roots[ray.octant];
+							if (tn < 0)
+								start_n = tn;
+							else if (tn > start_n)
+								start_n = tn;
+						}
+					}
+					if (!got_tile_single)
+					{
+						if (start_n >= 0)
+						{
+							VectorMA(spot, g_ao_scale, batch.octant_min[ray.octant], mins);
+							VectorMA(spot, g_ao_scale, batch.octant_max[ray.octant], maxs);
+							VectorMA(spot, g_ao_scale, batch.octant_end_min[ray.octant], emins);
+							VectorMA(spot, g_ao_scale, batch.octant_end_max[ray.octant], emaxs);
+							oct_roots[ray.octant] = ClassifyAOBoxFast(start_n, mins, maxs, emins, emaxs, 12, 4);
+							if (oct_roots[ray.octant] >= 0
+								&& TryClassifyAOSingleWall(oct_roots[ray.octant], spot, spot, mins, maxs, oct_single[ray.octant], 10))
+							{
+								const single_tnode_t& stn = oct_single[ray.octant];
+								oct_front[ray.octant] = (stn.type < plane_anyx)
+									? (float)(spot[stn.type] - stn.dist)
+									: (float)((spot[0] * stn.normal[0] + spot[1] * stn.normal[1] + spot[2] * stn.normal[2]) - stn.dist);
+								oct_is_single |= obit;
+							}
+						}
+						else
+						{
+							oct_roots[ray.octant] = start_n;
+						}
+					}
+					oct_resolved |= obit;
 				}
-				node = roots[ray.octant];
+				node = oct_roots[ray.octant];
+				if (oct_is_single & obit)
+				{
+					active_stn = &oct_single[ray.octant];
+					active_front = oct_front[ray.octant];
+				}
+			}
+			if (use_cones && node >= 0 && !active_stn)
+			{
+				const unsigned long long cbit = 1ULL << ray.cone;
+				if (!(cone_resolved & cbit))
+				{
+					int start_n = node;
+					bool got_tile_single = false;
+					if (use_tile_ao && tile->ao_oct_roots[ray.octant] >= 0)
+					{
+						if (!(tile->ao_cone_resolved & cbit))
+						{
+							vec3_t tmins, tmaxs, temins, temaxs;
+							for (int k = 0; k < 3; ++k)
+							{
+								tmins[k] = tile->aabb_min[k] + g_ao_scale * batch.cone_min[ray.cone][k];
+								tmaxs[k] = tile->aabb_max[k] + g_ao_scale * batch.cone_max[ray.cone][k];
+								temins[k] = tile->aabb_min[k] + g_ao_scale * batch.cone_end_min[ray.cone][k];
+								temaxs[k] = tile->aabb_max[k] + g_ao_scale * batch.cone_end_max[ray.cone][k];
+							}
+							const int crn = ClassifyAOBoxFast(tile->ao_oct_roots[ray.octant], tmins, tmaxs, temins, temaxs, 12, 6);
+							tile->ao_cone_roots[ray.cone] = crn;
+							if (crn >= 0 && TryClassifyAOSingleWall(crn, tile->aabb_min, tile->aabb_max, tmins, tmaxs, tile->ao_cone_stn[ray.cone], 10))
+								tile->ao_cone_is_single |= cbit;
+							tile->ao_cone_resolved |= cbit;
+						}
+						if (tile->ao_cone_is_single & cbit)
+						{
+							cone_roots[ray.cone] = tile->ao_cone_roots[ray.cone];
+							cone_single[ray.cone] = tile->ao_cone_stn[ray.cone];
+							const single_tnode_t& stn = cone_single[ray.cone];
+							cone_front[ray.cone] = (stn.type < plane_anyx)
+								? (float)(spot[stn.type] - stn.dist)
+								: (float)((spot[0] * stn.normal[0] + spot[1] * stn.normal[1] + spot[2] * stn.normal[2]) - stn.dist);
+							cone_is_single |= cbit;
+							got_tile_single = true;
+						}
+						else
+						{
+							const int tn = tile->ao_cone_roots[ray.cone];
+							if (tn < 0)
+								start_n = tn;
+							else if (tn > start_n)
+								start_n = tn;
+						}
+					}
+					if (!got_tile_single)
+					{
+						if (start_n >= 0)
+						{
+							VectorMA(spot, g_ao_scale, batch.cone_min[ray.cone], mins);
+							VectorMA(spot, g_ao_scale, batch.cone_max[ray.cone], maxs);
+							VectorMA(spot, g_ao_scale, batch.cone_end_min[ray.cone], emins);
+							VectorMA(spot, g_ao_scale, batch.cone_end_max[ray.cone], emaxs);
+							cone_roots[ray.cone] = ClassifyAOBoxFast(start_n, mins, maxs, emins, emaxs, 8, 4);
+							if (cone_roots[ray.cone] >= 0
+								&& TryClassifyAOSingleWall(cone_roots[ray.cone], spot, spot, mins, maxs, cone_single[ray.cone], 8))
+							{
+								const single_tnode_t& stn = cone_single[ray.cone];
+								cone_front[ray.cone] = (stn.type < plane_anyx)
+									? (float)(spot[stn.type] - stn.dist)
+									: (float)((spot[0] * stn.normal[0] + spot[1] * stn.normal[1] + spot[2] * stn.normal[2]) - stn.dist);
+								cone_is_single |= cbit;
+							}
+						}
+						else
+						{
+							cone_roots[ray.cone] = start_n;
+						}
+					}
+					cone_resolved |= cbit;
+				}
+				node = cone_roots[ray.cone];
+				if (cone_is_single & cbit)
+				{
+					active_stn = &cone_single[ray.cone];
+					active_front = cone_front[ray.cone];
+				}
 			}
 			if (node < 0 && node != CONTENTS_SOLID && !check_opaque)
 				continue;
-			vec3_t dest;
-			VectorMA(spot, g_ao_scale, dirs[ray.direction], dest);
-			bool hit = (node < 0) ? (node == CONTENTS_SOLID)
-				: (TestLineFromNode(node, spot, dest) == CONTENTS_SOLID);
+			bool hit;
+			if (node < 0)
+			{
+				hit = (node == CONTENTS_SOLID);
+			}
+			else if (active_stn)
+			{
+				const single_tnode_t& stn = *active_stn;
+				const vec_t* d = dirs[ray.direction];
+				float back;
+				if (stn.type < plane_anyx)
+				{
+					const int axis = stn.type;
+					back = (float)((spot[axis] + g_ao_scale * d[axis]) - stn.dist);
+				}
+				else
+				{
+					const vec_t d0 = spot[0] + g_ao_scale * d[0];
+					const vec_t d1 = spot[1] + g_ao_scale * d[1];
+					const vec_t d2 = spot[2] + g_ao_scale * d[2];
+					back = (float)((d0 * stn.normal[0] + d1 * stn.normal[1] + d2 * stn.normal[2]) - stn.dist);
+				}
+				hit = eval_single_tnode_solid(stn, active_front, back);
+			}
+			else
+			{
+				vec3_t dest;
+				VectorMA(spot, g_ao_scale, dirs[ray.direction], dest);
+				hit = TestLineSolidFromNode(node, spot, dest);
+				if (!hit && check_opaque)
+				{
+					vec3_t transparency;
+					int opaquestyle;
+					hit = TestSegmentAgainstOpaqueList(spot, dest, transparency, opaquestyle);
+				}
+				goto apply_hit;
+			}
 			if (!hit && check_opaque)
 			{
+				vec3_t dest;
+				VectorMA(spot, g_ao_scale, dirs[ray.direction], dest);
 				vec3_t transparency;
 				int opaquestyle;
 				hit = TestSegmentAgainstOpaqueList(spot, dest, transparency, opaquestyle);
 			}
+		apply_hit:
 			if (hit)
 			{
 				occluded += ray.weight;
@@ -5076,6 +6098,13 @@ static vec_t AmbientOcclusionAlpha (const vec3_t spot, const vec3_t pointnormal)
 		if (g_ao_gain != 1.0)
 			occlusion = pow(occlusion, g_ao_gain);
 		return occlusion * g_ao_opacity;
+	}
+
+	const bool check_opaque = StudioSphereNearAny (spot, g_ao_scale);
+	int ao_root = FindTnodeForSphere (spot, g_ao_scale);
+	if (ao_root < 0 && ao_root != CONTENTS_SOLID && !check_opaque)
+	{
+		return 0.0;
 	}
 
 	const vec3_t *aonormals = g_skynormals[g_ao_level];
@@ -5143,9 +6172,9 @@ static vec_t AmbientOcclusionAlpha (const vec3_t spot, const vec3_t pointnormal)
 // -ao as upstream: darken the direct light gathered for this sample, except what came
 // from texlights on occluding faces (emitterlight)
 static void ApplyAmbientOcclusion (const vec3_t spot, const vec3_t pointnormal, vec3_t *sampled,
-	const vec3_t *emitterlight, const byte *styles)
+	const vec3_t *emitterlight, const byte *styles, gathertile_t *tile = NULL)
 {
-	const vec_t alpha = AmbientOcclusionAlpha (spot, pointnormal);
+	const vec_t alpha = AmbientOcclusionAlpha (spot, pointnormal, tile);
 	if (alpha <= 0.0)
 	{
 		return;
@@ -5174,30 +6203,8 @@ static void ApplyAmbientOcclusion (const vec3_t spot, const vec3_t pointnormal, 
 	}
 }
 
-// What CalcLightmap works out for one lmcache point before it gathers light:
-// the preparation is done for the whole face first, so that the samples can be
-// grouped into blocks (gathertile_t) before any of them gathers.
-typedef struct
-{
-	vec3_t			spot;
-	vec3_t			pointnormal;
-	vec3_t			spot2;
-	vec3_t			pointnormal2;
-	int				surface;
-	int				visofs;
-	int				visofs2;
-	bool			blocked;
-	bool			nudged;
-}
-lmsample_t;
-
 static thread_local std::vector<lmsample_t> t_lmsamples;
 static thread_local std::vector<gathertile_t> t_gathertiles;
-
-// Side of a block, in lmcache points. With -extra that is 8/3 luxels: small
-// enough that a block's box stays close to its samples, big enough that one
-// proof or one light list serves dozens of them.
-#define GATHERTILE_SIDE 8
 
 // Fills t_gathertiles with the blocks of a face: a box around each block's
 // samples, on the axes of the face plane, and the spread of their normals.
@@ -5248,26 +6255,69 @@ static void BuildGatherTiles (const lightinfo_t *l, const std::vector<lmsample_t
 			memcpy (tile.axis, axis, sizeof (axis));
 			tile.step = step;
 			tile.face = l->surfnum;
+			tile.prep_ptr = prep.data ();
+			tile.prep_w = w;
+			tile.prep_h = h;
+			tile.tile_x0 = tx * GATHERTILE_SIDE;
+			tile.tile_y0 = ty * GATHERTILE_SIDE;
 			tile.pcf_hull = 0;
+			tile.pcf_taps_all_empty = false;
+			tile.sub_pcf_hull[0] = tile.sub_pcf_hull[1] = tile.sub_pcf_hull[2] = tile.sub_pcf_hull[3] = 0;
+			for (int q = 0; q < 4; q++)
+			{
+				tile.sub_lo[q][0] = tile.sub_lo[q][1] = tile.sub_lo[q][2] = 1e30;
+				tile.sub_hi[q][0] = tile.sub_hi[q][1] = tile.sub_hi[q][2] = -1e30;
+			}
 			tile.key = 0;
 			tile.lights.clear ();
+			tile.ao_state = 0;
+			tile.ao_check_opaque = false;
+			tile.ao_root = 0;
+			tile.ao_root_is_single = false;
+			tile.ao_oct_resolved = 0;
+			tile.ao_oct_is_single = 0;
+			tile.ao_cone_resolved = 0;
+			tile.ao_cone_is_single = 0;
+			tile.sun_beam_light = NULL;
+			tile.sky_beam_light = NULL;
+			tile.sky_beam.clear ();
+			tile.sun_beam.clear ();
 			double lo[3] = {1e30, 1e30, 1e30}, hi[3] = {-1e30, -1e30, -1e30};
+			vec3_t wmin = {1e30f, 1e30f, 1e30f}, wmax = {-1e30f, -1e30f, -1e30f};
 			double nsum[3] = {0, 0, 0};
+			vec3_t first_n = {0, 0, 0};
+			bool uniform_n = true;
 			int count = 0;
-			for (int y = ty * GATHERTILE_SIDE; y < qmin (h, (ty + 1) * GATHERTILE_SIDE); y++)
+			const int y0 = ty * GATHERTILE_SIDE;
+			const int x0 = tx * GATHERTILE_SIDE;
+			for (int y = y0; y < qmin (h, y0 + GATHERTILE_SIDE); y++)
 			{
-				for (int x = tx * GATHERTILE_SIDE; x < qmin (w, (tx + 1) * GATHERTILE_SIDE); x++)
+				const int qy = ((y - y0) >= (GATHERTILE_SIDE / 2)) ? 2 : 0;
+				for (int x = x0; x < qmin (w, x0 + GATHERTILE_SIDE); x++)
 				{
 					const lmsample_t &p = prep[x + y * w];
 					if (p.blocked)
 					{
 						continue;
 					}
+					const int q = qy | (((x - x0) >= (GATHERTILE_SIDE / 2)) ? 1 : 0);
 					for (int a = 0; a < 3; a++)
 					{
 						const double d = p.spot[0] * axis[a][0] + p.spot[1] * axis[a][1] + p.spot[2] * axis[a][2];
 						lo[a] = qmin (lo[a], d);
 						hi[a] = qmax (hi[a], d);
+						if (d < tile.sub_lo[q][a]) tile.sub_lo[q][a] = d;
+						if (d > tile.sub_hi[q][a]) tile.sub_hi[q][a] = d;
+						if (p.spot[a] < wmin[a]) wmin[a] = p.spot[a];
+						if (p.spot[a] > wmax[a]) wmax[a] = p.spot[a];
+					}
+					if (count == 0)
+					{
+						VectorCopy (p.pointnormal, first_n);
+					}
+					else if (uniform_n && (p.pointnormal[0] != first_n[0] || p.pointnormal[1] != first_n[1] || p.pointnormal[2] != first_n[2]))
+					{
+						uniform_n = false;
 					}
 					for (int k = 0; k < 3; k++)
 					{
@@ -5276,6 +6326,9 @@ static void BuildGatherTiles (const lightinfo_t *l, const std::vector<lmsample_t
 					count++;
 				}
 			}
+			tile.uniform_normal = (count > 0) && uniform_n;
+			VectorCopy (wmin, tile.aabb_min);
+			VectorCopy (wmax, tile.aabb_max);
 			if (!count)
 			{
 				continue;                           // nobody in this block gathers
@@ -5316,12 +6369,17 @@ static void BuildGatherTiles (const lightinfo_t *l, const std::vector<lmsample_t
 				tile.lo[a] = lo[a] - pad;
 				tile.hi[a] = hi[a] + pad;
 			}
+			tile.hull_aabb_min[0] = tile.hull_aabb_min[1] = tile.hull_aabb_min[2] = (vec_t)1e30;
+			tile.hull_aabb_max[0] = tile.hull_aabb_max[1] = tile.hull_aabb_max[2] = (vec_t)-1e30;
 			for (int c = 0; c < 8; c++)
 			{
 				const double e[3] = {(c & 1)? tile.hi[0]: tile.lo[0], (c & 2)? tile.hi[1]: tile.lo[1], (c & 4)? tile.hi[2]: tile.lo[2]};
 				for (int k = 0; k < 3; k++)
 				{
-					tile.corners[c][k] = e[0] * axis[0][k] + e[1] * axis[1][k] + e[2] * axis[2][k];
+					const double v = e[0] * axis[0][k] + e[1] * axis[1][k] + e[2] * axis[2][k];
+					tile.corners[c][k] = v;
+					if ((vec_t)v < tile.hull_aabb_min[k]) tile.hull_aabb_min[k] = (vec_t)v;
+					if ((vec_t)v > tile.hull_aabb_max[k]) tile.hull_aabb_max[k] = (vec_t)v;
 				}
 			}
 			{
@@ -5784,8 +6842,12 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 				&& (!g_ao_all || l->lmcache_ao != NULL);
 			const bool aoexempt = ao && !g_ao_all;
 			vec3_t emitterlight[ALLSTYLES];
-			gathertile_t *tile = tiled? &t_gathertiles[(i % l->lmcachewidth) / GATHERTILE_SIDE + (i / l->lmcachewidth) / GATHERTILE_SIDE * tilesw]: NULL;
-			if (ao)
+			const int ix_t = i % l->lmcachewidth;
+			const int iy_t = i / l->lmcachewidth;
+			gathertile_t *tile = tiled? &t_gathertiles[(ix_t / GATHERTILE_SIDE) + (iy_t / GATHERTILE_SIDE) * tilesw]: NULL;
+			const int tile_subq = tiled? (((ix_t & (GATHERTILE_SIDE - 1)) >= (GATHERTILE_SIDE / 2) ? 1 : 0)
+				| ((iy_t & (GATHERTILE_SIDE - 1)) >= (GATHERTILE_SIDE / 2) ? 2 : 0)) : -1;
+			if (aoexempt)
 			{
 				memset (emitterlight, 0, sizeof (emitterlight));
 			}
@@ -5804,6 +6866,7 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 					, p->surface
 					, aoexempt? emitterlight: NULL
 					, tile
+					, tile_subq
 					);
 				}
 			}
@@ -5847,7 +6910,7 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 			}
 			if (ao && g_ao_all)
 			{
-				l->lmcache_ao[i] = blocked? 0: AmbientOcclusionAlpha (p->spot, p->pointnormal);
+				l->lmcache_ao[i] = blocked? 0: AmbientOcclusionAlpha (p->spot, p->pointnormal, tile);
 			}
 			else if (g_ao_enable && g_ao_all && pass == LM_APPLY && !g_face_ao_skip[facenum])
 			{
@@ -5866,7 +6929,7 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 			}
 			else if (ao && !blocked)
 			{
-				ApplyAmbientOcclusion (p->spot, p->pointnormal, sampled, emitterlight, styles);
+				ApplyAmbientOcclusion (p->spot, p->pointnormal, sampled, emitterlight, styles, tile);
 			}
 			if (g_drawnudge)
 			{
@@ -5951,7 +7014,13 @@ static bool     BuildFacelights_Begin(const int facenum, facebuild_t *fb, int pa
 		f_styles[1] = g_face_patches[facenum]->emitstyle;
 	}
 
-    memset(&l, 0, sizeof(l));
+    // Zero header and tail of lightinfo_t without zeroing the 216 KB
+    // surfpt[MAX_SINGLEMAP] / surfpt_lightoutside[MAX_SINGLEMAP] arrays
+    // which CalcPoints overwrites completely for 0..numsurfpt-1.
+    memset(&l, 0, offsetof(lightinfo_t, surfpt));
+    l.surfpt_position = NULL;
+    l.surfpt_surface = NULL;
+    memset(&l.texorg, 0, sizeof(lightinfo_t) - offsetof(lightinfo_t, texorg));
 
     l.surfnum = facenum;
     l.face = f;

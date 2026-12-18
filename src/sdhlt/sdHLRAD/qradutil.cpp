@@ -15,7 +15,15 @@ dleaf_t*		PointInLeaf_Worst_r(int nodenum, const vec3_t point)
 	{
 		node = &g_dnodes[nodenum];
 		plane = &g_dplanes[node->planenum];
-		dist = DotProduct(point, plane->normal) - plane->dist;
+		if (plane->type < plane_anyx)
+		{
+			const int axis = plane->type;
+			dist = point[axis] * plane->normal[axis] - plane->dist;
+		}
+		else
+		{
+			dist = DotProduct(point, plane->normal) - plane->dist;
+		}
 		if (dist > HUNT_WALL_EPSILON)
 		{
 			nodenum = node->children[0];
@@ -45,6 +53,40 @@ dleaf_t*		PointInLeaf_Worst_r(int nodenum, const vec3_t point)
 
 	return &g_dleafs[-nodenum - 1];
 }
+static int		FindDnodeForBounds(const vec3_t mins, const vec3_t maxs, vec_t margin)
+{
+	int nodenum = 0;
+	while (nodenum >= 0)
+	{
+		const dnode_t* node = &g_dnodes[nodenum];
+		const dplane_t* plane = &g_dplanes[node->planenum];
+		double lo, hi;
+		if (plane->type < plane_anyx)
+		{
+			const int axis = plane->type;
+			const double s = plane->normal[axis];
+			lo = (s > 0.0 ? mins[axis] : maxs[axis]) * s - plane->dist;
+			hi = (s > 0.0 ? maxs[axis] : mins[axis]) * s - plane->dist;
+		}
+		else
+		{
+			const double nx = plane->normal[0], ny = plane->normal[1], nz = plane->normal[2];
+			lo = (nx > 0.0 ? mins[0] : maxs[0]) * nx
+			   + (ny > 0.0 ? mins[1] : maxs[1]) * ny
+			   + (nz > 0.0 ? mins[2] : maxs[2]) * nz - plane->dist;
+			hi = (nx > 0.0 ? maxs[0] : mins[0]) * nx
+			   + (ny > 0.0 ? maxs[1] : mins[1]) * ny
+			   + (nz > 0.0 ? maxs[2] : mins[2]) * nz - plane->dist;
+		}
+		if (lo > margin)
+			nodenum = node->children[0];
+		else if (hi < -margin)
+			nodenum = node->children[1];
+		else
+			break;
+	}
+	return nodenum;
+}
 dleaf_t*		PointInLeaf_Worst(const vec3_t point)
 {
 	return PointInLeaf_Worst_r(0, point);
@@ -61,7 +103,15 @@ dleaf_t*        PointInLeaf(const vec3_t point)
     {
         node = &g_dnodes[nodenum];
         plane = &g_dplanes[node->planenum];
-        dist = DotProduct(point, plane->normal) - plane->dist;
+        if (plane->type < plane_anyx)
+        {
+            const int axis = plane->type;
+            dist = point[axis] * plane->normal[axis] - plane->dist;
+        }
+        else
+        {
+            dist = DotProduct(point, plane->normal) - plane->dist;
+        }
         if (dist >= 0.0)
         {
             nodenum = node->children[0];
@@ -162,8 +212,7 @@ void            TranslatePlane(dplane_t* plane, const vec_t* delta)
 	plane->dist += DotProduct (plane->normal, delta);
 }
 
-// HuntForWorld will never return CONTENTS_SKY or CONTENTS_SOLID leafs
-dleaf_t*        HuntForWorld(vec_t* point, const vec_t* plane_offset, const dplane_t* plane, int hunt_size, vec_t hunt_scale, vec_t hunt_offset)
+static dleaf_t* HuntForWorldFromNode(int bsp_root, vec_t* point, const vec_t* plane_offset, const dplane_t* plane, int hunt_size, vec_t hunt_scale, vec_t hunt_offset)
 {
     dleaf_t*        leaf;
     int             x, y, z;
@@ -216,18 +265,18 @@ dleaf_t*        HuntForWorld(vec_t* point, const vec_t* plane_offset, const dpla
                     dist = DotProduct(delta, delta);
 
 					{
-						int x;
-						for (x = 0; x < g_opaque_face_count; x++)
+						int ox;
+						for (ox = 0; ox < g_opaque_face_count; ox++)
 						{
-							if (TestPointOpaque (g_opaque_face_list[x].modelnum, g_opaque_face_list[x].origin, g_opaque_face_list[x].block, current_point))
+							if (TestPointOpaque (g_opaque_face_list[ox].modelnum, g_opaque_face_list[ox].origin, g_opaque_face_list[ox].block, current_point))
 								break;
 						}
-						if (x < g_opaque_face_count)
+						if (ox < g_opaque_face_count)
 							continue;
 					}
                     if (dist < best_dist)
                     {
-                        if ((leaf = PointInLeaf_Worst(current_point)) != g_dleafs)
+                        if ((leaf = PointInLeaf_Worst_r(bsp_root, current_point)) != g_dleafs)
                         {
                             if ((leaf->contents != CONTENTS_SKY) && (leaf->contents != CONTENTS_SOLID))
                             {
@@ -258,6 +307,12 @@ dleaf_t*        HuntForWorld(vec_t* point, const vec_t* plane_offset, const dpla
 
     VectorCopy(best_point, point);
     return best_leaf;
+}
+
+// HuntForWorld will never return CONTENTS_SKY or CONTENTS_SOLID leafs
+dleaf_t*        HuntForWorld(vec_t* point, const vec_t* plane_offset, const dplane_t* plane, int hunt_size, vec_t hunt_scale, vec_t hunt_offset)
+{
+    return HuntForWorldFromNode(0, point, plane_offset, plane, hunt_size, hunt_scale, hunt_offset);
 }
 
 // ApplyMatrix: (x y z 1)T -> matrix * (x y z 1)T
@@ -432,6 +487,14 @@ position_t;
 //   = 200MB of RAM
 // But they are freed before BuildVisLeafs, so it's not a problem.
 
+struct texedge_exact_t
+{
+	vec_t nx;
+	vec_t ny;
+	vec_t p0_dot;
+	vec_t len_sq;
+};
+
 typedef struct
 {
 	bool valid;
@@ -452,12 +515,34 @@ typedef struct
 	int w; // number of s
 	int h; // number of t
 	position_t *grid; // [h][w]
+	int num_texedges_exact;
+	texedge_exact_t texedges_exact[16];
 }
 positionmap_t;
 
 static positionmap_t g_face_positions[MAX_MAP_FACES];
 
-static bool IsPositionValid (positionmap_t *map, const vec3_t &pos_st, vec3_t &pos_out, bool usephongnormal = true, bool doedgetest = true, int hunt_size = 2, vec_t hunt_scale = 0.2)
+struct faceedge3d_t
+{
+	vec3_t normal;
+	vec_t p0_dot;
+	vec_t limit_sq;
+};
+
+static inline bool PointInPrecompFaceNoEdge (const faceedge3d_t *edges, int num_edges, const vec3_t point)
+{
+	for (int x = 0; x < num_edges; x++)
+	{
+		const vec_t dist = DotProduct (point, edges[x].normal) - edges[x].p0_dot;
+		if (dist < 0.0 || dist * dist <= edges[x].limit_sq)
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool IsPositionValid (positionmap_t *map, const vec3_t &pos_st, vec3_t &pos_out, int bsp_root = 0, const faceedge3d_t *edges3d = NULL, int num_edges3d = 0, bool usephongnormal = true, bool doedgetest = true, int hunt_size = 2, vec_t hunt_scale = 0.2)
 {
 	vec3_t pos;
 	vec3_t pos_normal;
@@ -478,12 +563,16 @@ static bool IsPositionValid (positionmap_t *map, const vec3_t &pos_st, vec3_t &p
 	hunt_offset = DotProduct (pos, map->faceplanewithoffset.normal) - map->faceplanewithoffset.dist; // might be smaller than DEFAULT_HUNT_OFFSET
 
 	// push the point 0.2 units around to avoid walls
-	if (!HuntForWorld (pos, vec3_origin, &map->faceplanewithoffset, hunt_size, hunt_scale, hunt_offset))
+	if (!HuntForWorldFromNode (bsp_root, pos, vec3_origin, &map->faceplanewithoffset, hunt_size, hunt_scale, hunt_offset))
 	{
 		return false;
 	}
 
-	if (doedgetest && !point_in_winding_noedge (*map->facewindingwithoffset, map->faceplanewithoffset, pos, DEFAULT_EDGE_WIDTH))
+	const bool inside_edge = (edges3d && num_edges3d > 0)
+		? PointInPrecompFaceNoEdge (edges3d, num_edges3d, pos)
+		: point_in_winding_noedge (*map->facewindingwithoffset, map->faceplanewithoffset, pos, DEFAULT_EDGE_WIDTH);
+
+	if (doedgetest && !inside_edge)
 	{
 		// if the sample has gone beyond face boundaries, be careful that it hasn't passed a wall
 		vec3_t test;
@@ -493,7 +582,7 @@ static bool IsPositionValid (positionmap_t *map, const vec3_t &pos_st, vec3_t &p
 		VectorCopy (pos, test);
 		snap_to_winding_noedge (*map->facewindingwithoffset, map->faceplanewithoffset, test, DEFAULT_EDGE_WIDTH, 4 * DEFAULT_EDGE_WIDTH);
 
-		if (!HuntForWorld (test, vec3_origin, &map->faceplanewithoffset, hunt_size, hunt_scale, hunt_offset))
+		if (!HuntForWorldFromNode (bsp_root, test, vec3_origin, &map->faceplanewithoffset, hunt_size, hunt_scale, hunt_offset))
 		{
 			return false;
 		}
@@ -525,7 +614,7 @@ struct texedge2d_t
 	vec_t dist;
 };
 
-static void CalcSinglePosition (positionmap_t *map, int is, int it, const texedge2d_t *edges, int num_edges)
+static void CalcSinglePosition (positionmap_t *map, int is, int it, const texedge2d_t *edges, int num_edges, int bsp_root, const faceedge3d_t *edges3d, int num_edges3d)
 {
 	position_t *p;
 	vec_t smin, smax, tmin, tmax;
@@ -578,7 +667,7 @@ static void CalcSinglePosition (positionmap_t *map, int is, int it, const texedg
 			original_st[1] = map->start[1] + (it + 0.5) * map->step[1];
 			original_st[2] = 0.0;
 
-			if (IsPositionValid (map, original_st, p->pos))
+			if (IsPositionValid (map, original_st, p->pos, bsp_root, edges3d, num_edges3d))
 			{
 				p->valid = true;
 				p->nudged = false;
@@ -594,7 +683,8 @@ static void CalcSinglePosition (positionmap_t *map, int is, int it, const texedg
 	VectorScale (v_t,  1, clipplanes[2].normal); clipplanes[2].dist =  tmin;
 	VectorScale (v_t, -1, clipplanes[3].normal); clipplanes[3].dist = -tmax;
 
-	zone = new Winding (*map->texwinding);
+	Winding zone_obj (*map->texwinding);
+	zone = &zone_obj;
 	for (int x = 0; x < 4 && zone->m_NumPoints > 0; x++)
 	{
 		zone->Clip (clipplanes[x], false);
@@ -619,7 +709,7 @@ static void CalcSinglePosition (positionmap_t *map, int is, int it, const texedg
 			VectorCopy (original_st, test_st);
 			snap_to_winding (*zone, map->texplane, test_st);
 
-			if (IsPositionValid (map, test_st, p->pos))
+			if (IsPositionValid (map, test_st, p->pos, bsp_root, edges3d, num_edges3d))
 			{
 				p->valid = true;
 				p->nudged = false;
@@ -631,7 +721,7 @@ static void CalcSinglePosition (positionmap_t *map, int is, int it, const texedg
 		if (!p->valid)
 		{
 			zone->getCenter (test_st);
-			if (IsPositionValid (map, test_st, p->pos))
+			if (IsPositionValid (map, test_st, p->pos, bsp_root, edges3d, num_edges3d))
 			{
 				p->valid = true;
 				p->best_s = test_st[0];
@@ -654,7 +744,7 @@ static void CalcSinglePosition (positionmap_t *map, int is, int it, const texedg
 				VectorAdd (test_st, original_st, test_st);
 				snap_to_winding (*zone, map->texplane, test_st);
 
-				if (IsPositionValid (map, test_st, p->pos))
+				if (IsPositionValid (map, test_st, p->pos, bsp_root, edges3d, num_edges3d))
 				{
 					p->valid = true;
 					p->best_s = test_st[0];
@@ -664,7 +754,6 @@ static void CalcSinglePosition (positionmap_t *map, int is, int it, const texedg
 			}
 		}
 	}
-	delete zone;
 }
 
 static void BuildFacePositions (int facenum)
@@ -690,6 +779,7 @@ static void BuildFacePositions (int facenum)
 	map->facewindingwithoffset = NULL;
 	map->texwinding = NULL;
 	map->grid = NULL;
+	map->num_texedges_exact = 0;
 	
 	ti = &g_texinfo[f->texinfo];
 	if (ti->flags & TEX_SPECIAL)
@@ -840,11 +930,67 @@ static void BuildFacePositions (int facenum)
 		}
 	}
 
+	if (map->texwinding->m_NumPoints >= 3 && map->texwinding->m_NumPoints <= 16)
+	{
+		const int npts = (int)map->texwinding->m_NumPoints;
+		const vec_t pz = map->texplane.normal[2];
+		for (x = 0; x < npts; x++)
+		{
+			const vec_t *p0 = map->texwinding->m_Points[x];
+			const vec_t *p1 = map->texwinding->m_Points[(x + 1) % npts];
+			const vec_t dx = p1[0] - p0[0];
+			const vec_t dy = p1[1] - p0[1];
+			// CrossProduct((dx, dy, 0), (0, 0, pz)) = (dy * pz, -dx * pz, 0)
+			const vec_t nx = dy * pz;
+			const vec_t ny = -dx * pz;
+			map->texedges_exact[x].nx = nx;
+			map->texedges_exact[x].ny = ny;
+			map->texedges_exact[x].p0_dot = p0[0] * nx + p0[1] * ny;
+			map->texedges_exact[x].len_sq = nx * nx + ny * ny;
+		}
+		map->num_texedges_exact = npts;
+	}
+
+	faceedge3d_t edges3d_buf[MAX_POINTS_ON_WINDING];
+	int num_edges3d = 0;
+	vec3_t face_mins = { 1e30f, 1e30f, 1e30f }, face_maxs = { -1e30f, -1e30f, -1e30f };
+	if (map->facewindingwithoffset->m_NumPoints >= 3 && map->facewindingwithoffset->m_NumPoints <= MAX_POINTS_ON_WINDING)
+	{
+		const Winding &fw = *map->facewindingwithoffset;
+		const int nf = (int)fw.m_NumPoints;
+		for (x = 0; x < nf; x++)
+		{
+			for (k = 0; k < 3; k++)
+			{
+				if (fw.m_Points[x][k] < face_mins[k]) face_mins[k] = fw.m_Points[x][k];
+				if (fw.m_Points[x][k] > face_maxs[k]) face_maxs[k] = fw.m_Points[x][k];
+			}
+			vec3_t delta;
+			VectorSubtract (fw.m_Points[(x + 1) % nf], fw.m_Points[x], delta);
+			CrossProduct (delta, map->faceplanewithoffset.normal, edges3d_buf[x].normal);
+			edges3d_buf[x].p0_dot = DotProduct (fw.m_Points[x], edges3d_buf[x].normal);
+			edges3d_buf[x].limit_sq = DEFAULT_EDGE_WIDTH * DEFAULT_EDGE_WIDTH * DotProduct (edges3d_buf[x].normal, edges3d_buf[x].normal);
+		}
+		num_edges3d = nf;
+	}
+	int bsp_root = 0;
+	if (num_edges3d > 0)
+	{
+		// Cover DEFAULT_HUNT_OFFSET + SnapToPlane + hunt_size*hunt_scale + snap_to_winding_noedge shift
+		const vec_t pad = DEFAULT_HUNT_OFFSET + 4.0f * DEFAULT_EDGE_WIDTH + 2.0f;
+		for (k = 0; k < 3; k++)
+		{
+			face_mins[k] -= pad;
+			face_maxs[k] += pad;
+		}
+		bsp_root = FindDnodeForBounds (face_mins, face_maxs, HUNT_WALL_EPSILON + 0.05f);
+	}
+
 	for (it = 0; it < map->h; it++)
 	{
 		for (is = 0; is < map->w; is++)
 		{
-			CalcSinglePosition (map, is, it, edges_buf, num_edges);
+			CalcSinglePosition (map, is, it, edges_buf, num_edges, bsp_root, edges3d_buf, num_edges3d);
 		}
 	}
 
@@ -1017,6 +1163,42 @@ bool FindPositionOnFaceFast (int facenum, vec_t s, vec_t t, vec3_t &pos, vec3_t 
 	return true;
 }
 
+static inline bool PointInTexNoEdgeFast (const positionmap_t *map, vec_t s, vec_t t, vec_t width)
+{
+	if (map->num_texedges_exact > 0)
+	{
+		const vec_t w2 = width * width;
+		for (int x = 0; x < map->num_texedges_exact; x++)
+		{
+			const texedge_exact_t &e = map->texedges_exact[x];
+			const vec_t dist = s * e.nx + t * e.ny - e.p0_dot;
+			if (dist < 0.0 || dist * dist <= w2 * e.len_sq)
+				return false;
+		}
+		return true;
+	}
+	vec3_t original_st = { s, t, 0.0 };
+	return point_in_winding_noedge (*map->texwinding, map->texplane, original_st, width);
+}
+
+static inline bool PointInTexFast (const positionmap_t *map, vec_t s, vec_t t, vec_t eps)
+{
+	if (map->num_texedges_exact > 0)
+	{
+		const vec_t e2 = eps * eps;
+		for (int x = 0; x < map->num_texedges_exact; x++)
+		{
+			const texedge_exact_t &e = map->texedges_exact[x];
+			const vec_t dist = s * e.nx + t * e.ny - e.p0_dot;
+			if (dist < 0.0 && dist * dist > e2 * e.len_sq)
+				return false;
+		}
+		return true;
+	}
+	vec3_t original_st = { s, t, 0.0 };
+	return point_in_winding (*map->texwinding, map->texplane, original_st, eps);
+}
+
 bool FindInteriorPositionFast (int facenum, vec_t s, vec_t t, vec3_t &pos, vec3_t &point_out)
 {
 	const positionmap_t *map = PositionMapForFace (facenum);
@@ -1024,8 +1206,7 @@ bool FindInteriorPositionFast (int facenum, vec_t s, vec_t t, vec3_t &pos, vec3_
 	{
 		return false;
 	}
-	vec3_t original_st = { s, t, 0.0 };
-	if (!point_in_winding_noedge (*map->texwinding, map->texplane, original_st, 4 * ON_EPSILON))
+	if (!PointInTexNoEdgeFast (map, s, t, 4 * ON_EPSILON))
 	{
 		return false;
 	}
@@ -1038,6 +1219,19 @@ bool FindInteriorPositionFast (int facenum, vec_t s, vec_t t, vec3_t &pos, vec3_
 	ismin = qmax (0, ismin);
 	ismax = qmin (ismax, map->w - 1);
 
+	// Common single-cell case: no distance comparison or sqrt needed.
+	if (itmin == itmax && ismin == ismax)
+	{
+		const position_t *p = &map->grid[ismin + map->w * itmin];
+		if (!p->valid || p->nudged)
+			return false;
+		VectorCopy (p->pos, pos);
+		vec3_t tex = { p->best_s, p->best_t, 0.0 };
+		ApplyMatrix (map->textoworld, tex, point_out);
+		VectorAdd (point_out, map->face_offset, point_out);
+		return true;
+	}
+
 	bool found = false;
 	bool best_nudged = true;
 	int best_is = 0, best_it = 0;
@@ -1049,9 +1243,11 @@ bool FindInteriorPositionFast (int facenum, vec_t s, vec_t t, vec3_t &pos, vec3_
 			const position_t *p = &map->grid[is + map->w * it];
 			if (!p->valid)
 				continue;
-			vec_t ds = p->best_s - s;
-			vec_t dt = p->best_t - t;
-			vec_t d = sqrt (ds * ds + dt * dt);
+			if (found && p->nudged && !best_nudged)
+				continue;
+			const vec_t ds = p->best_s - s;
+			const vec_t dt = p->best_t - t;
+			const vec_t d = sqrt (ds * ds + dt * dt);
 			if (!found ||
 				(!p->nudged && best_nudged) ||
 				(p->nudged == best_nudged && d < best_dist - 2 * ON_EPSILON))
@@ -1113,7 +1309,7 @@ bool FindNearestPosition (int facenum, const Winding *texwinding, const dplane_t
 	original_st[1] = t;
 	original_st[2] = 0.0;
 
-	if (point_in_winding (*map->texwinding, map->texplane, original_st, 4 * ON_EPSILON))
+	if (PointInTexFast (map, s, t, 4 * ON_EPSILON))
 	{
 		itmin = (int)ceil ((original_st[1] - map->start[1] - 2 * ON_EPSILON) / map->step[1]) - 1;
 		itmax = (int)floor ((original_st[1] - map->start[1] + 2 * ON_EPSILON) / map->step[1]);
@@ -1128,29 +1324,25 @@ bool FindNearestPosition (int facenum, const Winding *texwinding, const dplane_t
 		bool best_nudged = true;
 		for (it = itmin; it <= itmax; it++)
 		{
+			const position_t *row = &map->grid[map->w * it];
 			for (is = ismin; is <= ismax; is++)
 			{
-				position_t *p;
-				vec3_t current_st;
-				vec_t d;
-
-				p = &map->grid[is + map->w * it];
+				const position_t *p = &row[is];
 				if (!p->valid)
 				{
 					continue;
 				}
-				current_st[0] = p->best_s;
-				current_st[1] = p->best_t;
-				current_st[2] = 0.0;
-
-				VectorSubtract (current_st, original_st, v);
-				d = VectorLength (v);
+				if (found && p->nudged && !best_nudged)
+				{
+					continue;
+				}
+				const vec_t ds = p->best_s - s;
+				const vec_t dt = p->best_t - t;
+				const vec_t d = sqrt (ds * ds + dt * dt);
 
 				if (!found || 
-					!p->nudged && best_nudged ||
-					p->nudged == best_nudged
-						&&
-						d < best_dist - 2 * ON_EPSILON)
+					(!p->nudged && best_nudged) ||
+					(p->nudged == best_nudged && d < best_dist - 2 * ON_EPSILON))
 				{
 					found = true;
 					best_is = is;
@@ -1197,25 +1389,25 @@ bool FindNearestPosition (int facenum, const Winding *texwinding, const dplane_t
 	ismax = qmin (ismax, map->w - 1);
 	
 	found = false;
+	vec_t best_thresh_sq = 0.0f;
 	for (it = itmin; it <= itmax; it++)
 	{
+		const position_t *row = &map->grid[map->w * it];
 		for (is = ismin; is <= ismax; is++)
 		{
-			position_t *p;
-			vec3_t current_st;
-			vec_t d;
-
-			p = &map->grid[is + map->w * it];
+			const position_t *p = &row[is];
 			if (!p->valid)
 			{
 				continue;
 			}
-			current_st[0] = p->best_s;
-			current_st[1] = p->best_t;
-			current_st[2] = 0.0;
-
-			VectorSubtract (current_st, original_st, v);
-			d = VectorLength (v);
+			const vec_t ds = p->best_s - s;
+			const vec_t dt = p->best_t - t;
+			const vec_t d2 = ds * ds + dt * dt;
+			if (found && d2 >= best_thresh_sq)
+			{
+				continue;
+			}
+			const vec_t d = sqrt (d2);
 
 			if (!found || d < best_dist - ON_EPSILON)
 			{
@@ -1223,6 +1415,8 @@ bool FindNearestPosition (int facenum, const Winding *texwinding, const dplane_t
 				best_is = is;
 				best_it = it;
 				best_dist = d;
+				const vec_t lim = best_dist - ON_EPSILON * 0.98f;
+				best_thresh_sq = (lim > 0.0f) ? (lim * lim) : 0.0f;
 			}
 		}
 	}

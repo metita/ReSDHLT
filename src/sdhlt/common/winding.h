@@ -111,6 +111,21 @@ public:
     vec3_t* m_Points;
 protected:
     UINT32  m_MaxPoints;
+#ifdef SDHLRAD
+    static const UINT32 kInlinePoints = 16;
+    vec3_t  m_InlinePoints[kInlinePoints];
+    inline vec3_t* allocPoints(UINT32 cap)
+    {
+        return cap <= kInlinePoints ? m_InlinePoints : new vec3_t[cap];
+    }
+    inline void freePoints()
+    {
+        if (m_Points && m_Points != m_InlinePoints)
+        {
+            delete[] m_Points;
+        }
+    }
+#endif
 };
 
 #endif

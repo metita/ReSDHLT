@@ -558,6 +558,8 @@ extern vec3_t*	g_skynormals[SKYLEVELMAX+1]; //[numskynormals]
 extern vec_t*	g_skynormalsizes[SKYLEVELMAX+1]; // the weight of each normal
 extern unsigned int* g_skyparents[SKYLEVELMAX+1];
 extern void     BuildDiffuseNormals ();
+extern void     EnsureSkyLevel (int level);
+extern void     EnsureSkyParents (int level);
 extern void     BuildFacelights(int facenum);
 extern void     RadCpuFaceCacheArguments(int argc, char **argv);
 extern int      RadCpuFaceCacheBegin();
@@ -578,10 +580,34 @@ extern int      TestLine(const vec3_t start, const vec3_t stop
 						 );
 extern int      FindTnodeForSphere(const vec3_t center, vec_t radius);
 extern int      RefineTnodeForAxialBounds(int node, const vec3_t mins, const vec3_t maxs);
+extern int      RefineTnodeForBounds(int node, const vec3_t mins, const vec3_t maxs);
+extern bool     TestBoxAllEmpty(int node, const vec3_t mins, const vec3_t maxs, int& content, int& budget);
+extern bool     TestBoxAllSolid(int node, const vec3_t mins, const vec3_t maxs, int& budget);
+extern int      ClassifyAOBoxFast(int node, const vec3_t seg_mins, const vec3_t seg_maxs,
+                                  const vec3_t end_mins, const vec3_t end_maxs,
+                                  int empty_budget, int solid_budget);
+struct single_tnode_t
+{
+    int     type;
+    vec3_t  normal;
+    float   dist;
+    int     c0;
+    int     c1;
+};
+extern bool     GetSingleLeafPairTnode(int node, single_tnode_t& out);
+extern bool     TryClassifyAOSingleWall(int node, const vec3_t spot_min, const vec3_t spot_max,
+                                        const vec3_t seg_mins, const vec3_t seg_maxs,
+                                        single_tnode_t& out, int budget);
+extern bool     TestLineSolidFromNode(int start_node, const vec3_t start, const vec3_t stop);
 extern int      TestLineFromNode(int start_node, const vec3_t start, const vec3_t stop
 						 , vec_t *skyhitout = NULL
 						 );
 extern bool     TestBeamClear(const double (*a)[3], int na, const double (*b)[3], int nb, int budget);
+extern signed char TestBeamSkyProof(const double (*a)[3], int na, const vec3_t ray_vec,
+                                    const vec3_t probestart, const vec3_t probestop,
+                                    bool probe_hit_sky, int budget, double* out_t_max = NULL);
+extern bool     SegmentBoxMayHitOpaque(const vec3_t lo, const vec3_t hi);
+extern bool     SkyBeamMayHitOpaque(const vec3_t tile_min, const vec3_t tile_max, const vec3_t ray_vec, double max_t);
 extern void     BuildFacePatchBoxes();
 extern void     FreeFacePatchBoxes();
 extern void     PatchGroupBox(const patch_t* const* patches, int n, double box[8][3]);
@@ -598,6 +624,7 @@ extern signed char PatchGroupFaceState(int groupsize, int facenum);
 #define BEAM_NOTCLEAR   3               // "all clear" failed; "all blocked" not tried
 #define BEAM_NOTBLOCKED 4               // "all blocked" failed; "all clear" not tried
 #define BEAM_MIXED      5               // neither holds
+#define SKYBEAM_CLEAR_NEED_OPAQUE 6     // sky proven all-sky in BSP, still needs opaque/studio check
 extern bool     BeamRayBlocked(const vec3_t start, const vec3_t stop, signed char* state,
                                const double (*a)[3], int na, const double (*b)[3], int nb);
 extern bool     TestBeamBlocked(const double (*a)[3], int na, const double (*b)[3], int nb, const vec3_t probestart, const vec3_t probestop);
@@ -772,6 +799,8 @@ extern bool TestSegmentAgainstStudioList(const vec_t* p1, const vec_t* p2);
 extern int  ExportStudioBoxes(float *out6, int max_boxes);
 extern bool ExportStudioBVH(std::vector<float> &out);
 extern bool StudioSphereNearAny(const vec3_t center, vec_t radius);
+extern bool StudioBoxIntersectsAABB(const vec3_t lo, const vec3_t hi);
+extern bool StudioRayBoxMayHit(const vec3_t tile_min, const vec3_t tile_max, const vec3_t ray_vec, double max_t);
 extern uint64_t StudioModelFingerprint(void);
 extern bool g_studioshadow;
 extern bool g_studioshadowall;

@@ -22,6 +22,7 @@ typedef struct tnode_s
 
 static tnode_t* tnodes;
 static tnode_t* tnode_p;
+static bool     s_tnodes_have_sky = false;
 
 /*
  * ==============
@@ -54,7 +55,12 @@ static void     MakeTnode(const int nodenum)
     for (i = 0; i < 2; i++)
     {
         if (node->children[i] < 0)
-            t->children[i] = g_dleafs[-node->children[i] - 1].contents;
+        {
+            const int c = g_dleafs[-node->children[i] - 1].contents;
+            t->children[i] = c;
+            if (c == CONTENTS_SKY)
+                s_tnodes_have_sky = true;
+        }
         else
         {
             t->children[i] = tnode_p - tnodes;
@@ -303,6 +309,7 @@ void            MakeTnodes(dmodel_t* /*bm*/)
 	int ofs = 31 - (int)(((uintptr_t)tnodes + (uintptr_t)31) & (uintptr_t)31);
 	tnodes = (tnode_t *)((byte *)tnodes + ofs);
     tnode_p = tnodes;
+    s_tnodes_have_sky = false;
 
     MakeTnode(0);
 #if 0 //debug. vluzacn
@@ -352,12 +359,15 @@ int             TestLine_r(const int node_in, const vec3_t start_in, const vec3_
 						   , vec_t *skyhit
 						   )
 {
-    tnode_t*        tnode;
-    float           front, back;
-    vec3_t          mid;
-    float           frac;
-    int             side;
-    int             r;
+    struct stackframe_t
+    {
+        int     node;
+        vec3_t  start;
+        vec3_t  stop;
+    };
+    stackframe_t    stack[64];
+    int             sp = 0;
+
     int             node = node_in;
     vec3_t          start, stop;
 
@@ -366,97 +376,122 @@ int             TestLine_r(const int node_in, const vec3_t start_in, const vec3_
 
     while (1)
     {
-    PROF_CALL(PROF_TESTLINE_R);
+        PROF_CALL(PROF_TESTLINE_R);
 
-	if (node < 0)
-	{
-		if (node == linecontent)
-			return CONTENTS_EMPTY;
-		if (node == CONTENTS_SOLID)
-		{
-			return CONTENTS_SOLID;
-		}
-		if (node == CONTENTS_SKY)
-		{
-			if (skyhit)
-			{
-				VectorCopy (start, skyhit);
-			}
-			return CONTENTS_SKY;
-		}
-		if (linecontent)
-		{
-			return CONTENTS_SOLID;
-		}
-		linecontent = node;
-		return CONTENTS_EMPTY;
-	}
+        if (node < 0)
+        {
+            if (node == linecontent)
+            {
+                if (sp == 0)
+                    return CONTENTS_EMPTY;
+                --sp;
+                node = stack[sp].node;
+                VectorCopy(stack[sp].start, start);
+                VectorCopy(stack[sp].stop, stop);
+                continue;
+            }
+            if (node == CONTENTS_SOLID)
+            {
+                return CONTENTS_SOLID;
+            }
+            if (node == CONTENTS_SKY)
+            {
+                if (skyhit)
+                {
+                    VectorCopy (start, skyhit);
+                }
+                return CONTENTS_SKY;
+            }
+            if (linecontent)
+            {
+                return CONTENTS_SOLID;
+            }
+            linecontent = node;
+            if (sp == 0)
+                return CONTENTS_EMPTY;
+            --sp;
+            node = stack[sp].node;
+            VectorCopy(stack[sp].start, start);
+            VectorCopy(stack[sp].stop, stop);
+            continue;
+        }
 
-    tnode = &tnodes[node];
-    switch (tnode->type)
-    {
-    case plane_x:
-        front = start[0] - tnode->dist;
-        back = stop[0] - tnode->dist;
-        break;
-    case plane_y:
-        front = start[1] - tnode->dist;
-        back = stop[1] - tnode->dist;
-        break;
-    case plane_z:
-        front = start[2] - tnode->dist;
-        back = stop[2] - tnode->dist;
-        break;
-    default:
-        front = (start[0] * tnode->normal[0] + start[1] * tnode->normal[1] + start[2] * tnode->normal[2]) - tnode->dist;
-        back = (stop[0] * tnode->normal[0] + stop[1] * tnode->normal[1] + stop[2] * tnode->normal[2]) - tnode->dist;
-        break;
-    }
+        const tnode_t* const tnode = &tnodes[node];
+        float front, back;
+        if (tnode->type < plane_anyx)
+        {
+            const int axis = tnode->type;
+            front = start[axis] - tnode->dist;
+            back = stop[axis] - tnode->dist;
+        }
+        else
+        {
+            front = (start[0] * tnode->normal[0] + start[1] * tnode->normal[1] + start[2] * tnode->normal[2]) - tnode->dist;
+            back = (stop[0] * tnode->normal[0] + stop[1] * tnode->normal[1] + stop[2] * tnode->normal[2]) - tnode->dist;
+        }
 
-	if (front > ON_EPSILON/2 && back > ON_EPSILON/2)
-	{
-		node = tnode->children[0];
-		continue;
-	}
-	if (front < -ON_EPSILON/2 && back < -ON_EPSILON/2)
-	{
-		node = tnode->children[1];
-		continue;
-	}
-	if (fabs(front) <= ON_EPSILON && fabs(back) <= ON_EPSILON)
-	{
-		int r1 = TestLine_r(tnode->children[0], start, stop
-			, linecontent
-			, skyhit
-			);
-		if (r1 == CONTENTS_SOLID)
-			return CONTENTS_SOLID;
-		int r2 = TestLine_r(tnode->children[1], start, stop
-			, linecontent
-			, skyhit
-			);
-		if (r2 == CONTENTS_SOLID)
-			return CONTENTS_SOLID;
-		if (r1 == CONTENTS_SKY || r2 == CONTENTS_SKY)
-			return CONTENTS_SKY;
-		return CONTENTS_EMPTY;
-	}
-	side = (front - back) < 0;
-	frac = front / (front - back);
-	if (frac < 0) frac = 0;
-	if (frac > 1) frac = 1;
-	mid[0] = start[0] + (stop[0] - start[0]) * frac;
-	mid[1] = start[1] + (stop[1] - start[1]) * frac;
-	mid[2] = start[2] + (stop[2] - start[2]) * frac;
-	r = TestLine_r(tnode->children[side], start, mid
-		, linecontent
-		, skyhit
-		);
-	if (r != CONTENTS_EMPTY)
-		return r;
-	// tail call: walk the far half of the segment in place
-	node = tnode->children[!side];
-	VectorCopy (mid, start);
+        if (front > ON_EPSILON/2 && back > ON_EPSILON/2)
+        {
+            node = tnode->children[0];
+            continue;
+        }
+        if (front < -ON_EPSILON/2 && back < -ON_EPSILON/2)
+        {
+            node = tnode->children[1];
+            continue;
+        }
+        if (fabs(front) <= ON_EPSILON && fabs(back) <= ON_EPSILON)
+        {
+            const int r1 = TestLine_r(tnode->children[0], start, stop
+                , linecontent
+                , skyhit
+                );
+            if (r1 == CONTENTS_SOLID)
+                return CONTENTS_SOLID;
+            const int r2 = TestLine_r(tnode->children[1], start, stop
+                , linecontent
+                , skyhit
+                );
+            if (r2 == CONTENTS_SOLID)
+                return CONTENTS_SOLID;
+            if (r1 == CONTENTS_SKY || r2 == CONTENTS_SKY)
+                return CONTENTS_SKY;
+            if (sp == 0)
+                return CONTENTS_EMPTY;
+            --sp;
+            node = stack[sp].node;
+            VectorCopy(stack[sp].start, start);
+            VectorCopy(stack[sp].stop, stop);
+            continue;
+        }
+        const int side = (front - back) < 0;
+        float frac = front / (front - back);
+        if (frac < 0) frac = 0;
+        if (frac > 1) frac = 1;
+        vec3_t mid;
+        mid[0] = start[0] + (stop[0] - start[0]) * frac;
+        mid[1] = start[1] + (stop[1] - start[1]) * frac;
+        mid[2] = start[2] + (stop[2] - start[2]) * frac;
+        if (sp < 64)
+        {
+            stack[sp].node = tnode->children[!side];
+            VectorCopy(mid, stack[sp].start);
+            VectorCopy(stop, stack[sp].stop);
+            ++sp;
+            node = tnode->children[side];
+            VectorCopy(mid, stop);
+        }
+        else
+        {
+            const int r = TestLine_r(tnode->children[side], start, mid
+                , linecontent
+                , skyhit
+                );
+            if (r != CONTENTS_EMPTY)
+                return r;
+            node = tnode->children[!side];
+            VectorCopy(mid, start);
+        }
     }
 }
 
@@ -541,6 +576,450 @@ int             RefineTnodeForAxialBounds(int node, const vec3_t mins, const vec
             break;
     }
     return node;
+}
+
+static inline double BoxPlaneMargin(const vec3_t mins, const vec3_t maxs)
+{
+    const double mx = qmax(fabs((double)mins[0]), fabs((double)maxs[0]))
+                    + qmax(fabs((double)mins[1]), fabs((double)maxs[1]))
+                    + qmax(fabs((double)mins[2]), fabs((double)maxs[2]));
+    return (double)ON_EPSILON + 1e-4 * mx + 1e-3;
+}
+
+// Descend through both axial and tilted BSP planes whenever the entire AABB
+// lies strictly on one side of the splitting plane with conservative float margin.
+int             RefineTnodeForBounds(int node, const vec3_t mins, const vec3_t maxs)
+{
+    const double margin = BoxPlaneMargin(mins, maxs);
+    while (node >= 0)
+    {
+        const tnode_t* tnode = &tnodes[node];
+        if (tnode->type < plane_anyx)
+        {
+            const int axis = tnode->type;
+            const float lo = mins[axis] - tnode->dist;
+            const float hi = maxs[axis] - tnode->dist;
+            if (lo > ON_EPSILON / 2)
+                node = tnode->children[0];
+            else if (hi < -ON_EPSILON / 2)
+                node = tnode->children[1];
+            else
+                break;
+        }
+        else
+        {
+            const double nx = tnode->normal[0], ny = tnode->normal[1], nz = tnode->normal[2];
+            const double lo = (nx > 0.0 ? (double)mins[0] : (double)maxs[0]) * nx
+                            + (ny > 0.0 ? (double)mins[1] : (double)maxs[1]) * ny
+                            + (nz > 0.0 ? (double)mins[2] : (double)maxs[2]) * nz
+                            - (double)tnode->dist;
+            const double hi = (nx > 0.0 ? (double)maxs[0] : (double)mins[0]) * nx
+                            + (ny > 0.0 ? (double)maxs[1] : (double)mins[1]) * ny
+                            + (nz > 0.0 ? (double)maxs[2] : (double)mins[2]) * nz
+                            - (double)tnode->dist;
+            if (lo > margin)
+                node = tnode->children[0];
+            else if (hi < -margin)
+                node = tnode->children[1];
+            else
+                break;
+        }
+    }
+    return node;
+}
+
+static bool     TestBoxAllEmpty_r(int node, const vec3_t mins, const vec3_t maxs,
+                                  double margin, int& content, int& budget)
+{
+    while (1)
+    {
+        if (node < 0)
+        {
+            if (node == CONTENTS_SOLID || node == CONTENTS_SKY)
+                return false;
+            if (!content)
+                content = node;
+            return node == content;
+        }
+        if (--budget < 0)
+            return false;
+        const tnode_t* tnode = &tnodes[node];
+        double lo, hi;
+        double m;
+        if (tnode->type < plane_anyx)
+        {
+            const int axis = tnode->type;
+            lo = (double)mins[axis] - (double)tnode->dist;
+            hi = (double)maxs[axis] - (double)tnode->dist;
+            m = ON_EPSILON;
+        }
+        else
+        {
+            const double nx = tnode->normal[0], ny = tnode->normal[1], nz = tnode->normal[2];
+            lo = (nx > 0.0 ? (double)mins[0] : (double)maxs[0]) * nx
+               + (ny > 0.0 ? (double)mins[1] : (double)maxs[1]) * ny
+               + (nz > 0.0 ? (double)mins[2] : (double)maxs[2]) * nz
+               - (double)tnode->dist;
+            hi = (nx > 0.0 ? (double)maxs[0] : (double)mins[0]) * nx
+               + (ny > 0.0 ? (double)maxs[1] : (double)mins[1]) * ny
+               + (nz > 0.0 ? (double)maxs[2] : (double)mins[2]) * nz
+               - (double)tnode->dist;
+            m = margin;
+        }
+        const bool go_front = hi >= -m;
+        const bool go_back = lo <= m;
+        if (go_front && go_back)
+        {
+            if (!TestBoxAllEmpty_r(tnode->children[0], mins, maxs, margin, content, budget))
+                return false;
+            node = tnode->children[1];
+        }
+        else if (go_front)
+        {
+            node = tnode->children[0];
+        }
+        else
+        {
+            node = tnode->children[1];
+        }
+    }
+}
+
+bool            TestBoxAllEmpty(int node, const vec3_t mins, const vec3_t maxs, int& content, int& budget)
+{
+    return TestBoxAllEmpty_r(node, mins, maxs, BoxPlaneMargin(mins, maxs), content, budget);
+}
+
+static bool     TestBoxAllSolid_r(int node, const vec3_t mins, const vec3_t maxs,
+                                  double margin, int& budget)
+{
+    while (1)
+    {
+        if (node < 0)
+            return node == CONTENTS_SOLID;
+        if (--budget < 0)
+            return false;
+        const tnode_t* tnode = &tnodes[node];
+        double lo, hi;
+        double m;
+        if (tnode->type < plane_anyx)
+        {
+            const int axis = tnode->type;
+            lo = (double)mins[axis] - (double)tnode->dist;
+            hi = (double)maxs[axis] - (double)tnode->dist;
+            m = ON_EPSILON;
+        }
+        else
+        {
+            const double nx = tnode->normal[0], ny = tnode->normal[1], nz = tnode->normal[2];
+            lo = (nx > 0.0 ? (double)mins[0] : (double)maxs[0]) * nx
+               + (ny > 0.0 ? (double)mins[1] : (double)maxs[1]) * ny
+               + (nz > 0.0 ? (double)mins[2] : (double)maxs[2]) * nz
+               - (double)tnode->dist;
+            hi = (nx > 0.0 ? (double)maxs[0] : (double)mins[0]) * nx
+               + (ny > 0.0 ? (double)maxs[1] : (double)mins[1]) * ny
+               + (nz > 0.0 ? (double)maxs[2] : (double)mins[2]) * nz
+               - (double)tnode->dist;
+            m = margin;
+        }
+        const bool go_front = hi >= -m;
+        const bool go_back = lo <= m;
+        if (go_front && go_back)
+        {
+            if (!TestBoxAllSolid_r(tnode->children[0], mins, maxs, margin, budget))
+                return false;
+            node = tnode->children[1];
+        }
+        else if (go_front)
+        {
+            node = tnode->children[0];
+        }
+        else
+        {
+            node = tnode->children[1];
+        }
+    }
+}
+
+bool            TestBoxAllSolid(int node, const vec3_t mins, const vec3_t maxs, int& budget)
+{
+    return TestBoxAllSolid_r(node, mins, maxs, BoxPlaneMargin(mins, maxs), budget);
+}
+
+static bool     TestBoxNoSky_r(int node, const vec3_t mins, const vec3_t maxs, double margin, int& budget)
+{
+    while (1)
+    {
+        if (node < 0)
+            return node != CONTENTS_SKY;
+        if (--budget < 0)
+            return false;
+        const tnode_t* tnode = &tnodes[node];
+        double lo, hi, m;
+        if (tnode->type < plane_anyx)
+        {
+            const int axis = tnode->type;
+            lo = (double)mins[axis] - (double)tnode->dist;
+            hi = (double)maxs[axis] - (double)tnode->dist;
+            m = ON_EPSILON;
+        }
+        else
+        {
+            const double nx = tnode->normal[0], ny = tnode->normal[1], nz = tnode->normal[2];
+            lo = (nx > 0.0 ? (double)mins[0] : (double)maxs[0]) * nx
+               + (ny > 0.0 ? (double)mins[1] : (double)maxs[1]) * ny
+               + (nz > 0.0 ? (double)mins[2] : (double)maxs[2]) * nz
+               - (double)tnode->dist;
+            hi = (nx > 0.0 ? (double)maxs[0] : (double)mins[0]) * nx
+               + (ny > 0.0 ? (double)maxs[1] : (double)mins[1]) * ny
+               + (nz > 0.0 ? (double)maxs[2] : (double)mins[2]) * nz
+               - (double)tnode->dist;
+            m = margin;
+        }
+        const bool go_front = hi >= -m;
+        const bool go_back = lo <= m;
+        if (go_front && go_back)
+        {
+            if (!TestBoxNoSky_r(tnode->children[0], mins, maxs, margin, budget))
+                return false;
+            node = tnode->children[1];
+        }
+        else if (go_front)
+        {
+            node = tnode->children[0];
+        }
+        else
+        {
+            node = tnode->children[1];
+        }
+    }
+}
+
+int             ClassifyAOBoxFast(int node, const vec3_t seg_mins, const vec3_t seg_maxs,
+                                  const vec3_t end_mins, const vec3_t end_maxs,
+                                  int empty_budget, int solid_budget)
+{
+    node = RefineTnodeForBounds(node, seg_mins, seg_maxs);
+    if (node < 0)
+        return node;
+
+    const double seg_margin = BoxPlaneMargin(seg_mins, seg_maxs);
+    int content = 0;
+    int eb = empty_budget;
+    if (TestBoxAllEmpty_r(node, seg_mins, seg_maxs, seg_margin, content, eb))
+        return CONTENTS_EMPTY;
+
+    if (solid_budget > 0)
+    {
+        const int end_node = RefineTnodeForBounds(node, end_mins, end_maxs);
+        bool all_solid = (end_node == CONTENTS_SOLID);
+        if (!all_solid && end_node >= 0)
+        {
+            int sb = solid_budget;
+            all_solid = TestBoxAllSolid_r(end_node, end_mins, end_maxs, BoxPlaneMargin(end_mins, end_maxs), sb);
+        }
+        if (all_solid)
+        {
+            if (!s_tnodes_have_sky)
+                return CONTENTS_SOLID;
+            int skyb = empty_budget;
+            if (TestBoxNoSky_r(node, seg_mins, seg_maxs, seg_margin, skyb))
+                return CONTENTS_SOLID;
+        }
+    }
+    return node;
+}
+
+bool            GetSingleLeafPairTnode(int node, single_tnode_t& out)
+{
+    if (node < 0)
+        return false;
+    const tnode_t* tn = &tnodes[node];
+    if (tn->children[0] >= 0 || tn->children[1] >= 0)
+        return false;
+    out.type = tn->type;
+    out.normal[0] = tn->normal[0];
+    out.normal[1] = tn->normal[1];
+    out.normal[2] = tn->normal[2];
+    out.dist = tn->dist;
+    out.c0 = tn->children[0];
+    out.c1 = tn->children[1];
+    return true;
+}
+
+static int      ClassifyUniformSubbox(int node, const vec3_t mins, const vec3_t maxs, int budget)
+{
+    if (node < 0)
+        return node;
+    node = RefineTnodeForBounds(node, mins, maxs);
+    if (node < 0)
+        return node;
+    const double margin = BoxPlaneMargin(mins, maxs);
+    int content = 0;
+    int eb = budget;
+    if (TestBoxAllEmpty_r(node, mins, maxs, margin, content, eb) && content < 0)
+        return content;
+    int sb = budget;
+    if (TestBoxAllSolid_r(node, mins, maxs, margin, sb))
+        return CONTENTS_SOLID;
+    return 0;
+}
+
+// Proves whether `node` acts identically to a single leaf-pair plane inside [seg_mins, seg_maxs]
+// for rays originating in [spot_min, spot_max]. Handles both thick walls and thin walls
+// (where another room sits behind an 8-unit wall: only the thin entry slab on the splitting
+// plane needs to be CONTENTS_SOLID because TestLine_r hits it first at `mid`).
+bool            TryClassifyAOSingleWall(int node, const vec3_t spot_min, const vec3_t spot_max,
+                                        const vec3_t seg_mins, const vec3_t seg_maxs,
+                                        single_tnode_t& out, int budget)
+{
+    if (node < 0)
+        return false;
+    const tnode_t* tn = &tnodes[node];
+    if (tn->children[0] < 0 && tn->children[1] < 0)
+    {
+        out.type = tn->type;
+        out.normal[0] = tn->normal[0];
+        out.normal[1] = tn->normal[1];
+        out.normal[2] = tn->normal[2];
+        out.dist = tn->dist;
+        out.c0 = tn->children[0];
+        out.c1 = tn->children[1];
+        return true;
+    }
+    if (tn->type >= plane_anyx)
+        return false;
+
+    const int axis = tn->type;
+    const double m = BoxPlaneMargin(seg_mins, seg_maxs);
+    const vec_t fsplit = (vec_t)((double)tn->dist - m);
+    const vec_t bsplit = (vec_t)((double)tn->dist + m);
+
+    vec3_t fmins = { seg_mins[0], seg_mins[1], seg_mins[2] };
+    if (fsplit > fmins[axis]) fmins[axis] = fsplit;
+    vec3_t bmaxs = { seg_maxs[0], seg_maxs[1], seg_maxs[2] };
+    if (bsplit < bmaxs[axis]) bmaxs[axis] = bsplit;
+
+    // Case 1: all ray origins strictly on front side of wall plane (front > ON_EPSILON/2).
+    if (spot_min[axis] - tn->dist > ON_EPSILON / 2 && fmins[axis] <= seg_maxs[axis])
+    {
+        const int eff_c0 = ClassifyUniformSubbox(tn->children[0], fmins, seg_maxs, budget);
+        if (eff_c0 < 0 && eff_c0 != CONTENTS_SOLID && eff_c0 != CONTENTS_SKY)
+        {
+            vec3_t smins = { seg_mins[0] - (vec_t)ON_EPSILON, seg_mins[1] - (vec_t)ON_EPSILON, seg_mins[2] - (vec_t)ON_EPSILON };
+            vec3_t smaxs = { seg_maxs[0] + (vec_t)ON_EPSILON, seg_maxs[1] + (vec_t)ON_EPSILON, seg_maxs[2] + (vec_t)ON_EPSILON };
+            smins[axis] = fsplit;
+            smaxs[axis] = bsplit;
+            int c1_ref = tn->children[1];
+            if (c1_ref >= 0)
+                c1_ref = RefineTnodeForBounds(c1_ref, smins, smaxs);
+            bool slab_solid = (c1_ref == CONTENTS_SOLID);
+            if (!slab_solid && c1_ref >= 0)
+            {
+                int sb = budget;
+                slab_solid = TestBoxAllSolid_r(c1_ref, smins, smaxs, BoxPlaneMargin(smins, smaxs), sb);
+            }
+            if (slab_solid)
+            {
+                out.type = tn->type;
+                out.normal[0] = tn->normal[0];
+                out.normal[1] = tn->normal[1];
+                out.normal[2] = tn->normal[2];
+                out.dist = tn->dist;
+                out.c0 = eff_c0;
+                out.c1 = CONTENTS_SOLID;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Case 2: all ray origins strictly on back side of wall plane (front < -ON_EPSILON/2).
+    if (spot_max[axis] - tn->dist < -ON_EPSILON / 2 && seg_mins[axis] <= bmaxs[axis])
+    {
+        const int eff_c1 = ClassifyUniformSubbox(tn->children[1], seg_mins, bmaxs, budget);
+        if (eff_c1 < 0 && eff_c1 != CONTENTS_SOLID && eff_c1 != CONTENTS_SKY)
+        {
+            vec3_t smins = { seg_mins[0] - (vec_t)ON_EPSILON, seg_mins[1] - (vec_t)ON_EPSILON, seg_mins[2] - (vec_t)ON_EPSILON };
+            vec3_t smaxs = { seg_maxs[0] + (vec_t)ON_EPSILON, seg_maxs[1] + (vec_t)ON_EPSILON, seg_maxs[2] + (vec_t)ON_EPSILON };
+            smins[axis] = fsplit;
+            smaxs[axis] = bsplit;
+            int c0_ref = tn->children[0];
+            if (c0_ref >= 0)
+                c0_ref = RefineTnodeForBounds(c0_ref, smins, smaxs);
+            bool slab_solid = (c0_ref == CONTENTS_SOLID);
+            if (!slab_solid && c0_ref >= 0)
+            {
+                int sb = budget;
+                slab_solid = TestBoxAllSolid_r(c0_ref, smins, smaxs, BoxPlaneMargin(smins, smaxs), sb);
+            }
+            if (slab_solid)
+            {
+                out.type = tn->type;
+                out.normal[0] = tn->normal[0];
+                out.normal[1] = tn->normal[1];
+                out.normal[2] = tn->normal[2];
+                out.dist = tn->dist;
+                out.c0 = CONTENTS_SOLID;
+                out.c1 = eff_c1;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    return false;
+}
+
+bool            TestLineSolidFromNode(int start_node, const vec3_t start, const vec3_t stop)
+{
+    PROF_CALL(PROF_TESTLINE);
+    if (start_node < 0)
+        return start_node == CONTENTS_SOLID;
+    // Ultra-fast single-leaf-pair shortcut: common when an AO cone straddles a single wall plane.
+    const tnode_t* tn0 = &tnodes[start_node];
+    if (tn0->children[0] < 0 && tn0->children[1] < 0)
+    {
+        float front, back;
+        if (tn0->type < plane_anyx)
+        {
+            const int axis = tn0->type;
+            front = start[axis] - tn0->dist;
+            back = stop[axis] - tn0->dist;
+        }
+        else
+        {
+            front = (start[0] * tn0->normal[0] + start[1] * tn0->normal[1] + start[2] * tn0->normal[2]) - tn0->dist;
+            back = (stop[0] * tn0->normal[0] + stop[1] * tn0->normal[1] + stop[2] * tn0->normal[2]) - tn0->dist;
+        }
+        if (front > ON_EPSILON / 2 && back > ON_EPSILON / 2)
+            return tn0->children[0] == CONTENTS_SOLID;
+        if (front < -ON_EPSILON / 2 && back < -ON_EPSILON / 2)
+            return tn0->children[1] == CONTENTS_SOLID;
+        if (fabs(front) <= ON_EPSILON && fabs(back) <= ON_EPSILON)
+        {
+            const int c0 = tn0->children[0], c1 = tn0->children[1];
+            if (c0 == CONTENTS_SOLID || c1 == CONTENTS_SOLID)
+                return true;
+            if (c0 == CONTENTS_SKY || c1 == CONTENTS_SKY)
+                return false;
+            return c0 != c1;
+        }
+        const int side = (front - back) < 0;
+        const int c_near = tn0->children[side];
+        const int c_far = tn0->children[!side];
+        if (c_near == CONTENTS_SOLID)
+            return true;
+        if (c_near == CONTENTS_SKY)
+            return false;
+        if (c_far == CONTENTS_SOLID)
+            return true;
+        if (c_far == CONTENTS_SKY)
+            return false;
+        return c_far != c_near;
+    }
+    int linecontent = 0;
+    return TestLine_r(start_node, start, stop, linecontent, NULL) == CONTENTS_SOLID;
 }
 
 int             TestLineFromNode(int start_node, const vec3_t start, const vec3_t stop
@@ -949,6 +1428,258 @@ bool            BeamRayBlocked(const vec3_t start, const vec3_t stop, signed cha
             *state == BEAM_UNTRIED? BEAM_NOTCLEAR: BEAM_MIXED;
     }
     return blocked;
+}
+
+// =====================================================================================
+//  TestBeamSkyProof
+//      Exact parallel-ray beam classification for sky rays (a[k] -> a[k] + ray_vec).
+//      Proves either:
+//        BEAM_CLEAR   : every ray in the convex hull of a[0..na-1] returns CONTENTS_SKY
+//        BEAM_BLOCKED : no ray in the convex hull of a[0..na-1] returns CONTENTS_SKY
+//        BEAM_MIXED   : not proven; caller traces normally
+//      Uses the probe ray's terminal leaf L (CONTENTS_SKY or CONTENTS_SOLID):
+//      first verifies every corner ray enters L strictly inside its planes and finds
+//      the latest entry parameter t_max_enter, then walks the parallel beam over
+//      [0, t_max_enter] to confirm no contradicting leaf exists before L.
+// =====================================================================================
+struct skybeam_t
+{
+    const double (*a)[3];
+    int na;
+    double dir[3];
+    double margin;
+    bool forbid_solid; // true when proving BEAM_CLEAR (all hit SKY); false when proving BEAM_BLOCKED (none hit SKY)
+};
+
+static bool     TestBeamSkyPrefix_r(int node, const skybeam_t& s, double t0, double t1, int& content, int& budget)
+{
+    while (1)
+    {
+        if (node < 0)
+        {
+            if (s.forbid_solid)
+            {
+                if (node == CONTENTS_SOLID)
+                    return false;
+                if (node == CONTENTS_SKY)
+                    return true;
+                if (!content)
+                    content = node;
+                return node == content;
+            }
+            else
+            {
+                if (node == CONTENTS_SKY)
+                    return false;
+                return true;
+            }
+        }
+        if (--budget < 0)
+            return false;
+        const tnode_t* tnode = &tnodes[node];
+        double mina = 1e30, maxa = -1e30, dv;
+        if (tnode->type < plane_anyx)
+        {
+            const int axis = tnode->type;
+            for (int k = 0; k < s.na; k++)
+            {
+                const double d = s.a[k][axis] - tnode->dist;
+                if (d < mina) mina = d;
+                if (d > maxa) maxa = d;
+            }
+            dv = s.dir[axis];
+        }
+        else
+        {
+            const double n0 = tnode->normal[0], n1 = tnode->normal[1], n2 = tnode->normal[2];
+            for (int k = 0; k < s.na; k++)
+            {
+                const double d = s.a[k][0] * n0 + s.a[k][1] * n1 + s.a[k][2] * n2 - tnode->dist;
+                if (d < mina) mina = d;
+                if (d > maxa) maxa = d;
+            }
+            dv = s.dir[0] * n0 + s.dir[1] * n1 + s.dir[2] * n2;
+        }
+        // front: (maxa + margin) + t * dv >= 0
+        double flo = t0, fhi = t1;
+        {
+            const double g0 = maxa + s.margin;
+            const double ga = g0 + dv * t0;
+            const double gb = g0 + dv * t1;
+            if (ga < 0.0 && gb < 0.0)
+            {
+                flo = 2.0; fhi = -1.0;
+            }
+            else if (ga < 0.0)
+            {
+                flo = -g0 / dv;
+            }
+            else if (gb < 0.0)
+            {
+                fhi = -g0 / dv;
+            }
+        }
+        // back: (margin - mina) - t * dv >= 0
+        double blo = t0, bhi = t1;
+        {
+            const double g0 = s.margin - mina;
+            const double ga = g0 - dv * t0;
+            const double gb = g0 - dv * t1;
+            if (ga < 0.0 && gb < 0.0)
+            {
+                blo = 2.0; bhi = -1.0;
+            }
+            else if (ga < 0.0)
+            {
+                blo = g0 / dv;
+            }
+            else if (gb < 0.0)
+            {
+                bhi = g0 / dv;
+            }
+        }
+        const bool front = flo <= fhi;
+        const bool back = blo <= bhi;
+        if (front && back)
+        {
+            if (!TestBeamSkyPrefix_r(tnode->children[0], s, flo, fhi, content, budget))
+                return false;
+            node = tnode->children[1];
+            t0 = blo;
+            t1 = bhi;
+        }
+        else if (front)
+        {
+            node = tnode->children[0];
+            t0 = flo;
+            t1 = fhi;
+        }
+        else if (back)
+        {
+            node = tnode->children[1];
+            t0 = blo;
+            t1 = bhi;
+        }
+        else
+        {
+            return true;
+        }
+    }
+}
+
+signed char     TestBeamSkyProof(const double (*a)[3], int na, const vec3_t ray_vec,
+                                 const vec3_t probestart, const vec3_t probestop,
+                                 bool probe_hit_sky, int budget, double* out_t_max)
+{
+    if (na <= 0 || na > 8)
+        return BEAM_MIXED;
+    int stack[MAX_PROBE_DEPTH];
+    int path[MAX_PROBE_DEPTH];
+    int pathlen = 0;
+    int linecontent = 0;
+    const int r = TestLineProbe_r(0, probestart, probestop, linecontent, stack, 0, path, pathlen);
+    const int wanted = probe_hit_sky ? CONTENTS_SKY : CONTENTS_SOLID;
+    if (r != wanted || pathlen == 0)
+        return BEAM_MIXED;
+
+    // Precompute exact plane distances for each corner and path plane (without margin)
+    // so we can bound the beam's true world extent along [0, t_enter] instead of BOGUS_RANGE.
+    double raw_a[MAX_PROBE_DEPTH][8], raw_dv[MAX_PROBE_DEPTH];
+    for (int i = 0; i < pathlen; i++)
+    {
+        const tnode_t* tnode = &tnodes[path[i] >> 1];
+        const double sign = (path[i] & 1) ? -1.0 : 1.0;
+        if (tnode->type < plane_anyx)
+        {
+            const int axis = tnode->type;
+            raw_dv[i] = sign * (double)ray_vec[axis];
+            for (int k = 0; k < na; k++)
+                raw_a[i][k] = sign * (a[k][axis] - (double)tnode->dist);
+        }
+        else
+        {
+            const double n0 = tnode->normal[0], n1 = tnode->normal[1], n2 = tnode->normal[2];
+            raw_dv[i] = sign * ((double)ray_vec[0] * n0 + (double)ray_vec[1] * n1 + (double)ray_vec[2] * n2);
+            for (int k = 0; k < na; k++)
+                raw_a[i][k] = sign * (a[k][0] * n0 + a[k][1] * n1 + a[k][2] * n2 - (double)tnode->dist);
+        }
+    }
+
+    // Stage 1: find nominal entry parameter t_raw_enter using ON_EPSILON.
+    double t_raw_enter = 0.0;
+    for (int k = 0; k < na; k++)
+    {
+        double t0 = 0.0, t1 = 1.0;
+        for (int i = 0; i < pathlen; i++)
+        {
+            const double ga = raw_a[i][k] - ON_EPSILON;
+            const double gb = ga + raw_dv[i];
+            if (ga <= 0.0 && gb <= 0.0)
+                return BEAM_MIXED;
+            if (ga <= 0.0)
+                t0 = qmax(t0, ga / (ga - gb));
+            else if (gb <= 0.0)
+                t1 = qmin(t1, ga / (ga - gb));
+            if (!(t0 < t1))
+                return BEAM_MIXED;
+        }
+        if (t0 > t_raw_enter)
+            t_raw_enter = t0;
+    }
+
+    // Compute conservative float drift margin over the actual prefix [0, t_est]
+    // (NOT scaled by BOGUS_RANGE = 131072, which would exceed DEFAULT_HUNT_OFFSET = 0.5).
+    const double t_est = qmin(1.0, t_raw_enter + 0.01);
+    const double ray_l1 = fabs((double)ray_vec[0]) + fabs((double)ray_vec[1]) + fabs((double)ray_vec[2]);
+    double prefix_size = 0.0;
+    for (int k = 0; k < na; k++)
+    {
+        prefix_size = qmax(prefix_size, fabs(a[k][0]) + fabs(a[k][1]) + fabs(a[k][2]));
+        prefix_size = qmax(prefix_size,
+            fabs(a[k][0] + t_est * (double)ray_vec[0]) +
+            fabs(a[k][1] + t_est * (double)ray_vec[1]) +
+            fabs(a[k][2] + t_est * (double)ray_vec[2]));
+    }
+    const double margin = ON_EPSILON + 4e-6 * prefix_size + 4e-7 * ray_l1;
+
+    // Stage 2: verify every corner strictly enters the terminal leaf with full margin.
+    double t_max_enter = 0.0;
+    for (int k = 0; k < na; k++)
+    {
+        double t0 = 0.0, t1 = 1.0;
+        for (int i = 0; i < pathlen; i++)
+        {
+            const double ga = raw_a[i][k] - margin;
+            const double gb = ga + raw_dv[i];
+            if (ga <= 0.0 && gb <= 0.0)
+                return BEAM_MIXED;
+            if (ga <= 0.0)
+                t0 = qmax(t0, ga / (ga - gb));
+            else if (gb <= 0.0)
+                t1 = qmin(t1, ga / (ga - gb));
+            if (!(t0 < t1))
+                return BEAM_MIXED;
+        }
+        if (t0 > t_max_enter)
+            t_max_enter = t0;
+    }
+    if (t_max_enter > t_est)
+        return BEAM_MIXED;
+
+    skybeam_t s;
+    s.a = a;
+    s.na = na;
+    s.dir[0] = ray_vec[0];
+    s.dir[1] = ray_vec[1];
+    s.dir[2] = ray_vec[2];
+    s.margin = margin;
+    s.forbid_solid = probe_hit_sky;
+    int content = 0;
+    if (!TestBeamSkyPrefix_r(0, s, 0.0, qmin(1.0, t_max_enter + 1e-6), content, budget))
+        return BEAM_MIXED;
+    if (out_t_max)
+        *out_t_max = qmin(1.0, t_max_enter + 1e-4);
+    return probe_hit_sky ? BEAM_CLEAR : BEAM_BLOCKED;
 }
 
 
@@ -1629,6 +2360,112 @@ bool OpaqueSphereNearAny (const vec3_t center, vec_t radius)
 			{
 				stack[sp++] = n.left;
 			}
+		}
+	}
+	return false;
+}
+
+bool SegmentBoxMayHitOpaque (const vec3_t lo, const vec3_t hi)
+{
+	if (StudioBoxIntersectsAABB (lo, hi))
+		return true;
+	if (s_opaque_bvh_nodes.empty ())
+		return false;
+	const vec_t pad = (vec_t)1.0;
+	auto hits_box = [&](const vec3_t mins, const vec3_t maxs) -> bool
+	{
+		return hi[0] + pad >= mins[0] && lo[0] - pad <= maxs[0]
+			&& hi[1] + pad >= mins[1] && lo[1] - pad <= maxs[1]
+			&& hi[2] + pad >= mins[2] && lo[2] - pad <= maxs[2];
+	};
+	if (!hits_box (s_opaque_bvh_nodes[0].mins, s_opaque_bvh_nodes[0].maxs))
+		return false;
+	int stack[64];
+	int sp = 0;
+	stack[sp++] = 0;
+	while (sp > 0)
+	{
+		const opaque_bvh_node_t &n = s_opaque_bvh_nodes[stack[--sp]];
+		if (n.left < 0)
+		{
+			const int end = n.right + n.count;
+			for (int i = n.right; i < end; i++)
+			{
+				const unsigned x = s_opaque_bvh_indices[i];
+				const opaquemodel_t *m = &opaquemodels[g_opaque_face_list[x].modelnum];
+				const vec_t *org = g_opaque_face_list[x].origin;
+				if (hi[0] + pad >= m->mins[0] + org[0] && lo[0] - pad <= m->maxs[0] + org[0]
+					&& hi[1] + pad >= m->mins[1] + org[1] && lo[1] - pad <= m->maxs[1] + org[1]
+					&& hi[2] + pad >= m->mins[2] + org[2] && lo[2] - pad <= m->maxs[2] + org[2])
+					return true;
+			}
+		}
+		else
+		{
+			if (hits_box (s_opaque_bvh_nodes[n.right].mins, s_opaque_bvh_nodes[n.right].maxs))
+				stack[sp++] = n.right;
+			if (hits_box (s_opaque_bvh_nodes[n.left].mins, s_opaque_bvh_nodes[n.left].maxs))
+				stack[sp++] = n.left;
+		}
+	}
+	return false;
+}
+
+bool SkyBeamMayHitOpaque (const vec3_t tile_min, const vec3_t tile_max, const vec3_t ray_vec, double max_t)
+{
+	if (StudioRayBoxMayHit (tile_min, tile_max, ray_vec, max_t))
+		return true;
+	if (s_opaque_bvh_nodes.empty ())
+		return false;
+	const vec3_t zero = { 0.0, 0.0, 0.0 };
+	const vec3_t ray_end = {
+		(vec_t)((double)ray_vec[0] * max_t),
+		(vec_t)((double)ray_vec[1] * max_t),
+		(vec_t)((double)ray_vec[2] * max_t)
+	};
+	const vec_t pad = (vec_t)1.0;
+	auto hits_box = [&](const vec3_t bmins, const vec3_t bmaxs) -> bool
+	{
+		const vec3_t emin = {
+			bmins[0] - tile_max[0] - pad,
+			bmins[1] - tile_max[1] - pad,
+			bmins[2] - tile_max[2] - pad
+		};
+		const vec3_t emax = {
+			bmaxs[0] - tile_min[0] + pad,
+			bmaxs[1] - tile_min[1] + pad,
+			bmaxs[2] - tile_min[2] + pad
+		};
+		return SegmentIntersectsAABB (zero, ray_end, emin, emax);
+	};
+	if (!hits_box (s_opaque_bvh_nodes[0].mins, s_opaque_bvh_nodes[0].maxs))
+		return false;
+	int stack[64];
+	int sp = 0;
+	stack[sp++] = 0;
+	while (sp > 0)
+	{
+		const opaque_bvh_node_t &n = s_opaque_bvh_nodes[stack[--sp]];
+		if (n.left < 0)
+		{
+			const int end = n.right + n.count;
+			for (int i = n.right; i < end; i++)
+			{
+				const unsigned x = s_opaque_bvh_indices[i];
+				const opaquemodel_t *m = &opaquemodels[g_opaque_face_list[x].modelnum];
+				const vec_t *org = g_opaque_face_list[x].origin;
+				const vec3_t bmins = { m->mins[0] + org[0], m->mins[1] + org[1], m->mins[2] + org[2] };
+				const vec3_t bmaxs = { m->maxs[0] + org[0], m->maxs[1] + org[1], m->maxs[2] + org[2] };
+				if (hits_box (bmins, bmaxs))
+					return true;
+			}
+		}
+		else
+		{
+			if (hits_box (s_opaque_bvh_nodes[n.right].mins, s_opaque_bvh_nodes[n.right].maxs))
+				stack[sp++] = n.right;
+			if (hits_box (s_opaque_bvh_nodes[n.left].mins, s_opaque_bvh_nodes[n.left].maxs))
+				stack[sp++] = n.left;
 		}
 	}
 	return false;

@@ -1294,3 +1294,59 @@ bool TestSegmentAgainstStudioList( const vec_t* p1, const vec_t* p2 )
 
 	return false;
 }
+
+bool StudioBoxIntersectsAABB( const vec3_t lo, const vec3_t hi )
+{
+	if( !num_models || !g_studio_bounds_valid )
+		return false;
+	if( hi[0] + 1.0f < g_studio_global_mins[0] || lo[0] - 1.0f > g_studio_global_maxs[0]
+		|| hi[1] + 1.0f < g_studio_global_mins[1] || lo[1] - 1.0f > g_studio_global_maxs[1]
+		|| hi[2] + 1.0f < g_studio_global_mins[2] || lo[2] - 1.0f > g_studio_global_maxs[2] )
+		return false;
+	for( int i = 0; i < num_models; i++ )
+	{
+		if( !models[i].mesh.GetMesh() )
+			continue;
+		if( hi[0] + 1.0f >= g_studio_mins[i][0] && lo[0] - 1.0f <= g_studio_maxs[i][0]
+			&& hi[1] + 1.0f >= g_studio_mins[i][1] && lo[1] - 1.0f <= g_studio_maxs[i][1]
+			&& hi[2] + 1.0f >= g_studio_mins[i][2] && lo[2] - 1.0f <= g_studio_maxs[i][2] )
+			return true;
+	}
+	return false;
+}
+
+bool StudioRayBoxMayHit( const vec3_t tile_min, const vec3_t tile_max, const vec3_t ray_vec, double max_t )
+{
+	if( !num_models || !g_studio_bounds_valid )
+		return false;
+	const vec3_t zero = { 0.0f, 0.0f, 0.0f };
+	const vec3_t ray_end = {
+		(vec_t)( ray_vec[0] * max_t ),
+		(vec_t)( ray_vec[1] * max_t ),
+		(vec_t)( ray_vec[2] * max_t )
+	};
+	auto hits_box = [&]( const vec3_t bmins, const vec3_t bmaxs ) -> bool
+	{
+		const vec3_t emin = {
+			bmins[0] - tile_max[0] - 1.0f,
+			bmins[1] - tile_max[1] - 1.0f,
+			bmins[2] - tile_max[2] - 1.0f
+		};
+		const vec3_t emax = {
+			bmaxs[0] - tile_min[0] + 1.0f,
+			bmaxs[1] - tile_min[1] + 1.0f,
+			bmaxs[2] - tile_min[2] + 1.0f
+		};
+		return SegmentIntersectsAABB( zero, ray_end, emin, emax );
+	};
+	if( !hits_box( g_studio_global_mins, g_studio_global_maxs ))
+		return false;
+	for( int i = 0; i < num_models; i++ )
+	{
+		if( !models[i].mesh.GetMesh() )
+			continue;
+		if( hits_box( g_studio_mins[i], g_studio_maxs[i] ))
+			return true;
+	}
+	return false;
+}

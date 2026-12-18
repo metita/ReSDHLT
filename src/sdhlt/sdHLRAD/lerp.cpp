@@ -55,6 +55,7 @@ struct localtriangulation_t
 
 	std::vector< Wedge > sortedwedges; // in clockwise order (same as Winding)
 	std::vector< HullPoint > sortedhullpoints; // in clockwise order (same as Winding)
+	vec_t max_hull_radius_sq;
 };
 
 struct facetriangulation_t
@@ -116,6 +117,14 @@ static bool CalcAdaptedSpot (const localtriangulation_t *lt, const vec3_t positi
 	VectorSubtract (position, lt->center, surfacespot);
 	dot = DotProduct (surfacespot, lt->normal);
 	VectorMA (surfacespot, -dot, lt->normal, spot);
+
+	// Fast path for coplanar faces: when surfacespot already lies in lt->plane,
+	// middle = frac * spot and v = (1 - frac) * spot, so |middle| + |v| == |spot|
+	// within |dot|, well under ON_EPSILON, leaving spot unchanged.
+	if (fabs (dot) <= 1e-4)
+	{
+		return true;
+	}
 
 	// use phong normal instead of face normal, because phong normal is a continuous function
 	if (phongnormal_in)
@@ -218,6 +227,18 @@ static vec_t GetDirection (const vec3_t spot, const vec3_t normal, vec3_t direct
 	return VectorNormalize (direction_out);
 }
 
+static inline double MonotonicAngleKey (const vec3_t leftdirection, const vec3_t rightdirection, const vec3_t normal)
+{
+	const double vx = (double)rightdirection[1] * (double)leftdirection[2] - (double)rightdirection[2] * (double)leftdirection[1];
+	const double vy = (double)rightdirection[2] * (double)leftdirection[0] - (double)rightdirection[0] * (double)leftdirection[2];
+	const double vz = (double)rightdirection[0] * (double)leftdirection[1] - (double)rightdirection[1] * (double)leftdirection[0];
+	const double s = vx * (double)normal[0] + vy * (double)normal[1] + vz * (double)normal[2];
+	const double c = (double)rightdirection[0] * (double)leftdirection[0]
+		+ (double)rightdirection[1] * (double)leftdirection[1]
+		+ (double)rightdirection[2] * (double)leftdirection[2];
+	return (s >= 0.0) ? (1.0 - c) : (3.0 + c);
+}
+
 static bool CalcWeight (const localtriangulation_t *lt, const vec3_t spot, vec_t *weight_out)
 	// It returns true when the point is inside the hull region (with boundary), even if weight = 0.
 {
@@ -229,14 +250,29 @@ static bool CalcWeight (const localtriangulation_t *lt, const vec3_t spot, vec_t
 
 	int i;
 	int j;
-	vec_t angle;
-	// Kept across calls: this runs once per candidate patch, millions of times
-	// per map, and a fresh vector meant a malloc/free pair every time. resize()
-	// on a live vector keeps the capacity it already grew to.
-	static thread_local std::vector< vec_t > angles;
 	vec_t frac;
 	vec_t len;
 	vec_t dist;
+
+	const int nhull = (int)lt->sortedhullpoints.size ();
+	if (nhull == 0)
+	{
+		if (GetDirection (spot, lt->normal, direction) <= 2 * ON_EPSILON)
+		{
+			*weight_out = 1.0;
+			return true;
+		}
+		*weight_out = 0.0;
+		return false;
+	}
+
+	// Quick bounding-sphere reject before sqrt/normalize and hull scan.
+	const vec_t spot_len_sq = DotProduct (spot, spot);
+	if (spot_len_sq > lt->max_hull_radius_sq)
+	{
+		*weight_out = 0.0;
+		return false;
+	}
 
 	if (GetDirection (spot, lt->normal, direction) <= 2 * ON_EPSILON)
 	{
@@ -244,28 +280,19 @@ static bool CalcWeight (const localtriangulation_t *lt, const vec3_t spot, vec_t
 		return true;
 	}
 
-	if ((int)lt->sortedhullpoints.size () == 0)
-	{
-		*weight_out = 0.0;
-		return false;
-	}
-
-	angles.resize ((int)lt->sortedhullpoints.size ());
-	for (i = 0; i < (int)lt->sortedhullpoints.size (); i++)
-	{
-		angle = GetAngle (lt->sortedhullpoints[i].direction, direction, lt->normal);
-		angles[i] = GetAngleDiff (angle, 0);
-	}
 	j = 0;
-	for (i = 1; i < (int)lt->sortedhullpoints.size (); i++)
+	double best_key = MonotonicAngleKey (lt->sortedhullpoints[0].direction, direction, lt->normal);
+	for (i = 1; i < nhull; i++)
 	{
-		if (angles[i] < angles[j])
+		const double key = MonotonicAngleKey (lt->sortedhullpoints[i].direction, direction, lt->normal);
+		if (key < best_key)
 		{
+			best_key = key;
 			j = i;
 		}
 	}
 	hp1 = &lt->sortedhullpoints[j];
-	hp2 = &lt->sortedhullpoints[(j + 1) % (int)lt->sortedhullpoints.size ()];
+	hp2 = &lt->sortedhullpoints[(j + 1) % nhull];
 
 	frac = GetFrac (hp1->spot, hp2->spot, direction, lt->normal);
 	
@@ -517,7 +544,6 @@ static void CalcInterpolation (const localtriangulation_t *lt, const vec3_t spot
 
 	int i;
 	int j;
-	vec_t angle;
 	static thread_local std::vector< vec_t > angles;      // see CalcWeight
 
 	if (GetDirection (spot, lt->normal, direction) <= 2 * ON_EPSILON)
@@ -542,22 +568,20 @@ static void CalcInterpolation (const localtriangulation_t *lt, const vec3_t spot
 	}
 	
 	// Find the wedge with minimum non-negative angle (counterclockwise) pass the spot
-	angles.resize ((int)lt->sortedwedges.size ());
-	for (i = 0; i < (int)lt->sortedwedges.size (); i++)
-	{
-		angle = GetAngle (lt->sortedwedges[i].leftdirection, direction, lt->normal);
-		angles[i] = GetAngleDiff (angle, 0);
-	}
+	const int nwedges = (int)lt->sortedwedges.size ();
 	j = 0;
-	for (i = 1; i < (int)lt->sortedwedges.size (); i++)
+	double best_key = MonotonicAngleKey (lt->sortedwedges[0].leftdirection, direction, lt->normal);
+	for (i = 1; i < nwedges; i++)
 	{
-		if (angles[i] < angles[j])
+		const double key = MonotonicAngleKey (lt->sortedwedges[i].leftdirection, direction, lt->normal);
+		if (key < best_key)
 		{
+			best_key = key;
 			j = i;
 		}
 	}
 	w = &lt->sortedwedges[j];
-	wnext = &lt->sortedwedges[(j + 1) % (int)lt->sortedwedges.size ()];
+	wnext = &lt->sortedwedges[(j + 1) % nwedges];
 
 	// Different wedge types have different interpolation methods
 	switch (w->shape)
@@ -1644,6 +1668,19 @@ static localtriangulation_t *CreateLocalTriangulation (const facetriangulation_t
 
 	// Calculate hull points
 	PlaceHullPoints (lt);
+
+	// Precompute conservative bounding radius for fast CalcWeight rejection.
+	vec_t max_r = 0.0;
+	for (size_t hi = 0; hi < lt->sortedhullpoints.size (); hi++)
+	{
+		const vec_t r = VectorLength (lt->sortedhullpoints[hi].spot);
+		if (r > max_r)
+		{
+			max_r = r;
+		}
+	}
+	const vec_t bound_r = max_r + 4 * ON_EPSILON;
+	lt->max_hull_radius_sq = bound_r * bound_r;
 
 	return lt;
 }

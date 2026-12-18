@@ -248,7 +248,11 @@ Winding::Winding(vec3_t *points, UINT32 numpoints)
 	m_NumPoints = numpoints;
 	m_MaxPoints = (m_NumPoints + 3) & ~3;	// groups of 4
 
+#ifdef SDHLRAD
+	m_Points = allocPoints(m_MaxPoints);
+#else
 	m_Points = new vec3_t[m_MaxPoints];
+#endif
 	memcpy(m_Points, points, sizeof(vec3_t) * m_NumPoints);
 }
 
@@ -261,18 +265,34 @@ void			Winding::initFromPoints(vec3_t *points, UINT32 numpoints)
 	m_NumPoints = numpoints;
 	m_MaxPoints = (m_NumPoints + 3) & ~3;	// groups of 4
 
+#ifdef SDHLRAD
+	m_Points = allocPoints(m_MaxPoints);
+#else
 	m_Points = new vec3_t[m_MaxPoints];
+#endif
 	memcpy(m_Points, points, sizeof(vec3_t) * m_NumPoints);
 }
 
 Winding&      Winding::operator=(const Winding& other)
 {
+#ifdef SDHLRAD
+    freePoints();
+    m_NumPoints = other.m_NumPoints;
+    m_MaxPoints = (m_NumPoints + 3) & ~3;   // groups of 4
+
+    m_Points = m_NumPoints ? allocPoints(m_MaxPoints) : NULL;
+    if (m_NumPoints)
+    {
+        memcpy(m_Points, other.m_Points, sizeof(vec3_t) * m_NumPoints);
+    }
+#else
     delete[] m_Points;
     m_NumPoints = other.m_NumPoints;
     m_MaxPoints = (m_NumPoints + 3) & ~3;   // groups of 4
 
     m_Points = new vec3_t[m_MaxPoints];
     memcpy(m_Points, other.m_Points, sizeof(vec3_t) * m_NumPoints);
+#endif
     return *this;
 }
 
@@ -283,8 +303,16 @@ Winding::Winding(UINT32 numpoints)
     m_NumPoints = numpoints;
     m_MaxPoints = (m_NumPoints + 3) & ~3;   // groups of 4
 
+#ifdef SDHLRAD
+    m_Points = m_NumPoints ? allocPoints(m_MaxPoints) : NULL;
+    if (m_NumPoints)
+    {
+        memset(m_Points, 0, sizeof(vec3_t) * m_NumPoints);
+    }
+#else
     m_Points = new vec3_t[m_MaxPoints];
     memset(m_Points, 0, sizeof(vec3_t) * m_NumPoints);
+#endif
 }
 
 Winding::Winding(const Winding& other)
@@ -292,13 +320,25 @@ Winding::Winding(const Winding& other)
     m_NumPoints = other.m_NumPoints;
     m_MaxPoints = (m_NumPoints + 3) & ~3;   // groups of 4
 
+#ifdef SDHLRAD
+    m_Points = m_NumPoints ? allocPoints(m_MaxPoints) : NULL;
+    if (m_NumPoints)
+    {
+        memcpy(m_Points, other.m_Points, sizeof(vec3_t) * m_NumPoints);
+    }
+#else
     m_Points = new vec3_t[m_MaxPoints];
     memcpy(m_Points, other.m_Points, sizeof(vec3_t) * m_NumPoints);
+#endif
 }
 
 Winding::~Winding()
 {
+#ifdef SDHLRAD
+    freePoints();
+#else
     delete[] m_Points;
+#endif
 }
 
 
@@ -351,7 +391,12 @@ void Winding::initFromPlane(const vec3_t normal, const vec_t dist)
 
     // project a really big     axis aligned box onto the plane
     m_NumPoints = 4;
+#ifdef SDHLRAD
+    m_MaxPoints = 4;
+    m_Points = allocPoints(m_MaxPoints);
+#else
     m_Points = new vec3_t[m_NumPoints];
+#endif
 
     VectorSubtract(org, vright, m_Points[0]);
     VectorAdd(m_Points[0], vup, m_Points[0]);
@@ -380,7 +425,12 @@ Winding::Winding(const dface_t& face
     int             v;
 
     m_NumPoints = face.numedges;
+#ifdef SDHLRAD
+    m_MaxPoints = (m_NumPoints + 3) & ~3;
+    m_Points = m_NumPoints ? allocPoints(m_MaxPoints) : NULL;
+#else
     m_Points = new vec3_t[m_NumPoints];
+#endif
 
     unsigned i;
     for (i = 0; i < face.numedges; i++)
@@ -642,18 +692,40 @@ bool          Winding::Chop(const vec3_t normal, const vec_t dist
 
     if (f)
     {
+#ifdef SDHLRAD
+        freePoints();
+        m_NumPoints = f->m_NumPoints;
+        m_MaxPoints = f->m_MaxPoints;
+        if (f->m_Points == f->m_InlinePoints)
+        {
+            m_Points = m_InlinePoints;
+            memcpy(m_Points, f->m_InlinePoints, sizeof(vec3_t) * m_NumPoints);
+        }
+        else
+        {
+            m_Points = f->m_Points;
+            f->m_Points = NULL;
+        }
+#else
         delete[] m_Points;
         m_NumPoints = f->m_NumPoints;
         m_Points = f->m_Points;
         f->m_Points = NULL;
+#endif
         delete f;
         return true;
     }
     else
     {
         m_NumPoints = 0;
+#ifdef SDHLRAD
+        freePoints();
+        m_Points = NULL;
+        m_MaxPoints = 0;
+#else
         delete[] m_Points;
         m_Points = NULL;
+#endif
         return false;
     }
 }
@@ -746,9 +818,15 @@ bool Winding::Clip(const dplane_t& split, bool keepon
 
     if (!counts[0])
     {
+#ifdef SDHLRAD
+        freePoints();
+        m_Points = NULL;
+        m_NumPoints = m_MaxPoints = 0;
+#else
         delete[] m_Points;
         m_Points = NULL;
         m_NumPoints = 0;
+#endif
         return false;
     }
 
@@ -759,8 +837,13 @@ bool Winding::Clip(const dplane_t& split, bool keepon
 
     unsigned maxpts = m_NumPoints + 4;                            // can't use counts[0]+2 because of fp grouping errors
     unsigned newNumPoints = 0;
+#ifdef SDHLRAD
+    vec3_t stackPoints[MAX_POINTS_ON_WINDING];
+    vec3_t* newPoints = (maxpts <= MAX_POINTS_ON_WINDING) ? stackPoints : new vec3_t[maxpts];
+#else
     vec3_t* newPoints = new vec3_t[maxpts];
     memset(newPoints, 0, sizeof(vec3_t) * maxpts);
+#endif
 
     for (i = 0; i < m_NumPoints; i++)
     {
@@ -811,6 +894,36 @@ bool Winding::Clip(const dplane_t& split, bool keepon
         Error("Winding::Clip : points exceeded estimate");
     }
 
+#ifdef SDHLRAD
+    if (newPoints == stackPoints)
+    {
+        if (newNumPoints > m_MaxPoints)
+        {
+            freePoints();
+            m_MaxPoints = (newNumPoints + 3) & ~3;
+            m_Points = allocPoints(m_MaxPoints);
+        }
+        memcpy(m_Points, stackPoints, sizeof(vec3_t) * newNumPoints);
+    }
+    else
+    {
+        freePoints();
+        m_Points = newPoints;
+        m_MaxPoints = maxpts;
+    }
+    m_NumPoints = newNumPoints;
+
+    RemoveColinearPoints(
+		epsilon
+		);
+	if (m_NumPoints == 0)
+	{
+		freePoints();
+		m_Points = NULL;
+		m_NumPoints = m_MaxPoints = 0;
+		return false;
+	}
+#else
     delete[] m_Points;
     m_Points = newPoints;
     m_NumPoints = newNumPoints;
@@ -825,6 +938,7 @@ bool Winding::Clip(const dplane_t& split, bool keepon
 		m_NumPoints = 0;
 		return false;
 	}
+#endif
 
     return true;
 }
@@ -1040,12 +1154,27 @@ void            Winding::resize(UINT32 newsize)
 {
     newsize = (newsize + 3) & ~3;   // groups of 4
 
+#ifdef SDHLRAD
+    vec3_t* newpoints = allocPoints(newsize);
+    m_NumPoints = qmin(newsize, m_NumPoints);
+    if (m_Points && newpoints != m_Points && m_NumPoints)
+    {
+        memcpy(newpoints, m_Points, sizeof(vec3_t) * m_NumPoints);
+    }
+    if (newpoints != m_Points)
+    {
+        freePoints();
+    }
+    m_Points = newpoints;
+    m_MaxPoints = newsize;
+#else
     vec3_t* newpoints = new vec3_t[newsize];
     m_NumPoints = qmin(newsize, m_NumPoints);
     memcpy(newpoints, m_Points, m_NumPoints);
     delete[] m_Points;
     m_Points = newpoints;
     m_MaxPoints = newsize;
+#endif
 }
 
 void			Winding::CopyPoints(vec3_t *points, int &numpoints)
@@ -1065,7 +1194,11 @@ void			Winding::Reset(void)
 {
 	if(m_Points)
 	{
+#ifdef SDHLRAD
+		freePoints();
+#else
 		delete [] m_Points;
+#endif
 		m_Points = NULL;
 	}
 

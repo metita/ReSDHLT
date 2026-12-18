@@ -2225,7 +2225,7 @@ static void     SortPatches()
     qsort((void*)g_patches, (size_t) g_num_patches, sizeof(patch_t), patch_sorter);
 
     // Fixup g_face_patches & Fixup patch->next
-    memset(g_face_patches, 0, sizeof(g_face_patches));
+    memset(g_face_patches, 0, (size_t)g_numfaces * sizeof(g_face_patches[0]));
     {
         unsigned        x;
         patch_t*        patch = g_patches + 1;
