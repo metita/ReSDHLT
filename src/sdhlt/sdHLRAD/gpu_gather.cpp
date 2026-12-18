@@ -13,6 +13,7 @@ int             g_gpu_phase = 0;
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -258,13 +259,17 @@ namespace
         }
         // Append packed level-4 parent triples right after the normals for
         // coarse-to-fine sky dome traversal (zero extra descriptor bindings).
-        if (skylevel >= 5 && g_skyparents[skylevel])
+        if (skylevel >= 5)
         {
-            for (int j = 0; j < g_numskynormals[skylevel]; j++)
+            EnsureSkyParents (skylevel);
+            if (g_skyparents[skylevel])
             {
-                float packed = 0.0f;
-                memcpy (&packed, &g_skyparents[skylevel][j], sizeof (float));
-                scene.sky_normals.push_back (packed);
+                for (int j = 0; j < g_numskynormals[skylevel]; j++)
+                {
+                    float packed = 0.0f;
+                    memcpy (&packed, &g_skyparents[skylevel][j], sizeof (float));
+                    scene.sky_normals.push_back (packed);
+                }
             }
         }
         scene.sky_lighting_fix = g_sky_lighting_fix? 1: 0;
@@ -1397,9 +1402,36 @@ bool GpuBuildFacelights ()
     const size_t statesize = RadGpuFaceStateSize ();
     int chunkfaces = CHUNK_FACES_START;
     gather_dispatch_stats dispatch_stats;
-    // The CPU-side count includes sun normals as separate rays. Do not
-    // double-count the sky, but do not treat a skylight as a single ray.
-    const size_t light_work = qmax (scene.lights.size (), light_stats.total);
+    // The CPU-side count includes sun normals as separate rays. Also account
+    // for diffuse sky dome rays and packed studio/opaque BVH tracing so heavy
+    // sky+PCF+studio workloads start at TDR-safe batch sizes (e.g. on AMD Polaris).
+    size_t diffuse_sky_rays = 0;
+    if (g_indirect_sun > 0.0)
+    {
+        for (const auto &lg : scene.lights)
+        {
+            if (lg.type == emit_skylight &&
+                (fabsf (lg.diffuse[0]) > 0.004f || fabsf (lg.diffuse[1]) > 0.004f || fabsf (lg.diffuse[2]) > 0.004f ||
+                 fabsf (lg.diffuse2[0]) > 0.004f || fabsf (lg.diffuse2[1]) > 0.004f || fabsf (lg.diffuse2[2]) > 0.004f))
+            {
+                diffuse_sky_rays += scene.num_sky_normals;
+                if (!g_sky_lighting_fix)
+                    break;
+            }
+        }
+    }
+    size_t light_work = qmax (scene.lights.size (), light_stats.total);
+    light_work = (diffuse_sky_rays <= SIZE_MAX - light_work) ? (light_work + diffuse_sky_rays) : SIZE_MAX;
+    if (scene.studio_box_ofs != 0 && scene.studio_box_ofs < scene.face_gap.size ())
+    {
+        // Unoccluded rays also traverse the packed studio/opaque BVH; scale by
+        // model/opaque count (2x..6x) so heavy sky+PCF+studio maps start at
+        // extreme/TDR-safe batches (chunk 32) on older GPUs such as AMD Polaris.
+        uint32_t bvh_models = 0;
+        memcpy (&bvh_models, &scene.face_gap[scene.studio_box_ofs], sizeof (bvh_models));
+        const size_t studio_factor = 2u + std::min<size_t> (bvh_models / 8u, 4u);
+        light_work = (light_work <= SIZE_MAX / studio_factor) ? (light_work * studio_factor) : SIZE_MAX;
+    }
     rad::gpu::DirectGatherSchedule schedule (GATHER_CHUNK_ITEMS, light_work, g_pcf, gather_device);
     if (g_profile)
     {

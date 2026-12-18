@@ -4,6 +4,7 @@
 #include "stringlib.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <map>
@@ -279,7 +280,8 @@ bool ExportStudioBVH( std::vector<float> &out )
 			{
 				if( fac.texture->flags & STUDIO_NF_ADDITIVE )
 					continue;
-				if( fac.texture->flags & STUDIO_NF_TRANSPARENT )
+				if( ( fac.texture->flags & STUDIO_NF_TRANSPARENT )
+					&& fac.texture->width > 0 && fac.texture->height > 0 )
 				{
 					const auto key = std::make_pair( extradata, (int)fac.texture->index );
 					auto it = alpha_tex_map.find( key );
@@ -321,9 +323,10 @@ bool ExportStudioBVH( std::vector<float> &out )
 				tb.maxs[k] = std::max( v0, std::max( v1, v2 ));
 				tb.centroid[k] = ( v0 + v1 + v2 ) * ( 1.0f / 3.0f );
 			}
-			tb.st[0] = fac.triangle[0].st[0]; tb.st[1] = fac.triangle[0].st[1];
-			tb.st[2] = fac.triangle[1].st[0]; tb.st[3] = fac.triangle[1].st[1];
-			tb.st[4] = fac.triangle[2].st[0]; tb.st[5] = fac.triangle[2].st[1];
+			auto safe_uv = []( float v ) -> float { return std::isfinite( v ) ? v : 0.0f; };
+			tb.st[0] = safe_uv( fac.triangle[0].st[0] ); tb.st[1] = safe_uv( fac.triangle[0].st[1] );
+			tb.st[2] = safe_uv( fac.triangle[1].st[0] ); tb.st[3] = safe_uv( fac.triangle[1].st[1] );
+			tb.st[4] = safe_uv( fac.triangle[2].st[0] ); tb.st[5] = safe_uv( fac.triangle[2].st[1] );
 			all_tris.push_back( tb );
 		}
 
@@ -423,8 +426,10 @@ bool ExportStudioBVH( std::vector<float> &out )
 				vz[ei] = (float)( vl[2] + op.origin[2] );
 				if( alpha_tex >= 0 )
 				{
-					vs[ei] = (float)( DotProduct( vl, ti.vecs[0] ) + ti.vecs[0][3] ) * inv_w;
-					vt[ei] = (float)( DotProduct( vl, ti.vecs[1] ) + ti.vecs[1][3] ) * inv_h;
+					const float su = (float)( DotProduct( vl, ti.vecs[0] ) + ti.vecs[0][3] ) * inv_w;
+					const float tv = (float)( DotProduct( vl, ti.vecs[1] ) + ti.vecs[1][3] ) * inv_h;
+					vs[ei] = std::isfinite( su ) ? su : 0.0f;
+					vt[ei] = std::isfinite( tv ) ? tv : 0.0f;
 				}
 			}
 

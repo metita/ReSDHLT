@@ -1659,6 +1659,25 @@ namespace rad
             }
 
 
+            VkPhysicalDeviceProperties dev_props = {};
+            g.fn.GetPhysicalDeviceProperties(g.physical, &dev_props);
+            const VkDeviceSize max_ssbo = dev_props.limits.maxStorageBufferRange;
+            auto fits_ssbo = [&](VkDeviceSize bytes, const char *label) -> bool
+            {
+                if (bytes <= max_ssbo)
+                    return true;
+                g.error = std::string("gather_begin: ") + label + " (" + std::to_string(bytes)
+                    + " bytes) exceeds maxStorageBufferRange (" + std::to_string(max_ssbo) + " bytes)";
+                return false;
+            };
+            if (!fits_ssbo((VkDeviceSize)vis_list.size() * sizeof(uint32_t), "vis_list")
+                || !fits_ssbo((VkDeviceSize)vis_range.size() * sizeof(uint32_t), "vis_range"))
+            {
+                if (reuse)
+                    gather_end_locked();
+                return false;
+            }
+
             if (reuse)
             {
                 // Geometry, light tables, readback buffers and the descriptor
@@ -1702,6 +1721,23 @@ namespace rad
             const VkDeviceSize near_size = 16 + (VkDeviceSize)gsess.max_near * 8;
             const VkDeviceSize results_size =
                 (VkDeviceSize)max_chunk_items * sizeof(gather_result_gpu);
+            const VkDeviceSize items_size =
+                (VkDeviceSize)max_chunk_items * sizeof(work_item_gpu);
+            if (!fits_ssbo((VkDeviceSize)scene.tnodes.size() * sizeof(tnode_gpu), "tnodes")
+                || !fits_ssbo((VkDeviceSize)scene.lightleafs.size() * sizeof(lightleaf_gpu), "lightleafs")
+                || !fits_ssbo((VkDeviceSize)scene.lights.size() * sizeof(light_gpu), "lights")
+                || !fits_ssbo((VkDeviceSize)scene.sun_normals.size() * sizeof(float), "sun_normals")
+                || !fits_ssbo((VkDeviceSize)scene.sky_normals.size() * sizeof(float), "sky_normals")
+                || !fits_ssbo((VkDeviceSize)scene.face_gap.size() * sizeof(float), "face_gap")
+                || !fits_ssbo(items_size, "work_items")
+                || !fits_ssbo(near_size, "near_pairs")
+                || !fits_ssbo(results_size, "results")
+                || ((uint64_t)max_chunk_items + width - 1u) / width > dev_props.limits.maxComputeWorkGroupCount[0])
+            {
+                if (g.error.empty())
+                    g.error = "gather_begin: dispatch exceeds maxComputeWorkGroupCount";
+                return false;
+            }
 
             const StorageUpload uploads[] = {
                 {&gsess.scene_bufs[0], scene.tnodes.data(), scene.tnodes.size() * sizeof(tnode_gpu)},
@@ -2510,6 +2546,19 @@ namespace rad
             // bind the same layout as gather.comp for the lifetime of the AO pass.
             aosess.studio_box_ofs = use_models ? scene.studio_box_ofs : 0;
             const size_t geometry_size = aosess.studio_box_ofs ? scene.face_gap.size() * sizeof(float) : 0;
+            VkPhysicalDeviceProperties ao_props = {};
+            g.fn.GetPhysicalDeviceProperties(g.physical, &ao_props);
+            const VkDeviceSize ao_max_ssbo = ao_props.limits.maxStorageBufferRange;
+            if ((VkDeviceSize)geometry_size > ao_max_ssbo
+                || (VkDeviceSize)tnodes.size() * sizeof(tnode_gpu) > ao_max_ssbo
+                || (VkDeviceSize)ao_normals.size() * sizeof(float) > ao_max_ssbo
+                || sample_size > ao_max_ssbo
+                || out_size > ao_max_ssbo
+                || ((uint64_t)max_samples + 63u) / 64u > ao_props.limits.maxComputeWorkGroupCount[0])
+            {
+                g.error = "ao_begin: scene exceeds device storage buffer or workgroup limits";
+                return false;
+            }
             // ExportStudioBVH emits each tree in preorder. AO visits the same
             // tree for hundreds of directions per point. In its private copy,
             // replace internal left-child links (always i+1) with escape links
