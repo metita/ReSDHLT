@@ -1,4 +1,5 @@
 #include "qrad.h"
+#include "colorgrade.h"
 #include "profiling.h"
 #include "raybench.h"
 #include "gpu_gather.h"
@@ -8792,6 +8793,10 @@ void            FinalLightFace(const int facenum)
 
 	        if ( g_colour_qgamma[2] != 1.0 ) 
 		        lb[2] = (float) pow(lb[2] / 256.0f, g_colour_qgamma[2]) * 256.0f;
+
+            // Grade base and combined styles before computing their byte deltas.
+            if (g_colorGrade.enabled)
+                g_colorGrade.apply(lb);
 
 	        // Two different ways of adding noise to the lightmap - colour jitter
 	        // (red, green and blue channels are independent), and mono jitter

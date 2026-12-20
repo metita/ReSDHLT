@@ -78,6 +78,11 @@ def check(root, tools):
     warm, (hits, total), warm_seconds = render(original)
     assert hits == total and hits > 0 and warm == cold, "full hit changed the output"
 
+    grading = ["-contrast", "1.15", "-temperature", "0.25", "-vibrance", "0.3"]
+    graded, (hits, total), _ = render(original, extra=grading)
+    reference, _, _ = render(original, control, grading)
+    assert hits == total and hits > 0 and graded == reference and graded != cold
+
     late = ["-gamma", "1.9", "-scale", "1.25", "-bounce", "4"]
     changed_output, (hits, total), _ = render(original, extra=late)
     reference, _, _ = render(original, control, late)

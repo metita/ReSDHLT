@@ -35,6 +35,8 @@ Drop a .map file, choose a quality preset and confirm the destination. F5 starts
 
 ## Final lighting
 
+Use **RAD > Color grading** or [the command-line controls](docs/FINAL_LIGHTING.md#color-grading) to adjust contrast, saturation, exposure, temperature and vibrance or load a 3D .cube LUT. Neutral settings preserve the original output.
+
 For repeated edits, RAD can reuse filtered faces and patch lighting across gamma, scale and bounce changes on CPU or Vulkan. Fresh GUI settings and all four presets enable incremental and face caching automatically. Saved projects keep their choices. From the command line, opt in with `-incremental -facecache` for compatible fixed-sampling, single-lightstyle scenes.
 
 The RAD panel adds opt-in direct sample caching (-lightcache), adaptive PCF (-adaptshadows), resident Vulkan multi-bounce lighting (-gpubounces) and early stopping (-converge). These four controls are off by default.

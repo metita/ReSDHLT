@@ -52,6 +52,7 @@ VALUE_OPTIONS = {
         "-fade", "-ambient", "-limiter", "-lights", "-gamma", "-dlight",
         "-sky", "-smooth", "-smooth2", "-coring", "-texdata", "-lightdata",
         "-vismatrix", "-dscale", "-colourgamma", "-colourscale",
+        "-contrast", "-saturation", "-temperature", "-exposure", "-vibrance", "-lut",
         "-colourjitter", "-jitter", "-minlight", "-skylevel", "-softsky",
         "-gpuadapter", "-drawsample", "-compress", "-rgbcompress", "-depth",
         "-blockopaque", "-waddir", "-texreflectgamma", "-texreflectscale",

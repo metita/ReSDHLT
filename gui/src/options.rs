@@ -161,6 +161,30 @@ impl VisQuality {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ColorGrading {
+    pub contrast: f32,
+    pub saturation: f32,
+    pub exposure: f32,
+    pub temperature: f32,
+    pub vibrance: f32,
+    pub lut: String,
+}
+
+impl Default for ColorGrading {
+    fn default() -> Self {
+        Self {
+            contrast: 1.0,
+            saturation: 1.0,
+            exposure: 0.0,
+            temperature: 0.0,
+            vibrance: 0.0,
+            lut: String::new(),
+        }
+    }
+}
+
 /// Everything the UI can set. Serialised as the saved profile.
 ///
 /// `PartialEq` is what the project auto-save watches: the options are compared
@@ -277,6 +301,7 @@ pub struct Options {
     pub pcf: u32,
     /// Bilateral limit on the subsample blend; 0 = off.
     pub blurclamp: f32,
+    pub grading: ColorGrading,
     pub rad_extra: String,
 
     // ---- interface ----
@@ -382,6 +407,7 @@ impl Default for Options {
             ao_color: [0, 0, 0],
             pcf: 1,
             blurclamp: 1.0,
+            grading: ColorGrading::default(),
             rad_extra: String::new(),
 
             ui_scale: 1.0,
@@ -454,7 +480,9 @@ impl Preset {
         let organize = o.organize_output;
         let project = o.project_name.clone();
 
+        let grading = std::mem::take(&mut o.grading);
         *o = Options::default();
+        o.grading = grading;
         o.ui_scale = scale;
         o.organize_output = organize;
         o.project_name = project;
@@ -1055,6 +1083,22 @@ impl Options {
         if self.blurclamp > 0.001 {
             push_num(&mut a, "-blurclamp", self.blurclamp);
         }
+        let grade = &self.grading;
+        let neutral = ColorGrading::default();
+        for (flag, value, default) in [
+            ("-contrast", grade.contrast, neutral.contrast),
+            ("-saturation", grade.saturation, neutral.saturation),
+            ("-exposure", grade.exposure, neutral.exposure),
+            ("-temperature", grade.temperature, neutral.temperature),
+            ("-vibrance", grade.vibrance, neutral.vibrance),
+        ] {
+            if value != default {
+                push_num(&mut a, flag, value);
+            }
+        }
+        if !grade.lut.trim().is_empty() {
+            push_num(&mut a, "-lut", grade.lut.trim());
+        }
         push_extra(&mut a, &self.rad_extra);
         a
     }
@@ -1145,6 +1189,7 @@ impl Options {
     }
 
     pub fn normalize_paths(&mut self) {
+        self.grading.lut = self.grading.lut.trim().to_string();
         self.map_path = self.map_path.trim().to_string();
         self.tools_dir = self.tools_dir.trim().to_string();
         self.output_dir = self.output_dir.trim().to_string();
@@ -1382,6 +1427,36 @@ mod final_quality_tests {
         saved.softsky = true;
         saved.skylevel = 5;
         assert!(!has(&saved, "-adaptshadows"));
+    }
+
+    #[test]
+    fn grading_is_optional_and_survives_presets() {
+        let mut opts: Options = serde_json::from_str("{}").unwrap();
+        let flags = [
+            "-contrast",
+            "-saturation",
+            "-exposure",
+            "-temperature",
+            "-vibrance",
+            "-lut",
+        ];
+        assert!(opts.rad_args().iter().all(|a| !flags.contains(&a.as_str())));
+
+        opts.grading.contrast = 1.5;
+        opts.grading.saturation = 0.0;
+        opts.grading.exposure = -2.0;
+        opts.grading.temperature = 0.5;
+        opts.grading.vibrance = -0.5;
+        opts.grading.lut = "  My Maps/amber.cube  ".into();
+        Preset::Release.apply(&mut opts);
+        let args = opts.rad_args();
+        for (flag, value) in
+            flags
+                .into_iter()
+                .zip(["1.5", "0", "-2", "0.5", "-0.5", "My Maps/amber.cube"])
+        {
+            assert!(args.windows(2).any(|w| w[0] == flag && w[1] == value));
+        }
     }
 
     #[test]

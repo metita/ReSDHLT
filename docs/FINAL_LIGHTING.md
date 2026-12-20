@@ -1,5 +1,27 @@
 # Final lighting
 
+## Color grading
+
+The RAD panel saves these settings with the project and keeps them when you change quality presets. From the command line, insert the flags before the map name.
+
+| Option | Range | Default | Effect |
+| --- | --- | --- | --- |
+| -exposure | -10 to 10 EV | 0 | Each +1 doubles post-gamma RGB before limiting. |
+| -temperature | -1 to 1 | 0 | Positive shifts toward red, negative toward blue. This is a relative tint in RGB. |
+| -contrast | 0 to 4 | 1 | Scale about 127.5 on the 0–255 scale. Zero produces flat gray. |
+| -saturation | 0 to 4 | 1 | Scale chroma around Rec. 709 luma. Zero removes light color. |
+| -vibrance | -1 to 1 | 0 | Adjust low-saturation colors more strongly. Neutral grays stay neutral. |
+| -lut | path | none | Apply a trilinear 3D .cube lookup after the controls above. |
+
+Example starting points for a warm interior, assuming default gamma and scale:
+
+* Amber shadows and highlights: `-contrast 1.24 -exposure -0.20 -temperature 0.42 -saturation 1.28 -vibrance 0.25`
+* Golden yellow with stronger local color: `-contrast 1.16 -exposure -0.08 -temperature 0.08 -saturation 1.5 -vibrance 0.32`
+
+Use `-lut "looks/warm room.cube"` with a path relative to the process working directory or an absolute path. Supported sizes are 2 through 65 per axis, red varying fastest. Optional DOMAIN_MIN and DOMAIN_MAX or LUT_3D_INPUT_RANGE describe normalized input (default 0 to 1). Coordinates clamp to the domain and interpolated outputs clamp to 0 to 1. A 1D shaper is unsupported. Prefer a 33³ table for quick iteration.
+
+Grading runs in the existing threaded finalization step after gamma and before the limiter, final minimum, style subtraction and quantization. Both CPU and Vulkan lighting use this step. Editing the grade can reuse compatible filtered face caches. No LUT file is needed at runtime. This changes baked lightmaps only. Textures, sky and HUD retain their own colors. GoldSrc lightstyles store additive deltas, so a LUT that inverts brightness cannot reproduce negative light contributions.
+
 ## Filtered faces
 
 As of 2.5.2, fresh GUI settings and all four presets enable incremental and face caching. Saved projects keep their settings. Command-line defaults are unchanged; add `-incremental -facecache` to opt in. Compatible fixed-sampling scenes with a single static lightstyle can use the face cache when global AO is enabled or AO is off. If Vulkan is unavailable or automatic selection chooses CPU, RAD can use the separate CPU cache. Unsupported scenes calculate lighting normally.

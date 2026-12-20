@@ -171,7 +171,7 @@ void RadCpuFaceCacheArguments(int argc, char **argv)
         // These settings run after the saved face/patch state. A changed
         // bounce count still reruns all transfers and bounces as usual.
         if ((!strcasecmp(argv[i], "-gamma") || !strcasecmp(argv[i], "-scale") ||
-             !strcasecmp(argv[i], "-bounce")) && i + 1 < argc)
+             !strcasecmp(argv[i], "-bounce") || ColorGrade::isOption(argv[i])) && i + 1 < argc)
         {
             ++i;
             continue;

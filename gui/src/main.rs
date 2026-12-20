@@ -3416,6 +3416,7 @@ impl App {
         });
 
         self.ui_rad_shading(ui, m);
+        self.ui_rad_grading(ui, m);
 
         card(
             ui,
@@ -3640,6 +3641,77 @@ impl App {
         );
 
         self.ui_extra(ui, "RAD");
+    }
+
+    fn ui_rad_grading(&mut self, ui: &mut egui::Ui, m: &Metrics) {
+        let grade = &mut self.opts.grading;
+        card(
+            ui,
+            tr("Corrección de color"),
+            tr("se aplica a los lightmaps finales"),
+            |ui| {
+                row(
+                    ui,
+                    m,
+                    tr("Contraste"),
+                    tr("Aumenta o reduce la diferencia entre luces y sombras."),
+                    Some("1"),
+                    |ui| slider_f32(ui, m, &mut grade.contrast, 0.0..=4.0),
+                );
+                row(
+                    ui,
+                    m,
+                    tr("Saturación"),
+                    tr("Con 0 la iluminación queda en escala de grises."),
+                    Some("1"),
+                    |ui| slider_f32(ui, m, &mut grade.saturation, 0.0..=4.0),
+                );
+                row(
+                    ui,
+                    m,
+                    tr("Exposición (EV)"),
+                    tr("Cada EV adicional duplica la intensidad."),
+                    Some("0"),
+                    |ui| slider_f32(ui, m, &mut grade.exposure, -10.0..=10.0),
+                );
+                row(
+                    ui,
+                    m,
+                    tr("Temperatura"),
+                    tr("Usa valores negativos para tonos fríos y positivos para tonos cálidos."),
+                    Some("0"),
+                    |ui| slider_f32(ui, m, &mut grade.temperature, -1.0..=1.0),
+                );
+                row(
+                    ui,
+                    m,
+                    tr("Intensidad selectiva"),
+                    tr("Ajusta sobre todo los colores poco saturados."),
+                    Some("0"),
+                    |ui| slider_f32(ui, m, &mut grade.vibrance, -1.0..=1.0),
+                );
+                row(
+                    ui,
+                    m,
+                    tr("LUT 3D"),
+                    tr("Selecciona una tabla de color .cube o deja el campo vacío."),
+                    None,
+                    |ui| {
+                        let path = grade.lut.trim();
+                        let state = (!path.is_empty()).then(|| Path::new(path).is_file());
+                        path_row(
+                            ui,
+                            m,
+                            &mut grade.lut,
+                            state,
+                            tr("Buscar"),
+                            || pick_file(tr("LUT 3D"), "cube"),
+                            true,
+                        );
+                    },
+                );
+            },
+        );
     }
 
     fn ui_rad_shading(&mut self, ui: &mut egui::Ui, m: &Metrics) {

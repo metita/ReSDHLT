@@ -28,6 +28,7 @@
 #endif
 
 #include "qrad.h"
+#include "colorgrade.h"
 #include "profiling.h"
 #include "raybench.h"
 #include "gpu_gather.h"
@@ -3840,6 +3841,12 @@ static void     Usage()
     // AJM: we dont need this extra crap
     //Log("-= Unofficial features added by Adam Foster (afoster@compsoc.man.ac.uk) =-\n\n");
     Log("   -colourgamma r g b  : Sets different gamma values for r, g, b\n" );
+    Log("   -contrast #         : Midpoint contrast (0..4, default 1)\n");
+    Log("   -saturation #       : Chroma multiplier (0..4, default 1)\n");
+    Log("   -exposure #         : Post-gamma exposure (-10..10 EV, default 0)\n");
+    Log("   -temperature #      : Cool to warm (-1..1, default 0)\n");
+    Log("   -vibrance #         : Selective saturation (-1..1, default 0)\n");
+    Log("   -lut file           : Trilinear 3D .cube LUT (size 2..65)\n");
     Log("   -colourscale r g b  : Sets different lightscale values for r, g ,b\n" );
     Log("   -colourjitter r g b : Adds noise, independent colours, for dithering\n");
     Log("   -jitter r g b       : Adds noise, monochromatic, for dithering\n");
@@ -4861,6 +4868,10 @@ int             main(const int argc, char** argv)
 				Error("expected three color values after '-colourgamma'\n");
 			}
         }
+        else if (g_colorGrade.parse(argv[i], i + 1 < argc ? argv[i + 1] : nullptr))
+        {
+            ++i;
+        }
         else if (!strcasecmp(argv[i], "-colourscale"))
         {
         	if (i + 3 < argc)
@@ -5327,6 +5338,7 @@ int             main(const int argc, char** argv)
     StripMapExtension(g_Mapname);
     OpenLog(g_clientid);
     atexit(CloseLog);
+    g_colorGrade.prepare();
     ThreadSetDefault();
     ThreadSetPriority(g_threadpriority);
     LogStart(argcold, argvold);
@@ -5384,6 +5396,7 @@ int             main(const int argc, char** argv)
 	}
 	ThreadSetPriority(g_threadpriority);
 	Settings();
+	g_colorGrade.print();
 	DeleteEmbeddedLightmaps ();
 	LoadTextures ();
     LoadRadFiles(g_Mapname, user_lights, argv[0]);

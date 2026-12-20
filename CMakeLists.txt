@@ -221,6 +221,7 @@ set(RAD_DIR ${SDHLT_DIR}/sdHLRAD)
 
 set(RAD_SOURCES
     ${COMMON_SOURCES}
+    ${RAD_DIR}/colorgrade.cpp
     ${RAD_DIR}/compress.cpp
     ${RAD_DIR}/lerp.cpp
     ${RAD_DIR}/lightmap.cpp
@@ -247,6 +248,7 @@ set(RAD_SOURCES
 set(RAD_HEADERS
     ${COMMON_HEADERS}
     ${COMMON_DIR}/anorms.h
+    ${RAD_DIR}/colorgrade.h
     ${RAD_DIR}/compress.h
 	${RAD_DIR}/list.h
 	${RAD_DIR}/meshdesc.h
