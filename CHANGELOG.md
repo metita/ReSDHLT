@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.8.0] - 2026-12-20
+
+- Added final lightmap color grading to sdHLRAD and the GUI. Adjust contrast,
+  saturation, exposure, temperature and vibrance, or load a trilinear 3D
+  `.cube` LUT (2 to 65 points per axis).
+- Grading runs during threaded lightmap finalization on both CPU and Vulkan
+  builds. Neutral settings preserve the original output. Changing the grade
+  can reuse the filtered face cache.
+
 ## [2.7.0] - 2026-12-18
 
 - Major byte-exact CPU RAD speedups across Draft, Recommended, Release, and
