@@ -128,9 +128,20 @@ namespace
             HashValue(hash, g_gpu_auto);
             HashValue(hash, g_gpu_transfers);
             HashValue(hash, g_gpu_adapter);
-            // Adapter -1 may resolve to a different GPU (or CPU fallback).
-            const char* device = GpuDeviceDescription();
-            HashBytes(hash, device, strlen(device) + 1);
+#ifdef SDHLT_GPU
+            // A CPU face-cache lookup also uses this key. Avoid a Vulkan
+            // probe for a graph that will be built entirely on the host.
+            const bool visibility = g_numbounce && GpuTracePatchVisibility((unsigned)total_patches);
+            const bool factors = g_numbounce && GpuMayComputeFormFactors((unsigned)total_patches);
+            HashValue(hash, visibility);
+            HashValue(hash, factors);
+            if (visibility || factors)
+            {
+                // Adapter -1 can resolve to a different GPU or CPU fallback.
+                const char* device = GpuDeviceDescription();
+                HashBytes(hash, device, strlen(device) + 1);
+            }
+#endif
         }
         HashValue(hash, total_patches);
         HashValue(hash, g_nummodels);

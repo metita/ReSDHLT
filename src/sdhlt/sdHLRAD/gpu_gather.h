@@ -36,13 +36,11 @@ extern int      g_gpu_phase;
 // compute AO concurrently, using the CPU pass's exact sample positions.
 extern bool     GpuBuildFacelights();
 #ifdef SDHLT_GPU
-// A small patch matrix rarely pays for staging all its ray endpoints.
-// Keep a gather-only request out of the visibility and transfer phases.
-inline bool GpuTracePatchVisibility(unsigned patches)
-{
-    return g_gpu && g_gpu_transfers &&
-        (!g_gpu_auto || patches >= (g_gpu_duty <= 50 ? 16384u : 4096u));
-}
+// The cache and the actual dispatches must agree about which stages
+// can touch Vulkan before looking up the adapter.
+constexpr size_t GPU_AUTO_TRANSFER_PAIRS = 1000000;
+bool GpuTracePatchVisibility(unsigned patches);
+bool GpuMayComputeFormFactors(unsigned patches);
 
 inline size_t GpuVisibilityBatch()
 {

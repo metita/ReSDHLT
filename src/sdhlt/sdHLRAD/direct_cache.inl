@@ -46,6 +46,9 @@ class DirectCache
             return;
         }
         add (scene, RadSceneFingerprint ());
+        // A GPU gather can run with CPU-only transfers.
+        const auto device = rad::gpu::device_name ();
+        scene = hash (scene, device.c_str (), device.size () + 1);
         add (scene, g_data->compact_to_style[0]);
         add (scene, s.pcf);
         add (scene, s.parallel_lights);

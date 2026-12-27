@@ -167,6 +167,9 @@ def details(text):
         if result:
             info[key] = [convert(x) for x in result.groups()]
     queue = re.search(r"(\d+) submissions, longest ([\d.]+)ms", text)
+    probe = re.search(r"Vulkan initialization attempted: (yes|no)", text)
+    if probe:
+        info["vulkan_probed"] = probe[1] == "yes"
     if queue:
         info.update(submissions=int(queue[1]), longest_ms=float(queue[2]))
     info["gpu_transfers"] = "MakeScales (GPU:" in text

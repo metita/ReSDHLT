@@ -67,6 +67,25 @@ int RadVisMatrixMethodId()
     return (int)g_method;
 }
 
+#ifdef SDHLT_GPU
+bool GpuTracePatchVisibility(unsigned patches)
+{
+    // Staging the endpoints of a small visibility matrix rarely pays off.
+    return g_gpu && g_gpu_transfers && g_method != eMethodNoVismatrix &&
+        (!g_gpu_auto || patches >= (g_gpu_duty <= 50 ? 16384u : 4096u));
+}
+
+bool GpuMayComputeFormFactors(unsigned patches)
+{
+    // VisitSparsePairs emits each pair once, then counts both directions.
+    // Even an entirely visible scene cannot exceed this bound.
+    const uint64_t pairs = patches ? uint64_t(patches) * (patches - 1) : 0;
+    return g_gpu && g_gpu_transfers && g_method == eMethodSparseVismatrix &&
+        !g_rgb_transfers && !g_customshadow_with_bouncelight &&
+        (!g_gpu_auto || pairs >= GPU_AUTO_TRANSFER_PAIRS);
+}
+#endif
+
 vec_t           g_fade = DEFAULT_FADE;
 
 patch_t*        g_face_patches[MAX_MAP_FACES];
@@ -5479,6 +5498,7 @@ int             main(const int argc, char** argv)
     if (g_profile && g_gpu && g_gpu_duty < 100)
     {
         const auto metrics = rad::gpu::get_duty_metrics();
+        Log("[PROF] Vulkan initialization attempted: %s\n", metrics.probed ? "yes" : "no");
         Log("[PROF] Vulkan duty target %d%%, submit-to-fence %.6fs, pacing sleep %.6fs, "
             "%zu submissions, longest %.3fms\n", g_gpu_duty, metrics.active_seconds, metrics.sleep_seconds,
             metrics.submissions, metrics.longest_seconds * 1000.0);

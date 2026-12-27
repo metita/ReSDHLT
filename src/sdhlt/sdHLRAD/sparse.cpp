@@ -816,7 +816,6 @@ namespace
     // below Vulkan's guaranteed 128 MB storage-buffer range. It also dispatches
     // 62,500 workgroups, below the guaranteed per-axis limit of 65,535.
     const size_t GPU_TRANSFER_BATCH_PAIRS = 4000000;
-    const size_t GPU_AUTO_TRANSFER_PAIRS = 1000000;
 
     size_t GpuTransferBatchPairs(size_t largest_row)
     {
@@ -922,8 +921,7 @@ bool MakeScalesSparseGpu()
 #ifndef SDHLT_GPU
     return false;
 #else
-    if (!g_gpu || !g_gpu_transfers || g_rgb_transfers
-        || g_customshadow_with_bouncelight)
+    if (!GpuMayComputeFormFactors(g_num_patches))
     {
         return false;
     }

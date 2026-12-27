@@ -1160,7 +1160,7 @@ namespace rad
         {
             std::lock_guard<std::mutex> lock(g_mutex);
             return { duty.active_seconds(), duty_sleep_seconds, duty.submissions(), duty.longest_seconds(),
-                     duty.charged_seconds(), duty.measured_seconds(), duty.measured_count() };
+                     duty.charged_seconds(), duty.measured_seconds(), duty.measured_count(), g.initialized };
         }
 
         std::string device_name()

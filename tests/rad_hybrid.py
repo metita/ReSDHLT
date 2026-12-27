@@ -57,15 +57,18 @@ def check(root, tools, duty):
 
     # This small map stays on the CPU through direct lighting, patch
     # visibility and Draft's single bounce. No incidental Vulkan work.
-    bsp.write_bytes(original)
-    log = invoke("RAD", ["-profile", "-bounce", "1", "-gpuauto", "-gpuduty", str(duty)])
-    small = details(log)
-    assert small["direct"] == "CPU" and small["submissions"] == 0, small
-    automatic = inspect_bsp(bsp)
-    bsp.write_bytes(original)
-    invoke("RAD", ["-profile", "-bounce", "1"])
-    assert automatic == inspect_bsp(bsp)
-    print("PASS small automatic job, zero GPU submissions", flush=True)
+    for matrix in ("auto", "sparse"):
+        common = ["-profile", "-bounce", "1", "-vismatrix", matrix]
+        bsp.write_bytes(original)
+        log = invoke("RAD", [*common, "-incremental", "-facecache", "-gpuauto", "-gpuduty", str(duty)])
+        small = details(log)
+        assert small["direct"] == "CPU" and small["submissions"] == 0, small
+        assert not small["vulkan_probed"], small
+        automatic = inspect_bsp(bsp)
+        bsp.write_bytes(original)
+        invoke("RAD", common)
+        assert automatic == inspect_bsp(bsp)
+    print("PASS small cached automatic jobs, no Vulkan initialization", flush=True)
 
     for pcf, width in [(1, 16), (2, 32), (4, 64), (8, 32)]:
         flags = ["-gpu-gather", "-gpuduty", str(duty), "-pcf", str(pcf)]

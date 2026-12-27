@@ -28,6 +28,7 @@ namespace rad
             double charged_seconds;
             double measured_seconds;
             std::size_t measured_count;
+            bool probed;
         };
         duty_metrics get_duty_metrics();
         std::string device_name();
