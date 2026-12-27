@@ -48,4 +48,6 @@ Use `--serial-reference` with two Vulkan builds to disable the cooperative kerne
 
 Use `--cooldown 2` to leave two untimed seconds between builds on a shared desktop. A nonzero `--max-delta` permits differences between A and B. Repeated builds of the same preset on each side must still have identical lighting.
 
+On a machine with one NVIDIA GPU, add `--nvidia-limit 34` to record whole-device utilization in each RAD row. This optional test guard needs `nvidia-smi` on PATH. It samples every 125 ms and waits up to four minutes for 16 quiet readings before launching RAD in either arm. That wait is reported separately and excluded from the timer. The guard stops the benchmark's RAD child if it sees a reading at or above the requested percentage, or if telemetry fails. Other processes can trigger the stop. The driver may repeat readings or miss a short burst. Very short runs can have no readings. This monitor is independent of the compiler's `-gpuduty` target.
+
 For cache behavior and command-line controls, see [Final lighting](FINAL_LIGHTING.md).

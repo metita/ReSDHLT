@@ -19,6 +19,7 @@ import tempfile
 import time
 
 from geometry_pipeline import make_grid
+from nvidia_guard import monitor_nvidia
 from pcf_gpu import box, make_scene
 from rad_cpu_shadows import add_lights
 from rad_presets import PRESETS
@@ -115,7 +116,7 @@ def inspect_bsp(path):
     return digest(data), hashes, lighting
 
 
-def execute(tool, flags, directory, stem, timeout, serial=False):
+def execute(tool, flags, directory, stem, timeout, serial=False, monitor=None):
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("SDHLT_")}
     env["SDHLT_INCREMENTAL_GEOMETRY"] = "1"
     if serial:
@@ -124,13 +125,17 @@ def execute(tool, flags, directory, stem, timeout, serial=False):
     start = time.perf_counter()
     with subprocess.Popen([str(tool), *flags, stem], cwd=directory, env=env,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as child:
+        if monitor:
+            monitor.attach(child)
         try:
-            data, _ = child.communicate(timeout=timeout)
+            data, _ = monitor.communicate(child, timeout) if monitor else child.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             child.kill()
             child.communicate()
             raise
         wall = time.perf_counter() - start
+        if monitor:
+            monitor.check()
         if os.name == "nt":
             ticks = [ctypes.c_uint64() for _ in range(4)]
             if not ctypes.windll.kernel32.GetProcessTimes(ctypes.c_void_p(int(child._handle)),
@@ -196,12 +201,18 @@ def compile_map(args, tools, source, directory, preset, device, serial):
         "VIS": ["-fast" if draft else "-full"],
         "RAD": rad,
     }
-    wall, cpu = {}, {}
+    wall, cpu, telemetry = {}, {}, {}
     for stage, flags in stages.items():
         tool = find_tool(tools, "sdHL" + stage)
-        wall[stage], cpu[stage], log = execute(tool, common + flags, directory, name, args.timeout, serial)
+        with monitor_nvidia(args.nvidia_limit if stage == "RAD" else None) as monitor:
+            if monitor:
+                telemetry = dict(idle_wait_seconds=monitor.wait_idle(), interval_ms=monitor.interval_ms,
+                                 samples_percent=monitor.samples)
+            wall[stage], cpu[stage], log = execute(tool, common + flags, directory, name, args.timeout, serial, monitor)
     record = {"device": device, "wall": wall, "cpu": cpu, "seconds": round(sum(wall.values()), 6),
               "cpu_seconds": round(sum(cpu.values()), 6), **details(log)}
+    if telemetry:
+        record["nvidia"] = telemetry
     if device != "cpu" and "vulkan" not in record:
         raise AssertionError("missing Vulkan duty report")
     if record["fallback"]:
@@ -230,6 +241,8 @@ def main():
                    help="disable cooperative AO and light shaders on arm A, using the same routing policy")
     p.add_argument("--threads", type=int, default=min(5, max(1, (os.cpu_count() or 1) // 2)))
     p.add_argument("--duty", type=int, default=20)
+    p.add_argument("--nvidia-limit", type=int, choices=range(1, 101), metavar="PERCENT",
+                   help="monitor a single NVIDIA card and stop RAD at this device-wide reading")
     p.add_argument("--repeats", type=int, default=2, help="paired runs, alternating AB and BA")
     p.add_argument("--cooldown", type=int, default=0, help="untimed seconds between full builds")
     p.add_argument("--presets", choices=list(PRESETS), nargs="+", default=list(PRESETS))
@@ -250,7 +263,7 @@ def main():
     report = dict(scene=args.map.stem if args.map else args.scene, size=args.size, device=args.device,
                   serial_reference=args.serial_reference, repeats=args.repeats, max_delta=args.max_delta,
                   devices=devices, threads=args.threads, duty=args.duty if set(devices.values()) != {"cpu"} else None,
-                  cooldown=args.cooldown, binaries={}, runs=[], medians={})
+                  cooldown=args.cooldown, nvidia_limit=args.nvidia_limit, binaries={}, runs=[], medians={})
     for arm, directory in builds.items():
         rad = find_tool(directory, "sdHLRAD").read_bytes()
         report["binaries"][arm] = {"RAD": digest(rad), **{

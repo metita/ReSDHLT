@@ -93,6 +93,7 @@ jobs:
       if: runner.os == 'Linux'
       run: |
         python3 tests/geometry_pipeline.py --tools-dir tools --grid 10 --legacy-merge
+        python3 tests/test_nvidia_guard.py
         python3 tests/lightmap_output.py --tools-dir tools
         python3 tests/color_grading.py --tools-dir tools
         python3 tests/rad_presets.py --tools-dir tools
