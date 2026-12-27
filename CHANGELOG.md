@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.9.0] - 2026-12-27
+
+- RAD can overlap tiled CPU lighting with Vulkan ambient occlusion. A bounded
+  queue keeps work moving while the GPU rests. Dense AO and direct lighting
+  kernels trace independent rays in parallel and sum them in the original order.
+- Added `-gpuduty 1..100` and Vulkan timing counters under `-profile`. New GUI
+  profiles start with half the logical CPU threads, low priority and automatic
+  Vulkan at 50% duty. Quality presets keep hardware settings. Existing projects
+  and command-line defaults retain their previous behavior.
+- Reuse PCF visibility across neighboring receivers with their own texture
+  grids. Share clear paths to nearby emitters, cull distant models and skip
+  repeated AO traces on flat surfaces. Sampling levels and bounce counts stay
+  unchanged.
+- CSG clips only the needed polygon half. BSP scores split planes in compact
+  face ranges. VIS reuses portal projections and reserves space for the
+  wrapping vertex when clipping a 128-point winding.
+- Added [paired benchmarks](docs/PERFORMANCE_2_9.md) for the four presets,
+  generated model and brush fixtures, per-lump comparisons and an optional
+  NVIDIA utilization guard for benchmark runs.
+
 ## [2.8.0] - 2026-12-20
 
 - Added final lightmap color grading to sdHLRAD and the GUI. Adjust contrast,

@@ -1,0 +1,87 @@
+ReSDHLT 2.9.0 | Local functional checks | 3e7ec26
+Windows x64, AMD Ryzen 5 5600G, GeForce GTX 1060 3 GB, NVIDIA 582.53
+Selected program output. Idle waits and monitor summaries omitted.
+These are separate fixtures from the full preset benchmarks.
+
+studio_shadows.py (x64, signed 2.8.0 CPU reference)
+PASS studio mode 1, masked=False, PCF 4, 25179 identical bytes
+PASS studio mode 1, masked=True, PCF 4, 25179 identical bytes
+PASS studio mode 0, masked=False, PCF 1, 25179 identical bytes
+PASS studio mode 2, masked=False, PCF 2, 25179 identical bytes
+
+studio_shadows.py (AVX2, signed 2.8.0 CPU reference)
+PASS studio mode 1, masked=False, PCF 4, 25179 identical bytes
+PASS studio mode 1, masked=True, PCF 4, 25179 identical bytes
+PASS studio mode 0, masked=False, PCF 1, 25179 identical bytes
+PASS studio mode 2, masked=False, PCF 2, 25179 identical bytes
+
+rad_cpu_shadows.py (AVX2)
+PASS room AO 3/PCF 2: identical BSP c1d7e660ddd3
+PASS room AO 5/PCF 4: identical BSP d7acfc9fec73
+PASS tilted AO 3/PCF 2: identical BSP d7db46f37882
+PASS tilted AO 5/PCF 4: identical BSP 09b75051a429
+PASS grid AO 3/PCF 2: identical BSP 118b5f4064bd
+PASS grid AO 5/PCF 4: identical BSP 4f0c4f4a24c4
+
+rad_hybrid.py (AVX2, VK_LAYER_KHRONOS_validation, duty 8)
+PASS small cached automatic jobs, no Vulkan initialization
+PASS patch lighting without empty Vulkan work
+PASS ordered Vulkan lights, PCF 1, width 16
+PASS ordered Vulkan lights, PCF 2, width 32
+PASS ordered Vulkan lights, PCF 4, width 64
+PASS ordered Vulkan lights, PCF 8, width 32
+PASS hybrid AO level 3, 14006 device samples, max CPU delta 0
+PASS hybrid AO level 5, 13962 device samples, max CPU delta 0
+PASS hybrid warm hit 41/41, duty change and edited lighting
+PASS AO 3, 36 opaque brushes, exact hybrid output
+PASS AO 5, 36 opaque brushes, exact hybrid output
+PASS 36 studio models, 4494 Vulkan model samples, max CPU delta 0
+PASS 144 studio models, timestamps on/off, 202 cached faces, max CPU delta 1
+
+pcf_gpu.py (AVX2, duty 12)
+PASS PCF 2: 7494 identical lighting bytes
+PASS PCF 3: 7494 identical lighting bytes
+PASS PCF 4: 7494 identical lighting bytes
+PASS PCF 8: 7494 identical lighting bytes
+
+ao_cache.py (AVX2, duty 12)
+PASS Vulkan AO cache: repeat, lighting edit, checksum, truncation, AO level, clean BSP
+
+face_cache.py (AVX2, duty 12)
+PASS cold: miss
+PASS unchanged: 41/41 faces reused
+PASS gamma: 41/41 faces reused
+PASS rebounds: 41/41 faces reused
+PASS exposure: 41/41 faces reused
+PASS lamp intensity: 18/41 faces reused
+PASS corruption: miss
+PASS repaired: 41/41 faces reused
+PASS truncation: miss
+PASS blur change: miss
+PASS same blur: 41/41 faces reused
+
+direct_cache.py (AVX2, duty 12)
+PASS none: 0/23422 samples reused
+PASS all: 23422/23422 samples reused
+PASS partial: 8248/23422 samples reused
+PASS partial: 19033/23422 samples reused
+PASS partial: 5032/23422 samples reused
+PASS partial: 8248/23422 samples reused
+PASS partial: 8248/23422 samples reused
+PASS none: 0/23422 samples reused
+PASS none: 0/23422 samples reused
+PASS none: 0/23422 samples reused
+PASS none: 0/23422 samples reused
+PASS none: 0/23422 samples reused
+PASS all cached BSPs identical to uncached solves
+
+gpu_bounces.py (AVX2, duty 12)
+PASS 2 bounces: 4242 lighting bytes, maximum CPU/GPU delta 0
+PASS 3 bounces: 4242 lighting bytes, maximum CPU/GPU delta 0
+PASS 12 bounces: 4242 lighting bytes, maximum CPU/GPU delta 0
+PASS 64 bounces: 4242 lighting bytes, maximum CPU/GPU delta 0
+PASS exact fixed point on GPU and CPU, approximate stop, RGB fallback
+
+adaptive_shadows.py (AVX2, duty 12)
+CPU: 7494 bytes, changed 1, max 1, MAE 0.00013
+Vulkan: 7494 bytes, changed 6, max 1, MAE 0.00080

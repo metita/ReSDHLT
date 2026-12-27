@@ -6,7 +6,7 @@ High-performance GoldSrc map compilation tools (`sdHLCSG`, `sdHLBSP`, `sdHLVIS`,
 
 Forked from [seedee/SDHLT](https://github.com/seedee/SDHLT) (descended from Vluzacn's ZHLT and Valve's original tools), ReSDHLT focuses on four things:
 
-1. **Speed** — up to **100×–150× faster** full compiles on real-world maps through algorithmic redesigns across CSG, BSP, VIS, and RAD, plus optional Vulkan GPU compute.
+1. **Speed** — across seven test scenes, two independent runs measured **3.15–3.25× speedups in Release** and **4.03–4.04× in Cinema** over 2.8.0 with two CPU workers. See [all four presets and the separate Vulkan results](docs/PERFORMANCE_2_9.md).
 2. **Modern lighting & visual fidelity** — ray-traced ambient occlusion (`-ao` / `-aoall`), studio model shadows (`-studioshadow` / `-studioshadowall`), soft shadows (`-pcf`, `-blurclamp`), water embedded lightmaps, and seamless coplanar bounce interpolation.
 3. **Actionable diagnostics** — shortest-path leak trails marking the exact hole (`-allleaks`), upfront lightmap atlas overflow checks (`AllocBlock`), texture cost breakdowns (`-texchart`), and built-in post-compile map analysis.
 4. **Reproducible output** — deterministic builds by default so identical maps produce identical geometry.
@@ -49,7 +49,11 @@ The **Release** preset uses PCF 2, AO level 3, model shadows, 12 bounces and inc
 
 On large maps RAD can trace direct light on the CPU while Vulkan computes ambient occlusion. The automatic policy checks the lights, model count, PCF and AO settings. Small jobs can finish sooner on the CPU. The GPU percentage controls average active time between submissions. Short peaks are possible.
 
-See the [2.9 benchmark report](docs/PERFORMANCE_2_9.md) for comparisons with 2.8.0, output checks, repeatable scenes and the cost of pacing.
+On a GTX 1060, automatic Vulkan reduced a clean Cinema build of the 144-model Exhibit scene from **2.339 s to 1.585 s** with the same two-worker build and a 15% GPU duty target. This compares two modes of 2.9.0. The CPU results below compare two compiler versions.
+
+![CPU speedups over 2.8.0 across seven scenes and a separate 2.9.0 Vulkan test](docs/benchmarks/v2.9.0/compile-times.png)
+
+The [2.9 benchmark report](docs/PERFORMANCE_2_9.md) includes per-scene results, output checks, raw data and reproduction commands.
 
 ### Historical measurements
 

@@ -1,0 +1,621 @@
+{
+  "scene": "exhibit",
+  "size": 3,
+  "device": "auto",
+  "serial_reference": false,
+  "repeats": 4,
+  "max_delta": 1,
+  "devices": {
+    "A": "cpu",
+    "B": "auto"
+  },
+  "threads": 2,
+  "duty": 15,
+  "cooldown": 0,
+  "nvidia_limit": 34,
+  "binaries": {
+    "A": {
+      "RAD": "d6cfd23596008b2d10cd01c3ff701952102c45f96234393b79add8f371ed9cb2",
+      "CSG": "cb5c089e36426060a439ae69efa7285d07e72054c4789e4951cc89441a371d7c",
+      "BSP": "5dd988e8553642f726e2a8269314e01c4e50e4d2087ad94de85e04b466ceb481",
+      "VIS": "d896e1a4b8b189e854e17997b65f49093095d1b6ec15de093d4a0a4fdae7c7ce"
+    },
+    "B": {
+      "RAD": "d6cfd23596008b2d10cd01c3ff701952102c45f96234393b79add8f371ed9cb2",
+      "CSG": "cb5c089e36426060a439ae69efa7285d07e72054c4789e4951cc89441a371d7c",
+      "BSP": "5dd988e8553642f726e2a8269314e01c4e50e4d2087ad94de85e04b466ceb481",
+      "VIS": "d896e1a4b8b189e854e17997b65f49093095d1b6ec15de093d4a0a4fdae7c7ce"
+    }
+  },
+  "runs": [
+    {
+      "device": "cpu",
+      "wall": {
+        "CSG": 0.023785,
+        "BSP": 0.033693,
+        "VIS": 0.023374,
+        "RAD": 2.441684
+      },
+      "cpu": {
+        "CSG": 0.03125,
+        "BSP": 0.03125,
+        "VIS": 0.03125,
+        "RAD": 4.453125
+      },
+      "seconds": 2.522536,
+      "cpu_seconds": 4.546875,
+      "rad_phases": [
+        2.339,
+        0.017,
+        0.003
+      ],
+      "lights": [
+        10,
+        0
+      ],
+      "models": [
+        144
+      ],
+      "gpu_transfers": false,
+      "gpu_visibility": false,
+      "direct": "CPU",
+      "fallback": false,
+      "nvidia": {
+        "idle_wait_seconds": 9.025,
+        "interval_ms": 125,
+        "samples_percent": [
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          2,
+          2,
+          1,
+          1,
+          1,
+          1,
+          1,
+          2
+        ]
+      },
+      "bsp": "b1e9b699a78aae25aa866e1c69fde52d1e488634107fa519309819ef656f97ae",
+      "other_lumps": "737baa83677492fc02224bbdb7b6394a78c9f05dad0cfd73134c1febb33c3350",
+      "lighting": "729951cb7c870fb3c0748e6013eae38968ec0160ad20a81146aa510c64658d4e",
+      "lighting_bytes": 49077,
+      "preset": "cinematic",
+      "arm": "A",
+      "pair": 1,
+      "changed": 0,
+      "max_delta": 0
+    },
+    {
+      "device": "auto",
+      "wall": {
+        "CSG": 0.025224,
+        "BSP": 0.038728,
+        "VIS": 0.023627,
+        "RAD": 1.49811
+      },
+      "cpu": {
+        "CSG": 0.03125,
+        "BSP": 0.046875,
+        "VIS": 0.03125,
+        "RAD": 2.640625
+      },
+      "seconds": 1.585689,
+      "cpu_seconds": 2.75,
+      "ao": [
+        0,
+        31315,
+        105053
+      ],
+      "vulkan": [
+        0.105751,
+        0.430511
+      ],
+      "vulkan_timing": [
+        0.103012,
+        0.08771,
+        196.0
+      ],
+      "rad_phases": [
+        1.373,
+        0.015,
+        0.004
+      ],
+      "lights": [
+        10,
+        0
+      ],
+      "models": [
+        144
+      ],
+      "vulkan_probed": true,
+      "submissions": 199,
+      "longest_ms": 1.063,
+      "gpu_transfers": false,
+      "gpu_visibility": false,
+      "direct": "hybrid",
+      "ao_kernel": "group",
+      "fallback": false,
+      "nvidia": {
+        "idle_wait_seconds": 4.014,
+        "interval_ms": 125,
+        "samples_percent": [
+          1,
+          1,
+          2,
+          7,
+          10,
+          10,
+          8,
+          9,
+          8,
+          8,
+          10,
+          11
+        ]
+      },
+      "bsp": "a70894b323937d7d6247e444d3d768b8642abd17e76a127276a0b8cd013553ca",
+      "other_lumps": "737baa83677492fc02224bbdb7b6394a78c9f05dad0cfd73134c1febb33c3350",
+      "lighting": "5a014b15730776b351ce27c7f455d9468d8568d576082aeb75a442f590ab82e3",
+      "lighting_bytes": 49077,
+      "preset": "cinematic",
+      "arm": "B",
+      "pair": 1,
+      "changed": 45,
+      "max_delta": 1
+    },
+    {
+      "device": "auto",
+      "wall": {
+        "CSG": 0.023234,
+        "BSP": 0.035085,
+        "VIS": 0.023959,
+        "RAD": 1.535238
+      },
+      "cpu": {
+        "CSG": 0.015625,
+        "BSP": 0.03125,
+        "VIS": 0.03125,
+        "RAD": 2.734375
+      },
+      "seconds": 1.617516,
+      "cpu_seconds": 2.8125,
+      "ao": [
+        0,
+        31190,
+        105053
+      ],
+      "vulkan": [
+        0.105875,
+        0.444006
+      ],
+      "vulkan_timing": [
+        0.10324,
+        0.088207,
+        198.0
+      ],
+      "rad_phases": [
+        1.409,
+        0.013,
+        0.004
+      ],
+      "lights": [
+        10,
+        0
+      ],
+      "models": [
+        144
+      ],
+      "vulkan_probed": true,
+      "submissions": 201,
+      "longest_ms": 0.92,
+      "gpu_transfers": false,
+      "gpu_visibility": false,
+      "direct": "hybrid",
+      "ao_kernel": "group",
+      "fallback": false,
+      "nvidia": {
+        "idle_wait_seconds": 7.935,
+        "interval_ms": 125,
+        "samples_percent": [
+          1,
+          1,
+          2,
+          7,
+          7,
+          10,
+          7,
+          8,
+          8,
+          8,
+          10,
+          12
+        ]
+      },
+      "bsp": "a70894b323937d7d6247e444d3d768b8642abd17e76a127276a0b8cd013553ca",
+      "other_lumps": "737baa83677492fc02224bbdb7b6394a78c9f05dad0cfd73134c1febb33c3350",
+      "lighting": "5a014b15730776b351ce27c7f455d9468d8568d576082aeb75a442f590ab82e3",
+      "lighting_bytes": 49077,
+      "preset": "cinematic",
+      "arm": "B",
+      "pair": 2,
+      "changed": 45,
+      "max_delta": 1
+    },
+    {
+      "device": "cpu",
+      "wall": {
+        "CSG": 0.025141,
+        "BSP": 0.034247,
+        "VIS": 0.022578,
+        "RAD": 2.244872
+      },
+      "cpu": {
+        "CSG": 0.015625,
+        "BSP": 0.046875,
+        "VIS": 0.03125,
+        "RAD": 4.28125
+      },
+      "seconds": 2.326838,
+      "cpu_seconds": 4.375,
+      "rad_phases": [
+        2.145,
+        0.014,
+        0.003
+      ],
+      "lights": [
+        10,
+        0
+      ],
+      "models": [
+        144
+      ],
+      "gpu_transfers": false,
+      "gpu_visibility": false,
+      "direct": "CPU",
+      "fallback": false,
+      "nvidia": {
+        "idle_wait_seconds": 1.91,
+        "interval_ms": 125,
+        "samples_percent": [
+          2,
+          2,
+          2,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          2,
+          2,
+          1,
+          1,
+          2,
+          2
+        ]
+      },
+      "bsp": "b1e9b699a78aae25aa866e1c69fde52d1e488634107fa519309819ef656f97ae",
+      "other_lumps": "737baa83677492fc02224bbdb7b6394a78c9f05dad0cfd73134c1febb33c3350",
+      "lighting": "729951cb7c870fb3c0748e6013eae38968ec0160ad20a81146aa510c64658d4e",
+      "lighting_bytes": 49077,
+      "preset": "cinematic",
+      "arm": "A",
+      "pair": 2,
+      "changed": 0,
+      "max_delta": 0
+    },
+    {
+      "device": "cpu",
+      "wall": {
+        "CSG": 0.023419,
+        "BSP": 0.033213,
+        "VIS": 0.023125,
+        "RAD": 2.248413
+      },
+      "cpu": {
+        "CSG": 0.03125,
+        "BSP": 0.03125,
+        "VIS": 0.03125,
+        "RAD": 4.296875
+      },
+      "seconds": 2.32817,
+      "cpu_seconds": 4.390625,
+      "rad_phases": [
+        2.142,
+        0.017,
+        0.003
+      ],
+      "lights": [
+        10,
+        0
+      ],
+      "models": [
+        144
+      ],
+      "gpu_transfers": false,
+      "gpu_visibility": false,
+      "direct": "CPU",
+      "fallback": false,
+      "nvidia": {
+        "idle_wait_seconds": 7.021,
+        "interval_ms": 125,
+        "samples_percent": [
+          1,
+          1,
+          1,
+          2,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ]
+      },
+      "bsp": "b1e9b699a78aae25aa866e1c69fde52d1e488634107fa519309819ef656f97ae",
+      "other_lumps": "737baa83677492fc02224bbdb7b6394a78c9f05dad0cfd73134c1febb33c3350",
+      "lighting": "729951cb7c870fb3c0748e6013eae38968ec0160ad20a81146aa510c64658d4e",
+      "lighting_bytes": 49077,
+      "preset": "cinematic",
+      "arm": "A",
+      "pair": 3,
+      "changed": 0,
+      "max_delta": 0
+    },
+    {
+      "device": "auto",
+      "wall": {
+        "CSG": 0.024439,
+        "BSP": 0.036069,
+        "VIS": 0.024727,
+        "RAD": 1.498459
+      },
+      "cpu": {
+        "CSG": 0.03125,
+        "BSP": 0.046875,
+        "VIS": 0.03125,
+        "RAD": 2.6875
+      },
+      "seconds": 1.583694,
+      "cpu_seconds": 2.796875,
+      "ao": [
+        0,
+        31180,
+        105053
+      ],
+      "vulkan": [
+        0.107803,
+        0.460571
+      ],
+      "vulkan_timing": [
+        0.104653,
+        0.088179,
+        199.0
+      ],
+      "rad_phases": [
+        1.373,
+        0.014,
+        0.003
+      ],
+      "lights": [
+        10,
+        0
+      ],
+      "models": [
+        144
+      ],
+      "vulkan_probed": true,
+      "submissions": 202,
+      "longest_ms": 0.959,
+      "gpu_transfers": false,
+      "gpu_visibility": false,
+      "direct": "hybrid",
+      "ao_kernel": "group",
+      "fallback": false,
+      "nvidia": {
+        "idle_wait_seconds": 1.916,
+        "interval_ms": 125,
+        "samples_percent": [
+          2,
+          4,
+          4,
+          8,
+          10,
+          8,
+          8,
+          10,
+          10,
+          11,
+          11
+        ]
+      },
+      "bsp": "a70894b323937d7d6247e444d3d768b8642abd17e76a127276a0b8cd013553ca",
+      "other_lumps": "737baa83677492fc02224bbdb7b6394a78c9f05dad0cfd73134c1febb33c3350",
+      "lighting": "5a014b15730776b351ce27c7f455d9468d8568d576082aeb75a442f590ab82e3",
+      "lighting_bytes": 49077,
+      "preset": "cinematic",
+      "arm": "B",
+      "pair": 3,
+      "changed": 45,
+      "max_delta": 1
+    },
+    {
+      "device": "auto",
+      "wall": {
+        "CSG": 0.024026,
+        "BSP": 0.035102,
+        "VIS": 0.023603,
+        "RAD": 1.492358
+      },
+      "cpu": {
+        "CSG": 0.03125,
+        "BSP": 0.046875,
+        "VIS": 0.046875,
+        "RAD": 2.640625
+      },
+      "seconds": 1.575089,
+      "cpu_seconds": 2.765625,
+      "ao": [
+        0,
+        31280,
+        105053
+      ],
+      "vulkan": [
+        0.108612,
+        0.452926
+      ],
+      "vulkan_timing": [
+        0.104836,
+        0.088667,
+        198.0
+      ],
+      "rad_phases": [
+        1.368,
+        0.015,
+        0.004
+      ],
+      "lights": [
+        10,
+        0
+      ],
+      "models": [
+        144
+      ],
+      "vulkan_probed": true,
+      "submissions": 201,
+      "longest_ms": 0.929,
+      "gpu_transfers": false,
+      "gpu_visibility": false,
+      "direct": "hybrid",
+      "ao_kernel": "group",
+      "fallback": false,
+      "nvidia": {
+        "idle_wait_seconds": 3.926,
+        "interval_ms": 125,
+        "samples_percent": [
+          2,
+          2,
+          3,
+          3,
+          7,
+          11,
+          9,
+          9,
+          10,
+          9,
+          12,
+          12
+        ]
+      },
+      "bsp": "a70894b323937d7d6247e444d3d768b8642abd17e76a127276a0b8cd013553ca",
+      "other_lumps": "737baa83677492fc02224bbdb7b6394a78c9f05dad0cfd73134c1febb33c3350",
+      "lighting": "5a014b15730776b351ce27c7f455d9468d8568d576082aeb75a442f590ab82e3",
+      "lighting_bytes": 49077,
+      "preset": "cinematic",
+      "arm": "B",
+      "pair": 4,
+      "changed": 45,
+      "max_delta": 1
+    },
+    {
+      "device": "cpu",
+      "wall": {
+        "CSG": 0.02555,
+        "BSP": 0.033647,
+        "VIS": 0.023431,
+        "RAD": 2.266263
+      },
+      "cpu": {
+        "CSG": 0.046875,
+        "BSP": 0.03125,
+        "VIS": 0.03125,
+        "RAD": 4.375
+      },
+      "seconds": 2.348891,
+      "cpu_seconds": 4.484375,
+      "rad_phases": [
+        2.161,
+        0.017,
+        0.003
+      ],
+      "lights": [
+        10,
+        0
+      ],
+      "models": [
+        144
+      ],
+      "gpu_transfers": false,
+      "gpu_visibility": false,
+      "direct": "CPU",
+      "fallback": false,
+      "nvidia": {
+        "idle_wait_seconds": 4.518,
+        "interval_ms": 125,
+        "samples_percent": [
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2
+        ]
+      },
+      "bsp": "b1e9b699a78aae25aa866e1c69fde52d1e488634107fa519309819ef656f97ae",
+      "other_lumps": "737baa83677492fc02224bbdb7b6394a78c9f05dad0cfd73134c1febb33c3350",
+      "lighting": "729951cb7c870fb3c0748e6013eae38968ec0160ad20a81146aa510c64658d4e",
+      "lighting_bytes": 49077,
+      "preset": "cinematic",
+      "arm": "A",
+      "pair": 4,
+      "changed": 0,
+      "max_delta": 0
+    }
+  ],
+  "medians": {
+    "cinematic": {
+      "A": 2.3385305,
+      "B": 1.5846915,
+      "speedup": 1.4757007909741424,
+      "cpu_A": 4.4375,
+      "cpu_B": 2.78125
+    }
+  },
+  "input": "bd508016d1265b92c6e9f3a2b4f3de9798e45016a8381a37e331fe37b8ec7d89",
+  "resources": {
+    "models/bollard.mdl": "cc0b59d433ae1054ce16eb4c5af20e1d862cbeb498aebe0b6a2ac2555c36e719",
+    "room.wad": "f59e1106a5241667dca4cad05373cefd552555523d327f154adc254102133173"
+  }
+}

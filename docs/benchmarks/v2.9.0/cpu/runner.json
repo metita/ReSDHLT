@@ -1,0 +1,9 @@
+{
+  "candidate": "3e7ec26fa8ba11cb771f7f81f023a02dee45fd80",
+  "threads": 2,
+  "run": "https://github.com/metita/ReSDHLT/actions/runs/52162913570",
+  "cpu": "AMD EPYC 7763 64-Core Processor                ",
+  "baseline": "37f683f399513c24c5e80027177ea06532c96b93",
+  "logical_processors": 4,
+  "runner": "win25-vs2026"
+}
