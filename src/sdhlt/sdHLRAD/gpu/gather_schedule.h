@@ -58,7 +58,14 @@ namespace gpu
                 const std::size_t max_items_for_rays = (524288 / taps) / light_cost;
                 ceiling_ = lesser (ceiling_, max_items_for_rays ? max_items_for_rays : 1);
                 target_ = 0.006;
+                slow_group_ = 0.050;
                 growth_ = 1.25;
+                // A single submitted wave still pays driver latency even
+                // when only one lane has work. Do not divide light scenes
+                // down to one sample just because the host was descheduled.
+                // Heavy scenes retain the stricter ray-count ceiling above.
+                if (!moderate && ceiling_ >= workgroup_items)
+                    dense_floor_ = workgroup_items;
             }
             first_ = lesser (ceiling_, extreme ? 32 : (dense || unknown_device ? workgroup_items : 128));
             hint_ = first_;
@@ -98,8 +105,7 @@ namespace gpu
             {
                 // Include host work and any deep pass, not just hardware
                 // time, when deciding if a busy group really needs to shrink.
-                constexpr double near_budget = 1.10;
-                if (count == dense_floor_ && seconds > near_budget)
+                if (count == dense_floor_ && seconds > slow_group_)
                 {
                     if (prior_near_budget_ > 0.0)
                     {
@@ -179,6 +185,7 @@ namespace gpu
         unsigned stable_ = 0;
         double prior_near_budget_ = 0.0;
         double before_subgroup_ = 0.0;
+        double slow_group_ = 1.10;
         double target_ = 0.25;
         double growth_ = 1.50;
     };

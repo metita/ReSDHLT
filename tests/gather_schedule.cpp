@@ -131,6 +131,20 @@ int main ()
         check (paced.next (500) == 1, "paced floor blocked downsizing");
         DirectGatherSchedule saturated (65536, std::numeric_limits<std::size_t>::max (), 8, "", true);
         check (saturated.next (500) == 1, "paced ray limit overflow");
+        DirectGatherSchedule shared (65536, 300, 2, "GPU", true);
+        shared.completed (128, 0.030);
+        for (int i = 0; i < 16; ++i)
+            shared.completed (shared.next (500), 0.012);
+        check (shared.next (500) == 64, "host latency starved a light paced dispatch");
+        for (int i = 0; i < 4; ++i)
+            shared.completed (shared.next (500), 0.001);
+        check (shared.next (500) > 64, "paced dispatch did not recover");
+        for (int i = 0; i < 3; ++i)
+            shared.completed (shared.next (500), 0.065);
+        check (shared.next (500) == 32, "repeated slow waves ignored");
+        DirectGatherSchedule medium (65536, 4096, 2, "GPU", true);
+        medium.completed (medium.next (500), 0.060);
+        check (medium.next (500) < 16, "ray budget overruled by paced wave floor");
         DirectGatherSchedule nvidia (65536, 13931, 3, "NVIDIA GeForce GTX 1060 3GB");
         DirectGatherSchedule amd (65536, 13931, 3, "AMD Radeon RX 580 Series");
         DirectGatherSchedule tiny (8, 1, 64, "");
