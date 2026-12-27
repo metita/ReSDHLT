@@ -73,6 +73,7 @@ extern const char* GpuDeviceDescription();
 // Provided by lightmap.cpp, which owns the state the marshaller needs.
 struct directlight_s;
 extern struct directlight_s* RadGpuDirectLights(int leafnum);
+extern bool     RadNeedsDirectGrid();
 extern void     RadGpuResetFace(int facenum);
 extern void     RadGpuTexToWorld(int surfacenum, vec3_t textoworld[2]);
 extern void     RadGpuPCFPlane(int face, float *out);

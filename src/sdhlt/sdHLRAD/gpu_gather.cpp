@@ -1534,6 +1534,13 @@ bool GpuBuildFacelights ()
     {
         return false;
     }
+    // Patch lights are accumulated after the direct grid. Sending a grid
+    // of zeros through collect/dispatch/apply cannot accelerate that work.
+    if (!RadNeedsDirectGrid ())
+    {
+        Log ("BuildFacelights: no direct grid to dispatch, keeping patch lighting on CPU\n");
+        return false;
+    }
     const direct_light_stats light_stats = CountDirectLights ();
     bool hybrid_ao = false;
     if (g_gpu_auto)

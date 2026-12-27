@@ -40,6 +40,8 @@ def check(output, tools, reference, dense):
                     f.write(f'{{\n"classname" "light"\n"origin" "{-140+14*x} {-140+14*y} 145"\n'
                             '"_light" "120 130 150 160"\n}\n')
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("SDHLT_")}
+    if dense:
+        env["SDHLT_CPU_VERIFY_PACKETS"] = "1"
 
     def run(tool, flags, directory):
         start = time.monotonic()

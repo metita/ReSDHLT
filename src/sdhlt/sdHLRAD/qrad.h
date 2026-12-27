@@ -803,10 +803,11 @@ extern void FreeStudioModels(void);
 struct studio_candidates_t
 {
     unsigned short models[6];
-    int count;
+    short count;
+    unsigned short last_leaf; // optional BVH hint for models[0], zero = none
 };
 extern void StudioBeamCandidates(const vec3_t lo, const vec3_t hi, const vec3_t target, studio_candidates_t &out);
-extern bool TestSegmentAgainstStudioList(const vec_t* p1, const vec_t* p2, const studio_candidates_t *candidates = NULL);
+extern bool TestSegmentAgainstStudioList(const vec_t* p1, const vec_t* p2, studio_candidates_t *candidates = NULL);
 extern int  ExportStudioBoxes(float *out6, int max_boxes);
 extern bool ExportStudioBVH(std::vector<float> &out);
 extern bool StudioSphereNearAny(const vec3_t center, vec_t radius);

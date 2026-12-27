@@ -1,5 +1,7 @@
 #include <vector>
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include "cmdlib.h"
 #include "mathlib.h"
 #include "bspfile.h"
@@ -26,6 +28,7 @@ typedef struct tnode_s
 static tnode_t* tnodes;
 static tnode_t* tnode_p;
 static bool     s_tnodes_have_sky = false;
+static bool     s_verify_packets = false;
 
 /*
  * ==============
@@ -305,6 +308,8 @@ void ViewTNode ()
 #endif
 void            MakeTnodes(dmodel_t* /*bm*/)
 {
+    const char *verify = std::getenv("SDHLT_CPU_VERIFY_PACKETS");
+    s_verify_packets = verify && !std::strcmp(verify, "1");
     // 32 byte align the structs
     tnodes = (tnode_t*)calloc((g_numnodes + 1), sizeof(tnode_t));
 
@@ -357,7 +362,8 @@ int             ExportTnodes(gputnode_t* out, int max)
 // positions (both children on one side, and the far half of a split segment)
 // become a loop, and only the genuine two-way splits still recurse. Semantics
 // are unchanged, node for node.
-int             TestLine_r(const int node_in, const vec3_t start_in, const vec3_t stop_in
+template<bool any_hit = false>
+static int TestLine_r(const int node_in, const vec3_t start_in, const vec3_t stop_in
 						   , int &linecontent
 						   , vec_t *skyhit
 						   )
@@ -445,13 +451,13 @@ int             TestLine_r(const int node_in, const vec3_t start_in, const vec3_
         }
         if (fabs(front) <= ON_EPSILON && fabs(back) <= ON_EPSILON)
         {
-            const int r1 = TestLine_r(tnode->children[0], start, stop
+            const int r1 = TestLine_r<any_hit>(tnode->children[0], start, stop
                 , linecontent
                 , skyhit
                 );
             if (r1 == CONTENTS_SOLID)
                 return CONTENTS_SOLID;
-            const int r2 = TestLine_r(tnode->children[1], start, stop
+            const int r2 = TestLine_r<any_hit>(tnode->children[1], start, stop
                 , linecontent
                 , skyhit
                 );
@@ -470,6 +476,16 @@ int             TestLine_r(const int node_in, const vec3_t start_in, const vec3_
         const int side = (front - back) < 0;
         const int near_child = tnode->children[side];
         const int far_child = tnode->children[!side];
+        // A shadow only needs to know if the entire segment is clear
+        // in a single medium. Account for a terminal far side immediately.
+        // Sky queries still need the first hit and its position.
+        if (any_hit && far_child < 0)
+        {
+            if (far_child == CONTENTS_SOLID || far_child == CONTENTS_SKY ||
+                (linecontent && linecontent != far_child))
+                return CONTENTS_SOLID;
+            linecontent = far_child;
+        }
         // A terminal near half needs no stack frame. Preserve the entry
         // point for sky and the medium transition rules of the leaf path.
         // The coplanar case above must still visit both children.
@@ -504,6 +520,11 @@ int             TestLine_r(const int node_in, const vec3_t start_in, const vec3_
             node = far_child;
             VectorCopy(mid, start);
         }
+        else if (any_hit && far_child < 0)
+        {
+            node = near_child;
+            VectorCopy(mid, stop);
+        }
         else if (sp < 64)
         {
             stack[sp].node = far_child;
@@ -515,7 +536,7 @@ int             TestLine_r(const int node_in, const vec3_t start_in, const vec3_
         }
         else
         {
-            const int r = TestLine_r(near_child, start, mid
+            const int r = TestLine_r<any_hit>(near_child, start, mid
                 , linecontent
                 , skyhit
                 );
@@ -1106,10 +1127,10 @@ int             TestLineFromNode(int start_node, const vec3_t start, const vec3_
 // coplanar node trace just that subtree normally, then resume the packet.
 // A sky packet uses parallel rays and records each lane's first sky hit.
 // A solid far child alone cannot reject it, since the near half may hit sky.
-template<bool common_start, bool sky = false>
-static int VisiblePacket(int start_node, const vec_t* const taps[4], const vec3_t target)
-{
 #if defined(__SSE2__) || defined(_M_X64)
+template<bool common_start, bool sky>
+static int TracePacketSIMD(int start_node, const vec_t* const taps[4], const vec3_t target)
+{
     struct Points { __m128 p[3]; };
     struct Frame { Points start, end; int node; };
     Frame stack[24];
@@ -1202,6 +1223,62 @@ static int VisiblePacket(int start_node, const vec_t* const taps[4], const vec3_
                 end = mid;
                 continue;
             }
+            // Some rays stay on one side while the rest cross the split.
+            // Trace the detached pieces alone and keep the shared subtree
+            // in a packet. Visibility requires a single medium and no sky
+            // or solid leaf, so only a shadow query may swap segment order.
+            if (!sky && ((front != 0) != (back != 0)))
+            {
+                const int side = back != 0;
+                const int split = 15 ^ (front | back);
+                const int other = tn.children[!side];
+                const int starts_back = sides & split;
+                const int coplanar = _mm_movemask_ps(_mm_cmple_ps(
+                    _mm_max_ps(_mm_andnot_ps(sign, a), _mm_andnot_ps(sign, b)), eps));
+                if ((starts_back == 0 || starts_back == split) && !(coplanar & split))
+                {
+                    const bool change_end = ((starts_back != 0) == bool(side));
+                    const __m128 keep = side ? _mm_cmplt_ps(_mm_max_ps(a, b), neg_half)
+                                             : _mm_cmpgt_ps(_mm_min_ps(a, b), half);
+                    const __m128 denom = _mm_or_ps(_mm_and_ps(keep, _mm_set1_ps(1.0f)), _mm_andnot_ps(keep, delta));
+                    const __m128 frac = _mm_max_ps(_mm_setzero_ps(), _mm_min_ps(_mm_set1_ps(1.0f), _mm_div_ps(a, denom)));
+                    alignas(16) float piece[3][4], cut[3][4];
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        const __m128 mid = _mm_add_ps(start.p[k], _mm_mul_ps(_mm_sub_ps(end.p[k], start.p[k]), frac));
+                        __m128 &orig = change_end ? end.p[k] : start.p[k];
+                        if (other >= 0)
+                        {
+                            _mm_store_ps(piece[k], orig);
+                            _mm_store_ps(cut[k], mid);
+                        }
+                        orig = _mm_or_ps(_mm_and_ps(keep, orig), _mm_andnot_ps(keep, mid));
+                    }
+                    if (other == CONTENTS_SKY || other == CONTENTS_SOLID)
+                        visible &= ~split;
+                    else
+                    {
+                        for (int k = 0; k < 4; ++k)
+                        {
+                            if (!(visible & split & (1 << k))) continue;
+                            if (medium) lane_medium[k] = medium;
+                            if (other < 0)
+                            {
+                                if (lane_medium[k] && lane_medium[k] != other) visible &= ~(1 << k);
+                                lane_medium[k] = other;
+                                continue;
+                            }
+                            vec3_t p = {piece[0][k], piece[1][k], piece[2][k]};
+                            vec3_t q = {cut[0][k], cut[1][k], cut[2][k]};
+                            if (TestLine_r<true>(other, change_end ? q : p, change_end ? p : q, lane_medium[k], NULL) != CONTENTS_EMPTY)
+                                visible &= ~(1 << k);
+                        }
+                    }
+                    if (!visible) return 0;
+                    node = tn.children[side];
+                    continue;
+                }
+            }
             alignas(16) float s[3][4], e[3][4];
             for (int k = 0; k < 3; ++k)
             {
@@ -1213,7 +1290,7 @@ static int VisiblePacket(int start_node, const vec_t* const taps[4], const vec3_
                 if (!(visible & (1 << k))) continue;
                 vec3_t p = {s[0][k], s[1][k], s[2][k]}, q = {e[0][k], e[1][k], e[2][k]};
                 if (medium) lane_medium[k] = medium;
-                const int result = TestLine_r(node, p, q, lane_medium[k], NULL);
+                const int result = TestLine_r<!sky>(node, p, q, lane_medium[k], NULL);
                 if (sky && result == CONTENTS_SKY)
                     hits |= 1 << k;
                 if (result != CONTENTS_EMPTY)
@@ -1227,7 +1304,12 @@ static int VisiblePacket(int start_node, const vec_t* const taps[4], const vec3_
         start = f.start;
         end = f.end;
     }
-#else
+}
+#endif
+
+template<bool common_start, bool sky>
+static int TracePacketScalar(int start_node, const vec_t* const taps[4], const vec3_t target)
+{
     int mask = 0;
     for (int k = 0; k < 4; ++k)
     {
@@ -1239,6 +1321,18 @@ static int VisiblePacket(int start_node, const vec_t* const taps[4], const vec3_
             mask |= 1 << k;
     }
     return mask;
+}
+
+template<bool common_start, bool sky = false>
+static int VisiblePacket(int start_node, const vec_t* const taps[4], const vec3_t target)
+{
+#if defined(__SSE2__) || defined(_M_X64)
+    const int mask = TracePacketSIMD<common_start, sky>(start_node, taps, target);
+    if (s_verify_packets && mask != TracePacketScalar<common_start, sky>(start_node, taps, target))
+        Error("Visibility packet mismatch at BSP node %d (patch %d, sky %d)", start_node, int(common_start), int(sky));
+    return mask;
+#else
+    return TracePacketScalar<common_start, sky>(start_node, taps, target);
 #endif
 }
 

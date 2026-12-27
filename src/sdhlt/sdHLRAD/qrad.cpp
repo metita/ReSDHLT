@@ -4024,7 +4024,7 @@ static void     Settings()
 		Log("gpu gather           [ %17s ] [ %17s ]\n", g_gpu_gather? "on": "off", "off");
 		Log("gpu transfers        [ %17s ] [ %17s ]\n", g_gpu_transfers? "on": "off", "off");
 		Log("gpu device           [ %17s ] [ %17s ]\n",
-            g_gpu_auto? "selected on demand": GpuDeviceDescription (), "CPU");
+            (g_gpu_auto || g_fastmode)? "selected on demand": GpuDeviceDescription (), "CPU");
 	}
 	Log("vismatrix algorithm  [ %17s ] [ %17s ]\n",
 		g_method == eMethodVismatrix? "Original": g_method == eMethodSparseVismatrix? "Sparse": g_method == eMethodNoVismatrix? "NoMatrix": "Unknown",

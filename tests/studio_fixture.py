@@ -2,7 +2,7 @@
 import struct
 
 
-def bollard():
+def bollard(masked=False):
     """An eight-sided post with a wide base, narrow stem and overhanging cap."""
     ring = [(1, 0), (.75, .75), (0, 1), (-.75, .75),
             (-1, 0), (-.75, -.75), (0, -1), (.75, -.75)]
@@ -49,7 +49,8 @@ def bollard():
         offset = commands + i * 26
         write(offset, "h", 3)
         for j, index in enumerate(face):
-            write(offset + 2 + j * 8, "4h", index, 0, 0, 0)
+            u, v = [(0, 0), (15, 0), (0, 15)][j] if masked else (0, 0)
+            write(offset + 2 + j * 8, "4h", index, 0, u, v)
     texture = reserve(80)
     skin = reserve(2)
     pixels = reserve(16 * 16 + 768)
@@ -67,7 +68,12 @@ def bollard():
     write(body, "64s3i", b"post", 1, 1, model)
     write(model, "64sif8i", b"post", 0, 90, 1, mesh, len(verts), bones, vertices, 1, norm_bone, norm)
     write(mesh, "5i", len(faces), commands, 0, 1, 0)
-    write(texture, "64s4i", b"brass", 0, 16, 16, pixels)
+    write(texture, "64s4i", b"brass", 0x40 if masked else 0, 16, 16, pixels)
+    if masked:
+        # Every triangle has opaque squares and holes at palette index 255.
+        for i in range(256):
+            if (i // 64 + (i % 16) // 4) % 2:
+                data[pixels+i] = 255
     return bytes(data)
 
 

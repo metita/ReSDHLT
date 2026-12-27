@@ -70,6 +70,15 @@ def check(root, tools, duty):
         assert automatic == inspect_bsp(bsp)
     print("PASS small cached automatic jobs, no Vulkan initialization", flush=True)
 
+    # In Draft all of these emitters light patches. Forcing the direct
+    # gather should not build an empty per-luxel grid or open an adapter.
+    fast = ["-fast", "-bounce", "1"]
+    cpu, _, _ = render(fast)
+    forced, log, stats = render([*fast, "-gpu-gather", "-gpuduty", str(duty)])
+    assert cpu == forced and "no direct grid to dispatch" in log, log[-2000:]
+    assert not stats["vulkan_probed"] and stats["submissions"] == 0, stats
+    print("PASS patch lighting without empty Vulkan work", flush=True)
+
     for pcf, width in [(1, 16), (2, 32), (4, 64), (8, 32)]:
         flags = ["-gpu-gather", "-gpuduty", str(duty), "-pcf", str(pcf)]
         serial, _, old = render(flags, SDHLT_GPU_PARALLEL_LIGHTS="0")

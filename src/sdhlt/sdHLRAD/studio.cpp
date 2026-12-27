@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstdint>
 #include <cstring>
 #include <map>
@@ -1339,7 +1340,18 @@ void MoveBounds( const vec3_t start, const vec3_t mins, const vec3_t maxs, const
 void StudioBeamCandidates( const vec3_t lo, const vec3_t hi, const vec3_t target, studio_candidates_t &out )
 {
 	out.count = 0;
+	out.last_leaf = 0;
 	if( !g_studio_bounds_valid ) return;
+	// Regression control: visit the complete scene BVH for every ray.
+	static const bool enabled = [] {
+		const char *value = std::getenv( "SDHLT_CPU_STUDIO_BEAM" );
+		return !value || std::strcmp( value, "0" ) != 0;
+	}();
+	if( !enabled )
+	{
+		out.count = -1;
+		return;
+	}
 	// At t from the light, the entire beam fits in target + t * [lo-target, hi-target].
 	// Intersect that interval against each slab. Reject only when there is no
 	// common t. The extra unit covers float rounding in StudioSegment.
@@ -1404,7 +1416,7 @@ void StudioBeamCandidates( const vec3_t lo, const vec3_t hi, const vec3_t target
 	} );
 }
 
-bool TestSegmentAgainstStudioList( const vec_t* p1, const vec_t* p2, const studio_candidates_t *candidates )
+bool TestSegmentAgainstStudioList( const vec_t* p1, const vec_t* p2, studio_candidates_t *candidates )
 {
 	if( !num_models || !g_studio_bounds_valid ) return false; // easy out
 	const StudioSegment segment( p1, p2 );
@@ -1431,12 +1443,14 @@ bool TestSegmentAgainstStudioList( const vec_t* p1, const vec_t* p2, const studi
 
 		if( !ready )
 		{
-			trm.SetupTrace( p1, vec3_origin, vec3_origin, p2 );
+			trm.SetupTrace( p1, p2 );
 			ready = true;
 		}
 		trm.SetTraceModExtradata( m->extradata );
 		trm.SetTraceMesh( pMesh );
-		return trm.DoTrace();
+		// The beam belongs to one tile and one light on this worker.
+		const bool first = candidates && candidates->count > 0 && candidates->models[0] == i;
+		return trm.DoTrace( first ? &candidates->last_leaf : nullptr );
 	};
 	if( !candidates || candidates->count < 0 )
 		return AnyStudioHit( segment, test );

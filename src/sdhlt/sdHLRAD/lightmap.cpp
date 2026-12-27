@@ -3493,11 +3493,13 @@ lmsample_t;
 // proof or one light list serves dozens of them.
 #define GATHERTILE_SIDE 8
 
+enum class OpaqueState : signed char { Unchecked, Clear, Candidate, ModelHit };
+
 struct tilelight_t
 {
     directlight_t*  l;
     signed char     beam;                   // BEAM_*: the shadow rays from the block to l
-    signed char     opaque_state;           // 0=untried, 1=proven_clear, 2=may_hit
+    OpaqueState     opaque_state;
     bool            fixed_in_tile;          // no center in this tile can use an alternate texlight origin
     int             light_root;             // lazily refined BSP root for BEAM_MIXED (-1 = unset)
     signed char     subbeam[4];             // 4x4 quadrant BEAM_* when 8x8 beam is BEAM_MIXED
@@ -4143,7 +4145,7 @@ static void     TileLightsFor(gathertile_t* tile, const std::vector<directlight_
         if (l->type == emit_skylight || !(pcf ? TileSkipsPcfLight(tile, l, lightingpower, lightingscale)
             : TileSkipsLight(tile, l, lightingpower, lightingscale)))
         {
-            tile->lights.push_back({l, BEAM_UNTRIED, 0, TileHasFixedTarget(tile, l), -1, {}});
+            tile->lights.push_back({l, BEAM_UNTRIED, OpaqueState::Unchecked, TileHasFixedTarget(tile, l), -1, {}});
         }
     }
 }
@@ -4952,6 +4954,17 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 						// Beam and model proofs cover only the original origin.
 						const bool fixed_target = tl && testline_origin[0] == l->origin[0]
 							&& testline_origin[1] == l->origin[1] && testline_origin[2] == l->origin[2];
+						// A previous mesh hit changes only the order of the tests.
+						// Trace the new segment again. Adaptive PCF must still debit
+						// its shadow budget in the original order.
+						const bool studio_first = fixed_target && tl->opaque_state == OpaqueState::ModelHit
+							&& !adaptive_pcf && !g_raybench;
+						if (studio_first)
+						{
+							if (TestSegmentAgainstStudioList (pos, testline_origin, &tile->studio[gi]))
+								continue;
+							tl->opaque_state = OpaqueState::Candidate;
+						}
 						float shadowvis = 1.0f;
 						if (pcf)
 						{
@@ -5034,22 +5047,26 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 						extern int num_models;
 						if (fixed_target && !g_opaque_face_count && num_models > 0)
 						{
-							if (!tl->opaque_state)
+							if (tl->opaque_state == OpaqueState::Unchecked)
 							{
 								if (tile->studio.empty ())
 									tile->studio.resize (numgather);
 								StudioBeamCandidates (tile->aabb_min, tile->aabb_max, l->origin, tile->studio[gi]);
-								tl->opaque_state = tile->studio[gi].count == 0 ? 1 : 2;
+								tl->opaque_state = tile->studio[gi].count == 0 ? OpaqueState::Clear : OpaqueState::Candidate;
 							}
-							if (tl->opaque_state != 1 && TestSegmentAgainstStudioList (pos, testline_origin, &tile->studio[gi]))
+							if (!studio_first && tl->opaque_state != OpaqueState::Clear && TestSegmentAgainstStudioList (pos, testline_origin, &tile->studio[gi]))
+							{
+								if (tile->studio[gi].count > 0)
+									tl->opaque_state = OpaqueState::ModelHit;
 								continue;
+							}
 						}
 						else if (g_opaque_face_count > 0 || num_models > 0)
 						{
 							bool need_opaque = true;
 							if (fixed_target)
 							{
-								if (tl->opaque_state == 0)
+								if (tl->opaque_state == OpaqueState::Unchecked)
 								{
 									// Sweep the box to the light. Every converging
 									// ray lies in this parallel sweep since its
@@ -5057,9 +5074,9 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 									vec3_t sweep;
 									for (int k = 0; k < 3; k++)
 										sweep[k] = l->origin[k] - 0.5f * (tile->aabb_min[k] + tile->aabb_max[k]);
-									tl->opaque_state = SkyBeamMayHitOpaque (tile->aabb_min, tile->aabb_max, sweep, 1.0) ? 2 : 1;
+									tl->opaque_state = SkyBeamMayHitOpaque (tile->aabb_min, tile->aabb_max, sweep, 1.0) ? OpaqueState::Candidate : OpaqueState::Clear;
 								}
-								need_opaque = (tl->opaque_state != 1);
+								need_opaque = (tl->opaque_state != OpaqueState::Clear);
 							}
 							if (need_opaque && TestSegmentAgainstOpaqueList (pos, 
 								testline_origin
@@ -7569,6 +7586,11 @@ facebuild_t;
 static bool EmptyDirectGrid(int pass)
 {
 	return pass == LM_NORMAL && !g_has_step0_lights && !g_ao_enable && !g_drawnudge && !g_raybench;
+}
+
+bool RadNeedsDirectGrid()
+{
+	return !EmptyDirectGrid (LM_NORMAL);
 }
 
 static bool     BuildFacelights_Begin(const int facenum, facebuild_t *fb, int pass, bool defer_ao = false)

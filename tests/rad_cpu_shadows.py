@@ -18,6 +18,7 @@ from smoke_package import find_tool
 
 def run(tools, cwd, name, flags, *, threads=2, legacy=False):
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("SDHLT_")}
+    env["SDHLT_CPU_VERIFY_PACKETS"] = "1"
     if legacy:
         env.update(SDHLT_CPU_AO_BATCH="0", SDHLT_CPU_PCF_SPARSE_BEAM="0")
     proc = subprocess.run(

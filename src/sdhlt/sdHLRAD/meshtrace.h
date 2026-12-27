@@ -28,30 +28,12 @@ class TraceMesh
 {
 private:
 	vec3_t		m_vecStart, m_vecEnd;
-	vec3_t		m_vecStartMins, m_vecEndMins;
-	vec3_t		m_vecStartMaxs, m_vecEndMaxs;
 	vec3_t		m_vecAbsMins, m_vecAbsMaxs;
 	vec3_t		m_vecTraceDirection;// ray direction
 	float		m_flTraceDistance;
 	mmesh_t		*mesh;		// mesh to trace
 	int		checkcount;	// debug
 	void		*m_extradata;	// pointer to model extradata
-
-	void ClearBounds( vec3_t mins, vec3_t maxs )
-	{
-		// make bogus range
-		mins[0] = mins[1] = mins[2] =  999999.0f;
-		maxs[0] = maxs[1] = maxs[2] = -999999.0f;
-	}
-
-	void AddPointToBounds( const vec3_t v, vec3_t mins, vec3_t maxs )
-	{
-		for( int i = 0; i < 3; i++ )
-		{
-			if( v[i] < mins[i] ) mins[i] = v[i];
-			if( v[i] > maxs[i] ) maxs[i] = v[i];
-		}
-	}
 
 	bool BoundsIntersect( const vec3_t mins1, const vec3_t maxs1, const vec3_t mins2, const vec3_t maxs2 )
 	{
@@ -67,14 +49,14 @@ public:
 
 	// trace stuff
 	void SetTraceMesh( mmesh_t *cached_mesh ) { mesh = cached_mesh; }
-	void SetupTrace( const vec3_t start, const vec3_t mins, const vec3_t maxs, const vec3_t end ); 
+	void SetupTrace( const vec3_t start, const vec3_t end );
 	void SetTraceModExtradata( void *data ) { m_extradata = data; }
 	bool ClipRayToBox( const vec3_t mins, const vec3_t maxs );
 	bool ClipRayToTriangle( const mfacet_t *facet );	// obsolete
 	bool ClipRayToFacet( const mfacet_t *facet );
 	bool ClipRayToFace( const mfacet_t *facet ); // ripped out from q3map2
 	bool TestFacet( const mfacet_t &facet );
-	bool DoTrace( void );
+	bool DoTrace( unsigned short *last_leaf );
 };
 
 #endif//TRACEMESH_H

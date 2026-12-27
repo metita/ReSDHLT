@@ -16,33 +16,18 @@ GNU General Public License for more details.
 #include "qrad.h"
 #include "meshtrace.h"
 
-void TraceMesh :: SetupTrace( const vec3_t start, const vec3_t mins, const vec3_t maxs, const vec3_t end )
+void TraceMesh :: SetupTrace( const vec3_t start, const vec3_t end )
 {
 	VectorCopy( start, m_vecStart );
 	VectorCopy( end, m_vecEnd );
 	VectorSubtract( end, start, m_vecTraceDirection );
 	m_flTraceDistance = VectorNormalize( m_vecTraceDirection );
 
-	// build a bounding box of the entire move
-	ClearBounds( m_vecAbsMins, m_vecAbsMaxs );
-
-	VectorAdd( m_vecStart, mins, m_vecStartMins );
-	AddPointToBounds( m_vecStartMins, m_vecAbsMins, m_vecAbsMaxs );
-
-	VectorAdd( m_vecStart, maxs, m_vecStartMaxs );
-	AddPointToBounds( m_vecStartMaxs, m_vecAbsMins, m_vecAbsMaxs );
-
-	VectorAdd( m_vecEnd, mins, m_vecEndMins );
-	AddPointToBounds( m_vecEndMins, m_vecAbsMins, m_vecAbsMaxs );
-
-	VectorAdd( m_vecEnd, maxs, m_vecEndMaxs );
-	AddPointToBounds( m_vecEndMaxs, m_vecAbsMins, m_vecAbsMaxs );
-
-	// spread min\max by a pixel
+	// Studio lighting traces points. Both endpoints have zero extents.
 	for( int i = 0; i < 3; i++ )
 	{
-		m_vecAbsMins[i] -= 1.0f;
-		m_vecAbsMaxs[i] += 1.0f;
+		m_vecAbsMins[i] = qmin( vec_t(999999), qmin( start[i], end[i] ) ) - 1;
+		m_vecAbsMaxs[i] = qmax( vec_t(-999999), qmax( start[i], end[i] ) ) + 1;
 	}
 }
 
@@ -228,52 +213,15 @@ bool TraceMesh :: ClipRayToFacet( const mfacet_t *facet )
 	{
 		p = &mesh->planes[facet->indices[i]];
 
-		// push the plane out apropriately for mins/maxs
 		if( p->type < 3 )
 		{
-			d1 = m_vecStartMins[p->type] - p->dist;
-			d2 = m_vecEndMins[p->type] - p->dist;
+			d1 = m_vecStart[p->type] - p->dist;
+			d2 = m_vecEnd[p->type] - p->dist;
 		}
 		else
 		{
-			switch( p->signbits )
-			{
-			case 0:
-				d1 = p->normal[0] * m_vecStartMins[0] + p->normal[1] * m_vecStartMins[1] + p->normal[2] * m_vecStartMins[2] - p->dist;
-				d2 = p->normal[0] * m_vecEndMins[0] + p->normal[1] * m_vecEndMins[1] + p->normal[2] * m_vecEndMins[2] - p->dist;
-				break;
-			case 1:
-				d1 = p->normal[0] * m_vecStartMaxs[0] + p->normal[1] * m_vecStartMins[1] + p->normal[2] * m_vecStartMins[2] - p->dist;
-				d2 = p->normal[0] * m_vecEndMaxs[0] + p->normal[1] * m_vecEndMins[1] + p->normal[2] * m_vecEndMins[2] - p->dist;
-				break;
-			case 2:
-				d1 = p->normal[0] * m_vecStartMins[0] + p->normal[1] * m_vecStartMaxs[1] + p->normal[2] * m_vecStartMins[2] - p->dist;
-				d2 = p->normal[0] * m_vecEndMins[0] + p->normal[1] * m_vecEndMaxs[1] + p->normal[2] * m_vecEndMins[2] - p->dist;
-				break;
-			case 3:
-				d1 = p->normal[0] * m_vecStartMaxs[0] + p->normal[1] * m_vecStartMaxs[1] + p->normal[2] * m_vecStartMins[2] - p->dist;
-				d2 = p->normal[0] * m_vecEndMaxs[0] + p->normal[1] * m_vecEndMaxs[1] + p->normal[2] * m_vecEndMins[2] - p->dist;
-				break;
-			case 4:
-				d1 = p->normal[0] * m_vecStartMins[0] + p->normal[1] * m_vecStartMins[1] + p->normal[2] * m_vecStartMaxs[2] - p->dist;
-				d2 = p->normal[0] * m_vecEndMins[0] + p->normal[1] * m_vecEndMins[1] + p->normal[2] * m_vecEndMaxs[2] - p->dist;
-				break;
-			case 5:
-				d1 = p->normal[0] * m_vecStartMaxs[0] + p->normal[1] * m_vecStartMins[1] + p->normal[2] * m_vecStartMaxs[2] - p->dist;
-				d2 = p->normal[0] * m_vecEndMaxs[0] + p->normal[1] * m_vecEndMins[1] + p->normal[2] * m_vecEndMaxs[2] - p->dist;
-				break;
-			case 6:
-				d1 = p->normal[0] * m_vecStartMins[0] + p->normal[1] * m_vecStartMaxs[1] + p->normal[2] * m_vecStartMaxs[2] - p->dist;
-				d2 = p->normal[0] * m_vecEndMins[0] + p->normal[1] * m_vecEndMaxs[1] + p->normal[2] * m_vecEndMaxs[2] - p->dist;
-				break;
-			case 7:
-				d1 = p->normal[0] * m_vecStartMaxs[0] + p->normal[1] * m_vecStartMaxs[1] + p->normal[2] * m_vecStartMaxs[2] - p->dist;
-				d2 = p->normal[0] * m_vecEndMaxs[0] + p->normal[1] * m_vecEndMaxs[1] + p->normal[2] * m_vecEndMaxs[2] - p->dist;
-				break;
-			default:
-				d1 = d2 = 0.0f; // shut up compiler
-				break;
-			}
+			d1 = DotProduct( p->normal, m_vecStart ) - p->dist;
+			d2 = DotProduct( p->normal, m_vecEnd ) - p->dist;
 		}
 
 		if( d2 > 0.0f ) getout = true;	// endpoint is not in solid
@@ -333,7 +281,7 @@ inline bool TraceMesh :: TestFacet( const mfacet_t &facet )
 	}
 }
 
-bool TraceMesh :: DoTrace( void )
+bool TraceMesh :: DoTrace( unsigned short *last_leaf )
 {
 	if( !mesh || !BoundsIntersect( mesh->mins, mesh->maxs, m_vecAbsMins, m_vecAbsMaxs ))
 		return false;
@@ -354,9 +302,8 @@ bool TraceMesh :: DoTrace( void )
 			if( fabs(m_vecTraceDirection[k]) > 1e-15 )
 				inv[k] = 1 / m_vecTraceDirection[k];
 
-	for( uint i = 0, end = mesh->nodes[0].skip; i < end; )
+	const auto intersects = [&]( const mesh_bvh_node_t &node )
 	{
-		const mesh_bvh_node_t &node = mesh->nodes[i];
 		bool hit = BoundsIntersect( m_vecAbsMins, m_vecAbsMaxs, node.mins, node.maxs );
 		if( hit && ray )
 		{
@@ -371,13 +318,34 @@ bool TraceMesh :: DoTrace( void )
 				if( lo > hi ) { hit = false; break; }
 			}
 		}
-		if( !hit )
+		return hit;
+	};
+	// A nearby sample can be shadowed by the same leaf. Retest its
+	// bounds and triangles for this ray. A miss still walks the BVH.
+	if( last_leaf && *last_leaf && *last_leaf < mesh->nodes[0].skip )
+	{
+		const mesh_bvh_node_t &node = mesh->nodes[*last_leaf];
+		if( intersects( node ) )
+			for( uint j = node.first; j < (uint)node.first + node.count; ++j )
+				if( TestFacet( mesh->facets[mesh->order[j]] )) return true;
+	}
+
+	for( uint i = 0, end = mesh->nodes[0].skip; i < end; )
+	{
+		const mesh_bvh_node_t &node = mesh->nodes[i];
+		if( !intersects( node ) )
 		{
 			i = node.skip;
 			continue;
 		}
 		for( uint j = node.first; j < (uint)node.first + node.count; ++j )
-			if( TestFacet( mesh->facets[mesh->order[j]] )) return true;
+			if( TestFacet( mesh->facets[mesh->order[j]] ))
+			{
+				// Large BVHs can have more than 65535 nodes. Keep the
+				// compact candidate list and omit hints outside that range.
+				if( last_leaf ) *last_leaf = i <= 65535 ? (unsigned short)i : 0;
+				return true;
+			}
 		++i;
 	}
 	return false;
