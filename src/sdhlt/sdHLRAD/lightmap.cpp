@@ -3554,7 +3554,7 @@ struct gathertile_t
     std::vector<signed char> sun_beam;
 };
 
-static bool     BuildExactPCFHullForRange(const gathertile_t* tile, const pcfplane_t* p,
+static bool     BuildExactPCFHullForRange(const gathertile_t* tile,
                                           int x_begin, int x_end, int y_begin, int y_end,
                                           double out_corners[8][3],
                                           vec3_t* out_aabb_min, vec3_t* out_aabb_max,
@@ -3610,6 +3610,21 @@ static bool     BuildExactPCFHullForRange(const gathertile_t* tile, const pcfpla
         }
     };
 
+    // A nudged luxel can land on a neighboring face. Reconstruct its own
+    // grid here, without modifying the thread-local plane currently in use
+    // by the gather. The hull then bounds every receiver in this tile.
+    int basis_face = -1;
+    pcfplane_t basis;
+    auto plane_for = [&](int face)
+    {
+        if (face != basis_face)
+        {
+            PCFPlaneForFace(face, &basis);
+            basis_face = face;
+        }
+        return &basis;
+    };
+
     // Pass 1: exact discrete texbounds-valid taps (no BSP calls).
     for (int y = y_begin; y < y_lim; ++y)
     {
@@ -3617,8 +3632,11 @@ static bool     BuildExactPCFHullForRange(const gathertile_t* tile, const pcfpla
         for (int x = x_begin; x < x_lim; ++x)
         {
             const lmsample_t& ps = row[x];
-            if (ps.blocked || ps.surface != tile->face)
+            if (ps.blocked)
                 continue;
+            if (ps.surface < 0 || ps.surface >= g_numfaces)
+                return false;
+            const pcfplane_t *p = plane_for(ps.surface);
             count++;
             include_pt(ps.spot);
             for (int ti = 0; ti < ntap; ++ti)
@@ -3660,8 +3678,11 @@ static bool     BuildExactPCFHullForRange(const gathertile_t* tile, const pcfpla
             for (int x = x_begin; x < x_lim; ++x)
             {
                 const lmsample_t& ps = row[x];
-                if (ps.blocked || ps.surface != tile->face)
+                if (ps.blocked)
                     continue;
+                if (ps.surface < 0 || ps.surface >= g_numfaces)
+                    return false;
+                const pcfplane_t *p = plane_for(ps.surface);
                 include_pt(ps.spot);
                 const int tap_root = std::isfinite(p->tap_radius) ? FindTnodeForSphere(ps.spot, p->tap_radius) : 0;
                 const bool sphere_ok = (tap_root < 0 && tap_root != CONTENTS_SOLID && tap_root != CONTENTS_SKY);
@@ -3720,18 +3741,18 @@ static bool     BuildExactPCFHullForRange(const gathertile_t* tile, const pcfpla
     return true;
 }
 
-static bool     PreparePCFTileHull(gathertile_t* tile, const pcfplane_t* p);
+static bool     PreparePCFTileHull(gathertile_t* tile);
 
-static bool     PreparePCFSubTileHull(gathertile_t* tile, int q, const pcfplane_t* p)
+static bool     PreparePCFSubTileHull(gathertile_t* tile, int q)
 {
     if (tile->sub_pcf_hull[q])
         return tile->sub_pcf_hull[q] > 0;
     tile->sub_pcf_hull[q] = -1;
-    if (!PreparePCFTileHull(tile, p))
+    if (!PreparePCFTileHull(tile))
         return false;
     const int x0 = tile->tile_x0 + ((q & 1) ? (GATHERTILE_SIDE / 2) : 0);
     const int y0 = tile->tile_y0 + ((q & 2) ? (GATHERTILE_SIDE / 2) : 0);
-    if (BuildExactPCFHullForRange(tile, p, x0, x0 + (GATHERTILE_SIDE / 2), y0, y0 + (GATHERTILE_SIDE / 2),
+    if (BuildExactPCFHullForRange(tile, x0, x0 + (GATHERTILE_SIDE / 2), y0, y0 + (GATHERTILE_SIDE / 2),
                                   tile->sub_corners[q], NULL, NULL, NULL))
     {
         tile->sub_pcf_hull[q] = 1;
@@ -3779,15 +3800,14 @@ static int      TileLightStartNode(tilelight_t* tl, const gathertile_t* tile, co
 }
 
 // In PCF mode only, replace the unused center hull by one enclosing all
-// possible tap starts, including the center fallback. Only samples using the
-// tile's own face may use it: a nudged luxel can adopt another face's basis.
-static bool     PreparePCFTileHull(gathertile_t* tile, const pcfplane_t* p)
+// possible tap starts, including neighboring faces and the center fallback.
+static bool     PreparePCFTileHull(gathertile_t* tile)
 {
     if (tile->pcf_hull)
         return tile->pcf_hull > 0;
     tile->pcf_hull = -1;
     tile->pcf_taps_all_empty = false;
-    if (BuildExactPCFHullForRange(tile, p,
+    if (BuildExactPCFHullForRange(tile,
                                   tile->tile_x0, tile->tile_x0 + GATHERTILE_SIDE,
                                   tile->tile_y0, tile->tile_y0 + GATHERTILE_SIDE,
                                   tile->corners, &tile->hull_aabb_min, &tile->hull_aabb_max,
@@ -4162,9 +4182,9 @@ static bool PcfTileUseful(size_t lights)
     return lights >= 64 && g_lightskip > 0 && std::isfinite(g_lightskip);
 }
 
-static bool CanUsePCFTileBeam(const gathertile_t* tile, int face)
+static bool CanUsePCFTileBeam(const gathertile_t* tile)
 {
-    if (!tile || g_pcf < 2 || tile->face != face)
+    if (!tile || g_pcf < 2)
         return false;
     // A kill switch allows a byte-identical A/B with the same executable.
     static const bool enabled = [] {
@@ -4258,7 +4278,7 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 		return !(v && !strcmp(v, "0"));
 	}();
 	if (tile && pcf && !PcfTileUseful(pvslights.size()) &&
-	    !(sparse_pcf_beam && pvslights.size() >= 1 && CanUsePCFTileBeam(tile, texlightgap_surfacenum)))
+	    !(sparse_pcf_beam && pvslights.size() >= 1 && CanUsePCFTileBeam(tile)))
 	{
 		tile = NULL;
 	}
@@ -4269,7 +4289,7 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 		TileLightsFor (tile, pvslights, pvslistkey, tilepower, lighting_scale, pcf);
 	}
 	const size_t numgather = tile? tile->lights.size (): pvslights.size ();
-	const bool can_pcf_beam = pcf && CanUsePCFTileBeam(tile, texlightgap_surfacenum);
+	const bool can_pcf_beam = pcf && CanUsePCFTileBeam(tile);
 	const bool skip_blocked = tile && (!pcf || (can_pcf_beam && !adaptive_pcf));
 	// Patch lighting in fast mode has no receiver tile. Trace consecutive
 	// contributing lights together and commit their colors in input order.
@@ -4338,8 +4358,8 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 						  // loop over the normals (with 13-probe adaptive sun cone early-out)
 						  extern int num_models;
 						  const bool use_sun_probe = (l->numsunnormals > 16 && !pcf && g_opaque_face_count == 0 && num_models == 0);
-						  const bool can_sun_tile_beam = tile && tile->face == texlightgap_surfacenum
-							&& !g_raybench && (!pcf || (can_pcf_beam && PreparePCFTileHull (tile, pcfplane)));
+						  const bool can_sun_tile_beam = tile && (pcf || tile->face == texlightgap_surfacenum)
+							&& !g_raybench && (!pcf || (can_pcf_beam && PreparePCFTileHull (tile)));
 						  if (can_sun_tile_beam && (tile->sun_beam_light != l || (int)tile->sun_beam.size () != l->numsunnormals))
 						  {
 							tile->sun_beam_light = l;
@@ -4489,8 +4509,8 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 							const bool adaptive_sky = adaptive_pcf && skylevel >= 5 && g_skyparents[skylevel] && !g_raybench;
 							const bool use_coarse_sky = (skylevel >= 5 && g_skyparents[skylevel] != NULL
 								&& !pcf && !g_raybench && g_opaque_face_count == 0 && num_models == 0);
-							const bool can_sky_tile_beam = tile && tile->face == texlightgap_surfacenum
-								&& !g_raybench && (!pcf || (can_pcf_beam && PreparePCFTileHull (tile, pcfplane)));
+							const bool can_sky_tile_beam = tile && (pcf || tile->face == texlightgap_surfacenum)
+								&& !g_raybench && (!pcf || (can_pcf_beam && PreparePCFTileHull (tile)));
 							if (can_sky_tile_beam && (tile->sky_beam_light != l || (int)tile->sky_beam.size () != numsky))
 							{
 								tile->sky_beam_light = l;
@@ -4943,10 +4963,10 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 								pcf_budget -= energy;
 								shadowvis = TestLine (pos, testline_origin) == CONTENTS_EMPTY ? 1.0f : 0.0f;
 							}
-							else if (can_pcf_beam && fixed_target && PreparePCFTileHull(tile, pcfplane))
+							else if (can_pcf_beam && fixed_target && PreparePCFTileHull(tile))
 							{
 								const bool taps_empty = tile->pcf_taps_all_empty;
-								if (tl->beam == BEAM_MIXED && tile_subq >= 0 && PreparePCFSubTileHull(tile, tile_subq, pcfplane))
+								if (tl->beam == BEAM_MIXED && tile_subq >= 0 && PreparePCFSubTileHull(tile, tile_subq))
 								{
 									const int start_node = TileLightStartNode (tl, tile, testline_origin);
 									shadowvis = PCFShadowPoint (pos, testline_origin, pcfplane, pcf_cache, &tl->subbeam[tile_subq], tile->sub_corners[tile_subq], start_node, taps_empty);
