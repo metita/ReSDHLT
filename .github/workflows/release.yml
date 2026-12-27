@@ -101,7 +101,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $threads = [int][Math]::Clamp([Math]::Floor([Environment]::ProcessorCount / 2), 1.0, 2.0)
+          $threads = [Math]::Clamp([int][Math]::Floor([Environment]::ProcessorCount / 2), 1, 2)
           Push-Location reference
           cmake --preset avx2 -DSDHLT_COMPILER_CACHE=OFF
           if ($LASTEXITCODE) { throw "Reference configuration failed" }
