@@ -45,9 +45,17 @@ The **Release** preset uses PCF 2, AO level 3, model shadows, 12 bounces and inc
 
 ## Performance
 
+**Version 2.9** ships a shared-desktop mode. New GUI installations start with half the logical CPU threads, low priority and a 50% Vulkan duty target. Existing projects retain their settings. Choose **CPU and GPU at 50%** in **Compile** to apply these limits. The four quality presets preserve the hardware controls.
+
+On large maps RAD can trace direct light on the CPU while Vulkan computes ambient occlusion. The automatic policy checks the lights, model count, PCF and AO settings. Small jobs can finish sooner on the CPU. The GPU percentage controls average active time between submissions. Short peaks are possible.
+
+See the [2.9 benchmark report](docs/PERFORMANCE_2_9.md) for comparisons with 2.8.0, output checks, repeatable scenes and the cost of pacing.
+
+### Historical measurements
+
 Measured on real Counter-Strike 1.6 maps (`VIS -full`, `RAD -extra -bounce 12 -skylevel 6 -softsky 1 -vismatrix auto`, Ryzen 5 5600G 6C/12T, Release AVX2):
 
-| Map | Legacy `v0.17.2` | Current `v0.25.0` | Speedup | Stage breakdown (Legacy → Current) |
+| Map | `v0.17.2` | `v0.25.0` | Speedup | Stage breakdown (0.17.2 → 0.25.0) |
 |---|---:|---:|---:|---|
 | `zpl_arthas_icc` | 242.50 s | **1.60 s** | **151×** | CSG `0.10→0.06s` · BSP `0.87→0.42s` · VIS `191.65→0.23s` · RAD `49.88→0.90s` |
 | `zpl_argus_pantheon` | 198.22 s | **1.30 s** | **152×** | CSG `0.08→0.06s` · BSP `0.89→0.43s` · VIS `176.88→0.22s` · RAD `20.38→0.59s` |
@@ -117,6 +125,7 @@ Written in Rust with `egui`:
 | RAD | `-gpu-gather` / `-nogpu-gather` | Force or disable Vulkan direct-light gather |
 | RAD | `-gpu-transfers` / `-nogpu-transfers` | Force or disable Vulkan Sparse transfer construction |
 | RAD | `-gpuadapter N` | Select Vulkan device by index |
+| RAD | `-gpuduty N` | Target 1–100% Vulkan active time. CLI default 100. Use `-profile` with a value below 100 for submission and pacing times. |
 | RAD | `-ao` / `-aoall` | Ray-traced ambient occlusion (direct only, or all light + bounces) |
 | RAD | `-aoscale N` / `-aogain N` / `-aolevel N` | AO ray length (default `32`), falloff (`1`), and ray count (`1`–`5`, default `3`) |
 | RAD | `-aominweight N` / `-aoopacity N` / `-aocolor r g b` | AO weight threshold, opacity (`0`–`1`), and RGB tint |

@@ -14,6 +14,11 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      benchmark:
+        description: "Compare all four CPU presets with v2.8.0 on one Windows runner"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -81,6 +86,55 @@ jobs:
             staging/
             symbols/
           retention-days: 1
+
+      # Manual validation on a branch. Keep measurements out of the
+      # release packages and never gate publishing on a runner's speed.
+      - uses: actions/checkout@v4
+        if: inputs.benchmark && github.ref_type == 'branch'
+        with:
+          ref: 37f683f399513c24c5e80027177ea06532c96b93
+          path: reference
+          persist-credentials: false
+
+      - name: Compare clean AVX2 builds on the same runner
+        if: inputs.benchmark && github.ref_type == 'branch'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $threads = [int][Math]::Clamp([Math]::Floor([Environment]::ProcessorCount / 2), 1.0, 2.0)
+          Push-Location reference
+          cmake --preset avx2 -DSDHLT_COMPILER_CACHE=OFF
+          if ($LASTEXITCODE) { throw "Reference configuration failed" }
+          cmake --build --preset avx2 --parallel $threads
+          if ($LASTEXITCODE) { throw "Reference build failed" }
+          cmake --install build/avx2 --prefix ../staging/reference
+          if ($LASTEXITCODE) { throw "Reference install failed" }
+          Pop-Location
+          New-Item -ItemType Directory measurements | Out-Null
+          $metadata = @{
+            baseline = (git -C reference rev-parse HEAD)
+            candidate = (git rev-parse HEAD)
+            runner = $env:ImageOS
+            cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name)
+            logical_processors = [Environment]::ProcessorCount
+            threads = $threads
+            run = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+          }
+          $metadata | ConvertTo-Json | Set-Content -Encoding utf8 measurements/runner.json
+          foreach ($case in @(@("atrium", 3), @("studio", 3), @("gallery", 8), @("grid", 6), @("sun", 1))) {
+            $scene, $size = $case
+            python tests/preset_benchmark.py --reference-dir staging/reference --tools-dir staging/avx2 `
+              --scene $scene --size $size --device cpu --threads $threads --repeats 4 `
+              --json "measurements/$scene.json"
+            if ($LASTEXITCODE) { throw "Preset comparison failed for $scene" }
+          }
+
+      - uses: actions/upload-artifact@v4
+        if: always() && inputs.benchmark && github.ref_type == 'branch'
+        with:
+          name: preset-measurements
+          path: measurements/
+          retention-days: 30
 
   gui:
     runs-on: windows-latest
@@ -185,7 +239,7 @@ jobs:
             New-Item -ItemType Directory -Force -Path "$pkg/docs" | Out-Null
             New-Item -ItemType Directory -Force -Path "$pkg/media" | Out-Null
             Copy-Item "media/workspace.png", "media/banner.png" "$pkg/media/" -Force
-            Copy-Item "docs/FINAL_LIGHTING.md", "docs/RAD_2_VALIDATION.md" "$pkg/docs/" -Force
+            Copy-Item "docs/FINAL_LIGHTING.md", "docs/RAD_2_VALIDATION.md", "docs/PERFORMANCE_2_9.md" "$pkg/docs/" -Force
             if (Test-Path "gui/LEEME.txt") { Copy-Item "gui/LEEME.txt" $pkg -Force }
 
             [IO.File]::WriteAllText(

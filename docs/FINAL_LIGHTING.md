@@ -51,7 +51,21 @@ Use -gpubounces with -gpu, -gpuauto or -gpu-transfers. Compatible single-style, 
 -converge N accepts a finite value from 0 to 1. It tests the largest absolute per-channel change in patch light after each eligible iteration. Zero requires an unchanged iterate. The GUI uses 0.01. Checking GPU convergence adds readback per iteration. Without it the GPU returns only the final iteration. Neither a speedup nor early termination is guaranteed.
 
 
-The Windows build uses x64 and AVX2 for RAD. The GPU backend uses Vulkan compute. Keep the GUI and tools directory together. Existing project settings are preserved when opening older profiles. Choose a preset to apply new defaults explicitly.
+Windows packages include either portable x64 or AVX2 RAD. Both support Vulkan compute. Keep the GUI and tools from the same package together.
+
+## Working while the map compiles
+
+New GUI installations use half the available logical processors, low priority and a Vulkan active-time target of 50%. For a saved project, press **CPU and GPU at 50%** in **Compile**. The quality presets keep the thread count, priority, adapter, GPU switches and duty target. Use the RAD slider to leave more time for other applications.
+
+For example, on a 12-thread PC pass `-threads 5 -low` to each tool. Add the following options to RAD before the map name.
+
+```text
+-gpuauto -gpuduty 25 -profile
+```
+
+`-gpuduty` accepts integers from 1 to 100. The command line defaults to 100, which leaves submission unrestricted. Lower settings pace the Vulkan queue. RAD charges the entire interval from submission to fence completion, including driver waits. It counts intervening CPU work towards the rest before the next submission. A long idle period cannot accumulate credit for a burst. At 25%, a 2 ms submission requires a 6 ms gap. Other processes, driver scheduling and short bursts can raise device-wide utilization above the target. This setting does not limit VRAM or clock speeds.
+
+With a target below 100, `-profile` prints the number of submissions, longest interval, total submit-to-fence time and pacing sleep. Zero submissions means the job completed without sending work to Vulkan. For hybrid lighting, the AO counters separate BSP-only, model and CPU samples. The times overlap with CPU work. Use total elapsed time to compare builds.
 
 ## Rendering
 
@@ -59,7 +73,8 @@ The Windows build uses x64 and AVX2 for RAD. The GPU backend uses Vulkan compute
 - PCF 2–8 works with Vulkan. Each receiver reuses the validity of its rotated taps across lights. The CPU caches tap positions as well. The four-corner early exit is preserved. The shader is specialized for the selected grid.
 - Vulkan AO includes the packed studio and opaque brush geometry. Unsupported intersections and stack overflow request a CPU retry. Batch limits depend on the number of directions. The log separates GPU BSP, GPU model and CPU work.
 - Consecutive gather chunks keep geometry, lights and staging resources resident when capacity is sufficient. Only the two visibility tables are replaced. Buffers are released at the end of the phase.
-- Automatic selection accounts for PCF and for heavy AO even with few direct lights. With at least 512 faces, global AO level 4 or 5, or level 3 with shadow models, can select Vulkan. Direct-only AO still uses CPU gathering.
+- Automatic selection considers the number and type of emitters, map size, shadow models, PCF, AO and the GPU budget. A map with many texture lights can use tiled CPU shadow tests while Vulkan evaluates global AO. At low GPU budgets the hybrid path can keep inexpensive BSP-only samples on the CPU. Samples near opaque brush edges stay with the CPU in this path. Direct-only AO still uses CPU gathering.
+- On compatible single-style scenes, a Vulkan workgroup can trace multiple lights for one sample. The additions still follow the original light order. For high AO levels up to 1,026 directions, workgroups evaluate rays in parallel and accumulate hits in the original order. Axis-aligned surfaces share a precomputed hemisphere.
 - GPU precision and edge handling can affect lighting. Compare in the target game when changing backends. The measured deltas for one BSP are not guarantees for another map or device.
 
 ## Caching and diagnosis
@@ -72,6 +87,8 @@ Use -profile for per-batch AO costs. Wall times for GPU dispatch, AO and CPU wor
 
 - SDHLT_GPU_AO_MODELS=0 keeps AO near models on the CPU, while compatible GPU work stays enabled. The optional ReSDHLT-AO-CPU.cmd launcher sets this for the child GUI only.
 - SDHLT_GPU_PCF=0 forces CPU direct gathering when PCF is active.
+- `SDHLT_GPU_HYBRID=0` disables hybrid selection. `1` requests it for eligible global AO jobs with automatic gathering. Hybrid results use the CPU face cache with a separate backend and device key. Full hits skip uploading the AO scene.
+- `SDHLT_GPU_PARALLEL_AO=0` and `SDHLT_GPU_PARALLEL_LIGHTS=0` select the single-lane kernels for comparison. Setting either to `1` requests the cooperative kernel on compatible workloads.
 - For a CPU-only reference, omit GPU flags and disable the incremental cache.
 
 ## Historical Vulkan Musicbox measurements
