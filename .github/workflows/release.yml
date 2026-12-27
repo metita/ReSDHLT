@@ -66,6 +66,8 @@ jobs:
             if ($LASTEXITCODE) { throw "BSP/VIS cache regression failed for $variant" }
             python tests/rad_cpu_shadows.py --tools-dir "staging/$variant"
             if ($LASTEXITCODE) { throw "RAD CPU shadows regression failed for $variant" }
+            python tests/studio_shadows.py --tools-dir "staging/$variant"
+            if ($LASTEXITCODE) { throw "Studio shadow regression failed for $variant" }
             python tests/cpu_face_cache.py --tools-dir "staging/$variant"
             if ($LASTEXITCODE) { throw "RAD CPU face cache regression failed for $variant" }
 
@@ -87,8 +89,8 @@ jobs:
             symbols/
           retention-days: 1
 
-      # Manual validation on a branch. Keep measurements out of the
-      # release packages and never gate publishing on a runner's speed.
+      # Manual validation on a branch. Store the raw output as an artifact.
+      # A reviewed snapshot can ship with the docs independently of CI speed.
       - uses: actions/checkout@v4
         if: inputs.benchmark && github.ref_type == 'branch'
         with:
@@ -243,6 +245,10 @@ jobs:
             New-Item -ItemType Directory -Force -Path "$pkg/media" | Out-Null
             Copy-Item "media/workspace.png", "media/banner.png" "$pkg/media/" -Force
             Copy-Item "docs/FINAL_LIGHTING.md", "docs/RAD_2_VALIDATION.md", "docs/PERFORMANCE_2_9.md" "$pkg/docs/" -Force
+            if (Test-Path "docs/benchmarks/v2.9.0") {
+              New-Item -ItemType Directory -Force "$pkg/docs/benchmarks" | Out-Null
+              Copy-Item "docs/benchmarks/v2.9.0" "$pkg/docs/benchmarks/" -Recurse
+            }
             if (Test-Path "gui/LEEME.txt") { Copy-Item "gui/LEEME.txt" $pkg -Force }
 
             [IO.File]::WriteAllText(
