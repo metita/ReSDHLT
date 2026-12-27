@@ -129,6 +129,8 @@ jobs:
               --json "measurements/$scene.json"
             if ($LASTEXITCODE) { throw "Preset comparison failed for $scene" }
           }
+          python tests/preset_summary.py measurements | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          if ($LASTEXITCODE) { throw "Preset summary failed" }
 
       - uses: actions/upload-artifact@v4
         if: always() && inputs.benchmark && github.ref_type == 'branch'
