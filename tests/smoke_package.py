@@ -54,7 +54,7 @@ VALUE_OPTIONS = {
         "-vismatrix", "-dscale", "-colourgamma", "-colourscale",
         "-contrast", "-saturation", "-temperature", "-exposure", "-vibrance", "-lut",
         "-colourjitter", "-jitter", "-minlight", "-skylevel", "-softsky",
-        "-gpuadapter", "-drawsample", "-compress", "-rgbcompress", "-depth",
+        "-gpuadapter", "-gpuduty", "-drawsample", "-compress", "-rgbcompress", "-depth",
         "-blockopaque", "-waddir", "-texreflectgamma", "-texreflectscale",
         "-blur", "-texlightgap", "-lang",
     ),
@@ -144,6 +144,12 @@ def main() -> int:
                 if expected not in result.stdout:
                     fail(f"{name} {option} did not diagnose the missing value", result.stdout)
         print(f"ok: {name} rejects {len(options)} missing-value cases cleanly")
+
+    for value in ("0", "-1", "101", "50.5", "50%", "abc", "999999999999999999999"):
+        result = run(tools["sdHLRAD"], "-gpuduty", value)
+        if result.returncode != 1 or "Expected an integer from 1 to 100 for -gpuduty" not in result.stdout:
+            fail(f"sdHLRAD did not reject -gpuduty {value}", result.stdout)
+    print("ok: sdHLRAD rejects invalid Vulkan duty targets")
 
     return 0
 

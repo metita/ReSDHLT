@@ -6,6 +6,7 @@ bool            g_gpu_auto = false;
 bool            g_gpu_gather = false;
 bool            g_gpu_transfers = false;
 int             g_gpu_adapter = -1;
+int             g_gpu_duty = 100;
 int             g_gpu_phase = 0;
 
 #ifdef SDHLT_GPU
@@ -813,10 +814,11 @@ namespace
                 return false;
             }
             stats.dispatches++;
-            stats.spent += elapsed;
-            if (elapsed > stats.slowest)
+            const double work_seconds = qmax (0.0, elapsed - metrics.pacing_seconds);
+            stats.spent += work_seconds;
+            if (work_seconds > stats.slowest)
             {
-                stats.slowest = elapsed;
+                stats.slowest = work_seconds;
             }
             if (partial)
             {
@@ -836,7 +838,7 @@ namespace
 
             // Include recurring primary and deep work, but not one-time
             // lazy pipeline creation, in the scheduling feedback.
-            schedule.completed (count, elapsed - metrics.deep_pipeline_setup_seconds);
+            schedule.completed (count, work_seconds - metrics.deep_pipeline_setup_seconds);
             if (g_profile)
             {
                 stats.deep_passes += metrics.deep_retry_items != 0;
@@ -847,7 +849,7 @@ namespace
                 if (stats.next_progress && stats.completed_items >= stats.next_progress)
                 {
                     Log ("  Vulkan direct progress: %zu retired, %zu/%zu in chunk, "
-                         "%zu dispatches; last %zu items %.3fs wall, peak %.3fs wall, "
+                         "%zu dispatches; last %zu items %.3fs wall, peak %.3fs excluding pacing, "
                          "next %zu (cap %zu)\n",
                          stats.completed_items, base, total, stats.dispatches, count, elapsed,
                          stats.slowest, schedule.next (GATHER_CHUNK_ITEMS), schedule.ceiling ());
@@ -1079,8 +1081,9 @@ namespace
                 return;
             }
             const size_t directions = (size_t)g_numskynormals[g_ao_level];
-            const size_t budget = models ? 524288u : 4194304u;
-            const size_t limit = qmin (AO_BATCH_SAMPLES, budget / directions);
+            const size_t budget = g_gpu_duty < 100 ? (models ? 32768u : 262144u)
+                                                   : (models ? 524288u : 4194304u);
+            const size_t limit = qmax ((size_t)1, qmin (AO_BATCH_SAMPLES, budget / directions));
             std::vector< rad::gpu::ao_sample > batch;
             std::vector< float > alphas;
             batch.reserve (limit);
@@ -1432,7 +1435,7 @@ bool GpuBuildFacelights ()
         const size_t studio_factor = 2u + std::min<size_t> (bvh_models / 8u, 4u);
         light_work = (light_work <= SIZE_MAX / studio_factor) ? (light_work * studio_factor) : SIZE_MAX;
     }
-    rad::gpu::DirectGatherSchedule schedule (GATHER_CHUNK_ITEMS, light_work, g_pcf, gather_device);
+    rad::gpu::DirectGatherSchedule schedule (GATHER_CHUNK_ITEMS, light_work, g_pcf, gather_device, g_gpu_duty < 100);
     if (g_profile)
     {
         Log ("  Vulkan direct schedule: first %zu, cap %zu, target %.3fs wall "

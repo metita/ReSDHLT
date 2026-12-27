@@ -1,4 +1,5 @@
 #include "../src/sdhlt/sdHLRAD/gpu/gather_schedule.h"
+#include "../src/sdhlt/sdHLRAD/gpu/duty.h"
 
 #include <algorithm>
 #include <array>
@@ -92,10 +93,44 @@ Output exercise (Schedule schedule, bool partial, std::size_t fail_on = 0)
     return out;
 }
 
+static void check_duty_cycle ()
+{
+    using rad::gpu::DutyCycle;
+    using namespace std::chrono;
+    const DutyCycle::Time start{};
+    for (int percent : {1, 25, 50, 100})
+    {
+        DutyCycle duty (percent);
+        check (duty.limited () == (percent < 100), "duty enabled at the wrong percentage");
+        check (duty.delay (start) == milliseconds (0), "first submit delayed");
+        duty.submitted (start);
+        auto done = start + milliseconds (100);
+        duty.completed (done);
+        const auto rest = milliseconds (100 * (100 - percent) / percent);
+        check (duty.delay (done) == rest, "wrong rest after a submit");
+        duty.completed (done + milliseconds (1));
+        check (duty.delay (done) == rest, "double wait charged twice");
+        check (duty.delay (done + rest / 2) == rest - rest / 2, "CPU work did not earn rest");
+        done += seconds (30);
+        check (duty.delay (done) == milliseconds (0), "negative rest after idle time");
+        duty.submitted (done);
+        duty.completed (done + milliseconds (100));
+        check (duty.delay (done + milliseconds (100)) == rest, "idle time banked for a burst");
+        check (std::abs (duty.active_seconds () - 0.2) < 1e-8, "wrong active time");
+    }
+}
+
 int main ()
 {
     try
     {
+        check_duty_cycle ();
+        DirectGatherSchedule paced (65536, 57000, 2, "GPU", true);
+        check (paced.next (500) == 2 && paced.target_seconds () < 0.01, "large first paced batch");
+        paced.completed (2, 0.030);
+        check (paced.next (500) == 1, "paced floor blocked downsizing");
+        DirectGatherSchedule saturated (65536, std::numeric_limits<std::size_t>::max (), 8, "", true);
+        check (saturated.next (500) == 1, "paced ray limit overflow");
         DirectGatherSchedule nvidia (65536, 13931, 3, "NVIDIA GeForce GTX 1060 3GB");
         DirectGatherSchedule amd (65536, 13931, 3, "AMD Radeon RX 580 Series");
         DirectGatherSchedule tiny (8, 1, 64, "");

@@ -3796,6 +3796,7 @@ static void     Usage()
 	Log("    -nogpu-gather   : Disable gather when combined with -gpu or -gpuauto\n");
 	Log("    -nogpu-transfers: Disable transfers when combined with -gpu or -gpuauto\n");
 	Log("    -gpuadapter #   : Pick the Vulkan device by index instead of automatically\n");
+    Log("    -gpuduty #      : Target Vulkan active time, 1-100 percent (100 = unrestricted)\n");
     Log("    -smooth #       : Set smoothing threshold for blending (in degrees)\n");
 	Log("    -smooth2 #      : Set smoothing threshold between different textures\n");
     Log("    -chop #         : Set radiosity patch size for normal textures\n");
@@ -3978,6 +3979,8 @@ static void     Settings()
 	if (g_gpu)
 	{
 		Log("gpu policy           [ %17s ] [ %17s ]\n", g_gpu_auto? "automatic": "forced", "off");
+        if (g_gpu_duty < 100)
+            Log("gpu duty target      [ %16d%% ] [              100%% ]\n", g_gpu_duty);
 		Log("gpu gather           [ %17s ] [ %17s ]\n", g_gpu_gather? "on": "off", "off");
 		Log("gpu transfers        [ %17s ] [ %17s ]\n", g_gpu_transfers? "on": "off", "off");
 		Log("gpu device           [ %17s ] [ %17s ]\n",
@@ -5098,6 +5101,16 @@ int             main(const int argc, char** argv)
 		{
             gpu_transfers_disabled = true;
 		}
+		else if (!strcasecmp(argv[i], "-gpuduty"))
+		{
+			if (++i >= argc)
+				Error ("Expected a percentage after -gpuduty (1 to 100)");
+			char *end = nullptr;
+			const long percent = strtol (argv[i], &end, 10);
+			if (*end || percent < 1 || percent > 100)
+				Error ("Expected an integer from 1 to 100 for -gpuduty");
+			g_gpu_duty = (int)percent;
+		}
 		else if (!strcasecmp(argv[i], "-gpuadapter"))
 		{
 			if (i + 1 < argc)
@@ -5313,6 +5326,9 @@ int             main(const int argc, char** argv)
     }
     g_gpu = g_gpu_gather || g_gpu_transfers;
     g_gpu_auto = g_gpu && gpu_auto_requested && !gpu_force_requested;
+#ifdef SDHLT_GPU
+    rad::gpu::set_duty_cycle(g_gpu_duty);
+#endif
     if (g_cli_overrides.pre25 && !g_cli_overrides.limiter)
     {
         g_limitthreshold = 188.0;
@@ -5438,6 +5454,14 @@ int             main(const int argc, char** argv)
 		FinalizeAOColor ();
 	}
     RadWorld();
+#ifdef SDHLT_GPU
+    if (g_profile && g_gpu && g_gpu_duty < 100)
+    {
+        const auto metrics = rad::gpu::get_duty_metrics();
+        Log("[PROF] Vulkan duty target %d%%, submit-to-fence %.6fs, pacing sleep %.6fs\n",
+            g_gpu_duty, metrics.active_seconds, metrics.sleep_seconds);
+    }
+#endif
 	FreeStudioModels(); //seedee
     FreeOpaqueFaceList();
     FreePatches();

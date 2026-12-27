@@ -17,6 +17,14 @@ namespace rad
         // via adapter_override (-1 = automatic)
         bool available();
         void set_adapter_override(int index);
+        // Configure before the first Vulkan call. 100 keeps asynchronous submission.
+        void set_duty_cycle(int percent);
+        struct duty_metrics
+        {
+            double active_seconds;
+            double sleep_seconds;
+        };
+        duty_metrics get_duty_metrics();
         std::string device_name();
         // last initialization or dispatch error, for the fallback warning
         std::string last_error();
@@ -171,6 +179,7 @@ namespace rad
                           uint32_t max_chunk_items, bool same_scene = false);
         struct gather_batch_metrics
         {
+            double pacing_seconds = 0.0;
             size_t deep_retry_items = 0;
             int32_t deep_variant_depth = 0;           // 0 unless a deep pipeline was dispatched
             double deep_pipeline_setup_seconds = 0.0; // not recurring dispatch cost

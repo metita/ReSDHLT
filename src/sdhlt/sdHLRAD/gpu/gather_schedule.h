@@ -16,7 +16,7 @@ namespace gpu
         static constexpr std::size_t workgroup_items = 64;
 
         DirectGatherSchedule (std::size_t max_items, std::size_t light_work, int pcf,
-                              const std::string &device)
+                              const std::string &device, bool paced = false)
         {
             // Use the same estimates across vendors. A missing adapter
             // description is merely a reason to start more conservatively;
@@ -49,12 +49,23 @@ namespace gpu
                 target_ = 0.20;
                 growth_ = 1.25;
             }
+            if (paced)
+            {
+                // A rest between long calls is still a long burst of work on
+                // the desktop. Budget projected ray counts as well as time.
+                // Use an overflow-safe division, including for saturated work.
+                const std::size_t light_cost = light_work ? light_work : 1;
+                const std::size_t max_items_for_rays = (524288 / taps) / light_cost;
+                ceiling_ = lesser (ceiling_, max_items_for_rays ? max_items_for_rays : 1);
+                target_ = 0.006;
+                growth_ = 1.25;
+            }
             first_ = lesser (ceiling_, extreme ? 32 : (dense || unknown_device ? workgroup_items : 128));
             hint_ = first_;
             // A partially occupied group still launches a whole group. Keep
             // dense warmups intact while completed calls are comfortably below
             // the conservative wall budget, even when above the tuning target.
-            if (dense && ceiling_ >= workgroup_items)
+            if (!paced && dense && ceiling_ >= workgroup_items)
                 dense_floor_ = first_;
             // The static workload cap is a safety bound. A measured cap is
             // only temporary on non-dense workloads: a successful cold call

@@ -832,6 +832,10 @@ namespace
                     (unsigned long long)GPU_TRANSFER_BATCH_PAIRS);
             }
         }
+        // Each row must stay whole. Shorter submits leave room for the
+        // desktop between bursts when -gpuduty is active.
+        if (g_gpu_duty < 100)
+            requested = std::min<size_t>(requested, 65536);
         return std::max(requested, largest_row);
     }
 

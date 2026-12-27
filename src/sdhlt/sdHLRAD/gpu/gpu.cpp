@@ -1,4 +1,5 @@
 #include "gpu.h"
+#include "duty.h"
 
 #include <chrono>
 #include <cmath>
@@ -6,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -166,6 +168,33 @@ namespace rad
 
             device_state g;
             std::mutex g_mutex;
+            DutyCycle duty;
+            double duty_sleep_seconds = 0.0;
+
+            void rest_before_submit()
+            {
+                const auto now = DutyCycle::Clock::now();
+                const auto delay = duty.delay(now);
+                if (delay <= DutyCycle::Duration::zero())
+                    return;
+#ifdef _WIN32
+                // Sub-millisecond batches should not each sleep for a full
+                // Windows timer tick. Never change the system timer period.
+                struct Timer
+                {
+                    HANDLE handle = CreateWaitableTimerExW(nullptr, nullptr, 0x2 /* HIGH_RESOLUTION */,
+                                                           TIMER_MODIFY_STATE | SYNCHRONIZE);
+                    ~Timer() { if (handle) CloseHandle(handle); }
+                };
+                static Timer timer;
+                LARGE_INTEGER due;
+                due.QuadPart = -1 - std::chrono::duration_cast<std::chrono::nanoseconds>(delay).count() / 100;
+                if (!timer.handle || !SetWaitableTimer(timer.handle, &due, 0, nullptr, nullptr, FALSE)
+                    || WaitForSingleObject(timer.handle, INFINITE) != WAIT_OBJECT_0)
+#endif
+                    std::this_thread::sleep_for(delay);
+                duty_sleep_seconds += std::chrono::duration<double>(DutyCycle::Clock::now() - now).count();
+            }
 
             // Finite fence wait (15 s) so a wedged/TDR GPU driver (e.g. AMD Polaris)
             // never hangs sdHLRAD indefinitely and instead falls back to CPU cleanly.
@@ -207,15 +236,25 @@ namespace rad
 
             bool queue_submit_locked(const char *scope, const VkSubmitInfo &submit, VkFence fence)
             {
-                return !g.quarantined && check_vk_locked(scope, "vkQueueSubmit",
+                if (g.quarantined)
+                    return false;
+                if (duty.limited())
+                {
+                    rest_before_submit();
+                    duty.submitted(DutyCycle::Clock::now());
+                }
+                return check_vk_locked(scope, "vkQueueSubmit",
                     g.fn.QueueSubmit(g.queue, 1, &submit, fence), vk_call::submit);
             }
 
             bool wait_fences_locked(const char *scope, uint32_t count, const VkFence *fences)
             {
-                return !g.quarantined && check_vk_locked(scope, "vkWaitForFences",
+                const bool ok = !g.quarantined && check_vk_locked(scope, "vkWaitForFences",
                     g.fn.WaitForFences(g.device, count, fences, VK_TRUE, GPU_FENCE_TIMEOUT_NS),
                     vk_call::fence);
+                if (ok && duty.limited())
+                    duty.completed(DutyCycle::Clock::now());
+                return ok;
             }
 
             bool env_flag(const char *name)
@@ -1075,6 +1114,19 @@ namespace rad
             g.adapter_override = index;
         }
 
+        void set_duty_cycle(int percent)
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            duty = DutyCycle(percent >= 1 && percent <= 100 ? percent : 100);
+            duty_sleep_seconds = 0.0;
+        }
+
+        duty_metrics get_duty_metrics()
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            return { duty.active_seconds(), duty_sleep_seconds };
+        }
+
         std::string device_name()
         {
             std::lock_guard<std::mutex> lock(g_mutex);
@@ -1834,6 +1886,7 @@ namespace rad
             std::lock_guard<std::mutex> lock(g_mutex);
             if (metrics)
                 *metrics = gather_batch_metrics();
+            const double prior_sleep = duty_sleep_seconds;
             results.clear();
             near_pairs.clear();
             if (g.quarantined)
@@ -2001,6 +2054,8 @@ namespace rad
                     return false;
                 }
             }
+            if (metrics)
+                metrics->pacing_seconds = duty_sleep_seconds - prior_sleep;
             return true;
         }
 
@@ -2220,6 +2275,10 @@ namespace rad
             submit.commandBufferCount = 1;
             submit.pCommandBuffers = &slot.command_buffer;
             if (!queue_submit_locked("formfactor_submit", submit, slot.fence))
+                return false;
+            // No second slot may enter the queue before the first one has
+            // been accounted for. Collection still owns the result buffer.
+            if (duty.limited() && !wait_fences_locked("formfactor_submit", 1, &slot.fence))
                 return false;
             slot.pair_count = count;
             slot.submitted = true;
