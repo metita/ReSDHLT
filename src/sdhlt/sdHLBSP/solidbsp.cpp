@@ -24,6 +24,7 @@
 
 //  Each node or leaf will have a set of portals that completely enclose
 //  the volume of the node and pass into an adjacent node.
+#include <algorithm>
 #include <vector>
 
 int             g_maxnode_size = DEFAULT_MAXNODE_SIZE;
@@ -53,9 +54,15 @@ static void UpdateStatus(void)
 
 // =====================================================================================
 //  FaceSide
-//      For BSP hueristic
+//      For the BSP split heuristic
 // =====================================================================================
-static int      FaceSide(face_t* in, const dplane_t* const split
+struct SplitFaceBounds
+{
+    face_t *face;
+    vec3_t mins, maxs;
+};
+
+static int      FaceSide(const SplitFaceBounds &entry, const dplane_t* const split
 						 , double *epsilonsplit = NULL
 						 )
 {
@@ -63,21 +70,18 @@ static int      FaceSide(face_t* in, const dplane_t* const split
 	vec_t			d_front, d_back;
     vec_t           dot;
     int             i;
-    vec_t*          p;
+    const face_t*   in = entry.face;
+    const vec_t*    p;
 
 	d_front = d_back = 0;
 
     // axial planes are fast
     if (split->type <= last_axial)
     {
-        for (i = 0, p = in->pts[0] + split->type; i < in->numpoints; i++, p += 3)
-        {
-			dot = *p - split->dist;
-			if (dot > d_front)
-				d_front = dot;
-			if (dot < d_back)
-				d_back = dot;
-        }
+        // Min and max commute with subtracting the same plane distance.
+        // Keep the original zero clamp for the split-penalty test.
+        d_front = qmax((vec_t)0, entry.maxs[split->type] - split->dist);
+        d_back = qmin((vec_t)0, entry.mins[split->type] - split->dist);
     }
     else
     {
@@ -118,273 +122,194 @@ static int      FaceSide(face_t* in, const dplane_t* const split
 	return SIDE_ON;
 }
 
-// organize all surfaces into a tree structure to accelerate intersection test
-// can reduce more than 90% compile time for very complicated maps
-
-typedef struct surfacetreenode_s
+// Partition selection visits the same faces for many candidate planes.
+// Keep their bounds in one array. Each face belongs to exactly one node
+// range, so a query can count it in place without building a middle list.
+// Only integer counts depend on the traversal. Candidate order and the
+// floating-point split scores remain in the linked surface list's order.
+class SurfaceTree
 {
-	int size; // can be zero, which invalidates mins and maxs
-	int size_discardable;
-	vec3_t mins;
-	vec3_t maxs;
-	bool isleaf;
-	// node
-	surfacetreenode_s *children[2];
-	std::vector< face_t * > *nodefaces;
-	int nodefaces_discardablesize;
-	// leaf
-	std::vector< face_t * > *leaffaces;
-}
-surfacetreenode_t;
+    struct Node
+    {
+        vec3_t mins, maxs;
+        int first, end;
+        int count;
+        int front, back;
+    };
 
-typedef struct
-{
-	bool dontbuild;
-	vec_t epsilon; // if a face is not epsilon far from the splitting plane, put it in result.middle
-	surfacetreenode_t *headnode;
-	struct
-	{
-		int frontsize;
-		int backsize;
-		std::vector< face_t * > *middle; // may contains coplanar faces and discardable(SOLIDHINT) faces
-	}
-	result; // "public"
-}
-surfacetree_t;
+    std::vector<SplitFaceBounds> faces;
+    std::vector<Node> nodes;
 
-void BuildSurfaceTree_r (surfacetree_t *tree, surfacetreenode_t *node)
-{
-		node->size = (int)node->leaffaces->size ();
-	node->size_discardable = 0;
-	if (node->size == 0)
-	{
-		node->isleaf = true;
-		return;
-	}
+    int build(int first, int end)
+    {
+        if (first == end)
+            return -1;
 
-	VectorFill (node->mins, BOGUS_RANGE);
-	VectorFill (node->maxs, -BOGUS_RANGE);
-	for (std::vector< face_t * >::iterator i = node->leaffaces->begin (); i != node->leaffaces->end (); ++i)
-	{
-		face_t *f = *i;
-		for (int x = 0; x < f->numpoints; x++)
-		{
-			VectorCompareMinimum (node->mins, f->pts[x], node->mins);
-			VectorCompareMaximum (node->maxs, f->pts[x], node->maxs);
-		}
-		if (f->facestyle == face_discardable)
-		{
-			node->size_discardable++;
-		}
-	}
+        const int index = (int)nodes.size();
+        nodes.emplace_back();
+        Node node{};
+        node.first = first;
+        node.end = end;
+        node.front = node.back = -1;
+        VectorFill(node.mins, BOGUS_RANGE);
+        VectorFill(node.maxs, -BOGUS_RANGE);
+        for (int i = first; i < end; ++i)
+        {
+            const SplitFaceBounds &f = faces[i];
+            VectorCompareMinimum(node.mins, f.mins, node.mins);
+            VectorCompareMaximum(node.maxs, f.maxs, node.maxs);
+            if (f.face->facestyle != face_discardable)
+                ++node.count;
+        }
 
-	int bestaxis = -1;
-	{
-		vec_t bestdelta = 0;
-		for (int k = 0; k < 3; k++)
-		{
-			if (node->maxs[k] - node->mins[k] > bestdelta + ON_EPSILON)
-			{
-				bestaxis = k;
-				bestdelta = node->maxs[k] - node->mins[k];
-			}
-		}
-	}
-	if (node->size <= 24 || tree->dontbuild == true || bestaxis == -1)
-	{
-		node->isleaf = true;
-		return;
-	}
+        if (end - first > 24)
+        {
+            int axis = -1;
+            vec_t width = 0;
+            for (int k = 0; k < 3; ++k)
+            {
+                if (node.maxs[k] - node.mins[k] > width + ON_EPSILON)
+                {
+                    axis = k;
+                    width = node.maxs[k] - node.mins[k];
+                }
+            }
+            if (axis != -1)
+            {
+                const vec_t lo = node.mins[axis], hi = node.maxs[axis];
+                const vec_t mid = (lo + hi) / 2;
+                const vec_t left = (3 * lo + hi) / 4;
+                const vec_t right = (lo + 3 * hi) / 4;
+                // Faces spanning the middle half stay at this node.
+                const auto local = std::partition(faces.begin() + first, faces.begin() + end,
+                    [=](const SplitFaceBounds &f)
+                    {
+                        return f.mins[axis] < left + ON_EPSILON && f.maxs[axis] > right - ON_EPSILON;
+                    });
+                const auto tail = std::partition(local, faces.begin() + end,
+                    [=](const SplitFaceBounds &f)
+                    {
+                        const vec_t a = f.mins[axis], b = f.maxs[axis];
+                        return a >= left && (b > right || (a + b) / 2 > mid);
+                    });
+                const int child = (int)(local - faces.begin());
+                const int pivot = (int)(tail - faces.begin());
+                if (child > first || (pivot != first && pivot != end))
+                {
+                    node.end = child;
+                    node.front = build(child, pivot);
+                    node.back = build(pivot, end);
+                }
+            }
+        }
+        nodes[index] = node;
+        return index;
+    }
 
-	node->isleaf = false;
-	vec_t dist, dist1, dist2;
-	dist = (node->mins[bestaxis] + node->maxs[bestaxis]) / 2;
-	dist1 = (3 * node->mins[bestaxis] + node->maxs[bestaxis]) / 4;
-	dist2 = (node->mins[bestaxis] + 3 * node->maxs[bestaxis]) / 4;
-	// Each child node is at most 3/4 the size of the parent node.
-	// Most faces should be passed to a child node, faces left in the parent node are the ones whose dimensions are large enough to be comparable to the dimension of the parent node.
-	node->nodefaces = new std::vector< face_t * >;
-	node->nodefaces_discardablesize = 0;
-	node->children[0] = (surfacetreenode_t *)malloc (sizeof (surfacetreenode_t));
-	node->children[0]->leaffaces = new std::vector< face_t * >;
-	node->children[0]->leaffaces->reserve (node->size);
-	node->children[1] = (surfacetreenode_t *)malloc (sizeof (surfacetreenode_t));
-	node->children[1]->leaffaces = new std::vector< face_t * >;
-	node->children[1]->leaffaces->reserve (node->size);
-	for (std::vector< face_t * >::iterator i = node->leaffaces->begin (); i != node->leaffaces->end (); ++i)
-	{
-		face_t *f = *i;
-		vec_t low = BOGUS_RANGE;
-		vec_t high = -BOGUS_RANGE;
-		for (int x = 0; x < f->numpoints; x++)
-		{
-			low = qmin (low, f->pts[x][bestaxis]);
-			high = qmax (high, f->pts[x][bestaxis]);
-		}
-		if (low < dist1 + ON_EPSILON && high > dist2 - ON_EPSILON)
-		{
-			node->nodefaces->push_back (f);
-			if (f->facestyle == face_discardable)
-			{
-				node->nodefaces_discardablesize++;
-			}
-		}
-		else if (low >= dist1 && high <= dist2)
-		{
-			if ((low + high) / 2 > dist)
-			{
-				node->children[0]->leaffaces->push_back (f);
-			}
-			else
-			{
-				node->children[1]->leaffaces->push_back (f);
-			}
-		}
-		else if (low >= dist1)
-		{
-			node->children[0]->leaffaces->push_back (f);
-		}
-		else if (high <= dist2)
-		{
-			node->children[1]->leaffaces->push_back (f);
-		}
-	}
-	if (node->children[0]->leaffaces->size () == node->leaffaces->size () || node->children[1]->leaffaces->size () == node->leaffaces->size ())
-	{
-		Warning ("BuildSurfaceTree_r: didn't split node with bound (%f,%f,%f)-(%f,%f,%f)", node->mins[0], node->mins[1], node->mins[2], node->maxs[0], node->maxs[1], node->maxs[2]);
-		delete node->children[0]->leaffaces;
-		delete node->children[1]->leaffaces;
-		free (node->children[0]);
-		free (node->children[1]);
-		delete node->nodefaces;
-		node->isleaf = true;
-		return;
-	}
-	delete node->leaffaces;
-	BuildSurfaceTree_r (tree, node->children[0]);
-	BuildSurfaceTree_r (tree, node->children[1]);
-}
+public:
+    struct Counts
+    {
+        int front = 0, back = 0, cross = 0, coplanar = 0;
+        double epsilon = 0;
+    };
 
-surfacetree_t *BuildSurfaceTree (surface_t *surfaces, vec_t epsilon)
-{
-	surfacetree_t *tree;
-	tree = (surfacetree_t *)malloc (sizeof (surfacetree_t));
-	tree->epsilon = epsilon;
-	tree->result.middle = new std::vector< face_t * >;
-	tree->headnode = (surfacetreenode_t *)malloc (sizeof (surfacetreenode_t));
-	tree->headnode->leaffaces = new std::vector< face_t * >;
-	{
-		surface_t *p2;
-		face_t *f;
-		for (p2 = surfaces; p2; p2 = p2->next)
-		{
-			if (p2->onnode)
-			{
-				continue;
-			}
-			for (f = p2->faces; f; f = f->next)
-			{
-				tree->headnode->leaffaces->push_back (f);
-			}
-		}
-	}
-	tree->dontbuild = tree->headnode->leaffaces->size () < 20;
-	BuildSurfaceTree_r (tree, tree->headnode);
-	if (tree->dontbuild)
-	{
-		*tree->result.middle = *tree->headnode->leaffaces;
-		tree->result.backsize = 0;
-		tree->result.frontsize = 0;
-	}
-	return tree;
-}
+    void reset(surface_t *surfaces)
+    {
+        faces.clear();
+        nodes.clear();
+        for (surface_t *p = surfaces; p; p = p->next)
+        {
+            if (p->onnode)
+                continue;
+            for (face_t *f = p->faces; f; f = f->next)
+            {
+                faces.emplace_back();
+                SplitFaceBounds &entry = faces.back();
+                entry.face = f;
+                VectorFill(entry.mins, BOGUS_RANGE);
+                VectorFill(entry.maxs, -BOGUS_RANGE);
+                for (int i = 0; i < f->numpoints; ++i)
+                {
+                    VectorCompareMinimum(entry.mins, f->pts[i], entry.mins);
+                    VectorCompareMaximum(entry.maxs, f->pts[i], entry.maxs);
+                }
+            }
+        }
+        if (faces.size() >= 20)
+            build(0, (int)faces.size());
+    }
 
-void TestSurfaceTree_r (surfacetree_t *tree, const surfacetreenode_t *node, const dplane_t *split)
-{
-	if (node->size == 0)
-	{
-		return;
-	}
-	vec_t low, high;
-	low = high = -split->dist;
-	for (int k = 0; k < 3; k++)
-	{
-		if (split->normal[k] >= 0)
-		{
-			high += split->normal[k] * node->maxs[k];
-			low += split->normal[k] * node->mins[k];
-		}
-		else
-		{
-			high += split->normal[k] * node->mins[k];
-			low += split->normal[k] * node->maxs[k];
-		}
-	}
-	if (low > tree->epsilon)
-	{
-		tree->result.frontsize += node->size;
-		tree->result.frontsize -= node->size_discardable;
-		return;
-	}
-	if (high < -tree->epsilon)
-	{
-		tree->result.backsize += node->size;
-		tree->result.backsize -= node->size_discardable;
-		return;
-	}
-	if (node->isleaf)
-	{
-		for (std::vector< face_t * >::iterator i = node->leaffaces->begin (); i != node->leaffaces->end (); ++i)
-		{
-			tree->result.middle->push_back (*i);
-		}
-	}
-	else
-	{
-		for (std::vector< face_t * >::iterator i = node->nodefaces->begin (); i != node->nodefaces->end (); ++i)
-		{
-			tree->result.middle->push_back (*i);
-		}
-		TestSurfaceTree_r (tree, node->children[0], split);
-		TestSurfaceTree_r (tree, node->children[1], split);
-	}
-}
+    template<bool mid_split>
+    Counts count(int plane) const
+    {
+        Counts result;
+        if (nodes.empty())
+            classify<mid_split>(0, (int)faces.size(), plane, result);
+        else
+            visit<mid_split>(0, plane, result);
+        return result;
+    }
 
-void TestSurfaceTree (surfacetree_t *tree, const dplane_t *split)
-{
-	if (tree->dontbuild)
-	{
-		return;
-	}
-	tree->result.middle->clear ();
-	tree->result.backsize = 0;
-	tree->result.frontsize = 0;
-	TestSurfaceTree_r (tree, tree->headnode, split);
-}
+private:
+    template<bool mid_split>
+    void classify(int first, int end, int plane, Counts &result) const
+    {
+        for (int i = first; i < end; ++i)
+        {
+            const face_t *f = faces[i].face;
+            const bool discard = f->facestyle == face_discardable;
+            if (f->planenum == plane || f->planenum == (plane ^ 1))
+            {
+                if (mid_split && !discard)
+                    ++result.coplanar;
+                continue;
+            }
+            if (mid_split && discard)
+                continue;
+            const int side = FaceSide(faces[i], &g_dplanes[plane], mid_split ? nullptr : &result.epsilon);
+            if (discard)
+                continue;
+            switch (side)
+            {
+            case SIDE_FRONT: ++result.front; break;
+            case SIDE_BACK:  ++result.back; break;
+            case SIDE_ON:    ++result.cross; break;
+            }
+        }
+    }
 
-void DeleteSurfaceTree_r (surfacetreenode_t *node)
-{
-	if (node->isleaf)
-	{
-		delete node->leaffaces;
-	}
-	else
-	{
-		DeleteSurfaceTree_r (node->children[0]);
-		free (node->children[0]);
-		DeleteSurfaceTree_r (node->children[1]);
-		free (node->children[1]);
-		delete node->nodefaces;
-	}
-}
+    template<bool mid_split>
+    void visit(int index, int plane, Counts &result) const
+    {
+        const Node &node = nodes[index];
+        const dplane_t &split = g_dplanes[plane];
+        const vec_t epsilon = ON_EPSILON;
+        vec_t low = -split.dist, high = low;
+        for (int k = 0; k < 3; ++k)
+        {
+            const vec_t n = split.normal[k];
+            high += n * (n >= 0 ? node.maxs[k] : node.mins[k]);
+            low += n * (n >= 0 ? node.mins[k] : node.maxs[k]);
+        }
+        if (low > epsilon)
+        {
+            result.front += node.count;
+            return;
+        }
+        if (high < -epsilon)
+        {
+            result.back += node.count;
+            return;
+        }
+        classify<mid_split>(node.first, node.end, plane, result);
+        if (node.front >= 0) visit<mid_split>(node.front, plane, result);
+        if (node.back >= 0) visit<mid_split>(node.back, plane, result);
+    }
+};
 
-void DeleteSurfaceTree (surfacetree_t *tree)
-{
-	DeleteSurfaceTree_r (tree->headnode);
-	free (tree->headnode);
-	delete tree->result.middle;
-	free (tree);
-}
+// Plane scoring finishes before the BSP builder descends to a child.
+// Retain capacity across siblings without sharing scratch data across workers.
+static thread_local SurfaceTree split_tree;
 
 // =====================================================================================
 //  ChooseMidPlaneFromList
@@ -402,11 +327,8 @@ static surface_t* ChooseMidPlaneFromList(surface_t* surfaces, const vec3_t mins,
     vec_t           value;
     vec_t           dist;
     dplane_t*       plane;
-	surfacetree_t*	surfacetree;
-	std::vector< face_t * >::iterator it;
-	face_t*			f;
 
-	surfacetree = BuildSurfaceTree (surfaces, ON_EPSILON);
+	split_tree.reset(surfaces);
 
     //
     // pick the plane that splits the least
@@ -444,39 +366,9 @@ static surface_t* ChooseMidPlaneFromList(surface_t* surfaces, const vec3_t mins,
 			continue;
 		if (maxs[l] - dist < g_maxnode_size/2.0 - ON_EPSILON || dist - mins[l] < g_maxnode_size/2.0 - ON_EPSILON)
 			continue;
-		double crosscount = 0;
-		double frontcount = 0;
-		double backcount = 0;
-		double coplanarcount = 0;
-
-		TestSurfaceTree (surfacetree, plane);
-		frontcount += surfacetree->result.frontsize;
-		backcount += surfacetree->result.backsize;
-		for (it = surfacetree->result.middle->begin (); it != surfacetree->result.middle->end (); ++it)
-		{
-			f = *it;
-			if (f->facestyle == face_discardable)
-			{
-				continue;
-			}
-			if (f->planenum == p->planenum || f->planenum == (p->planenum ^ 1))
-			{
-				coplanarcount++;
-				continue;
-			}
-			switch (FaceSide (f, plane))
-			{
-			case SIDE_FRONT:
-				frontcount++;
-				break;
-			case SIDE_BACK:
-				backcount++;
-				break;
-			case SIDE_ON:
-				crosscount++;
-				break;
-			}
-		}
+		const auto counts = split_tree.count<true>(p->planenum);
+		const double frontcount = counts.front, backcount = counts.back;
+		const double crosscount = counts.cross, coplanarcount = counts.coplanar;
 
 		double frontsize = frontcount + 0.5 * coplanarcount + 0.5 * crosscount;
 		double frontfrac = (maxs[l] - dist) / (maxs[l] - mins[l]);
@@ -498,7 +390,6 @@ static surface_t* ChooseMidPlaneFromList(surface_t* surfaces, const vec3_t mins,
         bestsurface = p;
     }
 
-	DeleteSurfaceTree (surfacetree);
     if (!bestsurface)
     {
 		return NULL;
@@ -522,14 +413,11 @@ static surface_t* ChoosePlaneFromList(surface_t* surfaces, const vec3_t mins, co
 	surface_t*      bestsurface;
 	vec_t           bestvalue;
 	vec_t           value;
-	dplane_t*       plane;
 	face_t*         f;
 	double			planecount;
 	double			totalsplit;
 	double			avesplit;
 	double			(*tmpvalue)[2];
-	surfacetree_t*	surfacetree;
-	std::vector< face_t * >::iterator it;
 
 	planecount = 0;
 	totalsplit = 0;
@@ -537,7 +425,7 @@ static surface_t* ChoosePlaneFromList(surface_t* surfaces, const vec3_t mins, co
 	if ((int)s_tmpvalue.size() < g_numplanes * 2)
 		s_tmpvalue.resize((size_t)g_numplanes * 2);
 	tmpvalue = (double (*)[2])s_tmpvalue.data();
-	surfacetree = BuildSurfaceTree (surfaces, ON_EPSILON);
+	split_tree.reset(surfaces);
 
 	//
 	// pick the plane that splits the least
@@ -557,14 +445,7 @@ static surface_t* ChoosePlaneFromList(surface_t* surfaces, const vec3_t mins, co
 		}
 		planecount++;
 
-		double crosscount = 0; // use double here because we need to perform "crosscount++"
-		double frontcount = 0;
-		double backcount = 0;
 		double coplanarcount = 0;
-		double epsilonsplit = 0;
-
-		plane = &g_dplanes[p->planenum];
-
 		for (f = p->faces; f; f = f->next)
 		{
 			if (f->facestyle == face_discardable)
@@ -573,39 +454,11 @@ static surface_t* ChoosePlaneFromList(surface_t* surfaces, const vec3_t mins, co
 			}
 			coplanarcount++;
 		}
-		TestSurfaceTree (surfacetree, plane);
-		{
-			frontcount += surfacetree->result.frontsize;
-			backcount += surfacetree->result.backsize;
-			for (it = surfacetree->result.middle->begin (); it != surfacetree->result.middle->end (); ++it)
-			{
-				f = *it;
-				if (f->planenum == p->planenum || f->planenum == (p->planenum ^ 1))
-				{
-					continue;
-				}
-				if (f->facestyle == face_discardable)
-				{
-					FaceSide (f, plane, &epsilonsplit);
-					continue;
-				}
-				switch (FaceSide(f, plane
-					, &epsilonsplit
-					))
-				{
-				case SIDE_FRONT:
-					frontcount++;
-					break;
-				case SIDE_BACK:
-					backcount++;
-					break;
-				case SIDE_ON:
-					totalsplit++;
-					crosscount++;
-					break;
-				}
-			}
-		}
+		const auto counts = split_tree.count<false>(p->planenum);
+		double crosscount = counts.cross;
+		const double frontcount = counts.front, backcount = counts.back;
+		const double epsilonsplit = counts.epsilon;
+		totalsplit += counts.cross;
 
 		value = crosscount - sqrt (coplanarcount); // Not optimized. --vluzacn
 		if (coplanarcount == 0)
@@ -643,7 +496,6 @@ static surface_t* ChoosePlaneFromList(surface_t* surfaces, const vec3_t mins, co
 
 	if (!bestsurface)
 		Error("ChoosePlaneFromList: no valid planes");
-	DeleteSurfaceTree (surfacetree);
 	return bestsurface;
 }
 
@@ -686,7 +538,21 @@ static surface_t* SelectPartition(surface_t* surfaces, const node_t* const node,
 	{
 		return NULL;
 	}
-	// now we MUST choose a surface of this detail level
+	// No split metric can change the winner when only one plane qualifies.
+	surface_t *only = nullptr;
+	for (surface_t *p = surfaces; p; p = p->next)
+	{
+		if (p->onnode || p->detaillevel != splitdetaillevel)
+			continue;
+		if (only)
+		{
+			only = nullptr;
+			break;
+		}
+		only = p;
+	}
+	if (only)
+		return only;
 
 	if (usemidsplit)
 	{
