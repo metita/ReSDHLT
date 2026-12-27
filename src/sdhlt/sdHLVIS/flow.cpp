@@ -6,6 +6,9 @@
 #include <condition_variable>
 #include <mutex>
 #include <set>
+#if (defined(__SSE2__) || defined(_M_X64)) && !defined(DOUBLEVEC_T)
+#include <emmintrin.h>
+#endif
 
 // =====================================================================================
 //  Flow scheduling
@@ -270,15 +273,15 @@ inline static void     FreeStackWinding(const winding_t* const w, pstack_t* cons
 // =====================================================================================
 inline winding_t*      ChopWinding(winding_t* const in, pstack_t* const stack, const plane_t* const split)
 {
-    vec_t           dists[128];
-    int             sides[128];
+    vec_t           dists[129];
+    int             sides[129];
     int             front, back;
     vec_t           dot;
     int             i;
     vec3_t          mid;
     winding_t*      neww;
 
-    if (in->numpoints > (sizeof(sides) / sizeof(*sides)))
+    if (in->numpoints >= (sizeof(sides) / sizeof(*sides)))
     {
         Error("Winding with too many sides!");
     }
@@ -288,6 +291,26 @@ inline winding_t*      ChopWinding(winding_t* const in, pstack_t* const stack, c
     // Counting with comparisons instead of counts[sides[i]]++ avoids a
     // mispredicted branch per point and a store/load chain on counts.
     front = back = 0;
+#if (defined(__SSE2__) || defined(_M_X64)) && !defined(DOUBLEVEC_T)
+    if (in->numpoints == 4)
+    {
+        // Four vertices are common. The final point has only three readable
+        // floats, even when it is the last one of a variable-sized winding.
+        __m128 x = _mm_loadu_ps(in->points[0]);
+        __m128 y = _mm_loadu_ps(in->points[1]);
+        __m128 z = _mm_loadu_ps(in->points[2]);
+        __m128 w = _mm_setr_ps(in->points[3][0], in->points[3][1], in->points[3][2], 0);
+        _MM_TRANSPOSE4_PS(x, y, z, w);
+        const __m128 xy = _mm_add_ps(_mm_mul_ps(x, _mm_set1_ps(split->normal[0])),
+                                     _mm_mul_ps(y, _mm_set1_ps(split->normal[1])));
+        const __m128 d = _mm_sub_ps(_mm_add_ps(xy, _mm_mul_ps(z, _mm_set1_ps(split->normal[2]))),
+                                    _mm_set1_ps(split->dist));
+        back = _mm_movemask_ps(_mm_cmplt_ps(d, _mm_set1_ps((float)-ON_EPSILON)));
+        front = _mm_movemask_ps(_mm_cmpgt_ps(d, _mm_set1_ps((float)ON_EPSILON)));
+        _mm_storeu_ps(dists, d);
+    }
+    else
+#endif
     for (i = 0; i < in->numpoints; i++)
     {
         dot = DotProduct(in->points[i], split->normal);
@@ -545,6 +568,7 @@ inline static winding_t* ClipToSeperators(
     const winding_t* const pass,
     winding_t* const a_target,
     const bool flipclip,
+    const double (*srcd)[3], const double (*pasd)[3], double slack,
     pstack_t* const stack)
 {
     int             i, j, k, l;
@@ -552,33 +576,10 @@ inline static winding_t* ClipToSeperators(
     vec3_t          v1, v2;
     float           d;
     int             counts[3];
-    bool            fliptest;
+    bool            fliptest = false;
     winding_t*      target = a_target;
 
     const unsigned int numpoints = source->numpoints;
-
-    // Double copies of both windings for SeparatorVerdict, which settles about 70% of
-    // the candidates without the sqrt-and-three-divides normalization. Only the
-    // candidates it accepts or cannot decide are normalized.
-    double          srcd[MAX_POINTS_ON_FIXED_WINDING][3];
-    double          pasd[MAX_POINTS_ON_FIXED_WINDING][3];
-    double          slack = 0;
-    const bool      filter = numpoints <= MAX_POINTS_ON_FIXED_WINDING && pass->numpoints <= MAX_POINTS_ON_FIXED_WINDING;
-    if (filter)
-    {
-        double      maxnorm = 0;
-        for (k = 0; k < (int)numpoints; k++)
-        {
-            VectorCopy(source->points[k], srcd[k]);
-            maxnorm = qmax(maxnorm, fabs(srcd[k][0]) + fabs(srcd[k][1]) + fabs(srcd[k][2]));
-        }
-        for (k = 0; k < pass->numpoints; k++)
-        {
-            VectorCopy(pass->points[k], pasd[k]);
-            maxnorm = qmax(maxnorm, fabs(pasd[k][0]) + fabs(pasd[k][1]) + fabs(pasd[k][2]));
-        }
-        slack = 34.0 * maxnorm / 16777216.0 + 1e-6;
-    }
 
     // check all combinations
     for (i=0, l=1; i < numpoints; i++, l++)
@@ -605,7 +606,7 @@ inline static winding_t* ClipToSeperators(
             {
                 continue;                                  // sqrt(length2) < ON_EPSILON
             }
-            const int verdict = filter
+            const int verdict = slack > 0
                 ? SeparatorVerdict(srcd, numpoints, i, l, pasd, pass->numpoints, j, plane.normal, length2, slack, &fliptest)
                 : 0;
             if (verdict < 0)
@@ -722,6 +723,39 @@ inline static winding_t* ClipToSeperators(
     }
 
     return target;
+}
+
+// Both directions project the same two windings. Only the target changes
+// during clipping. In plane collection mode it remains null in both passes.
+static winding_t* ClipBothWays(const winding_t* source, const winding_t* pass, winding_t* target, pstack_t* stack)
+{
+    // Double copies of both windings for SeparatorVerdict, which settles about 70% of
+    // the candidates without the sqrt-and-three-divides normalization. Only the
+    // candidates it accepts or cannot decide are normalized.
+    double          srcd[MAX_POINTS_ON_FIXED_WINDING][3];
+    double          pasd[MAX_POINTS_ON_FIXED_WINDING][3];
+    double          slack = 0;
+    const bool      filter = source->numpoints <= MAX_POINTS_ON_FIXED_WINDING && pass->numpoints <= MAX_POINTS_ON_FIXED_WINDING;
+    if (filter)
+    {
+        double      maxnorm = 0;
+        for (int k = 0; k < source->numpoints; k++)
+        {
+            VectorCopy(source->points[k], srcd[k]);
+            maxnorm = qmax(maxnorm, fabs(srcd[k][0]) + fabs(srcd[k][1]) + fabs(srcd[k][2]));
+        }
+        for (int k = 0; k < pass->numpoints; k++)
+        {
+            VectorCopy(pass->points[k], pasd[k]);
+            maxnorm = qmax(maxnorm, fabs(pasd[k][0]) + fabs(pasd[k][1]) + fabs(pasd[k][2]));
+        }
+        slack = 34.0 * maxnorm / 16777216.0 + 1e-6;
+    }
+
+    winding_t* clipped = ClipToSeperators(source, pass, target, false, srcd, pasd, slack, stack);
+    if (target && !clipped)
+        return NULL;
+    return ClipToSeperators(pass, source, clipped, true, pasd, srcd, slack, stack);
 }
 
 // =====================================================================================
@@ -900,8 +934,7 @@ static void     RecursiveLeafFlow(const int leafnum, threaddata_t* const thread,
             stack.clipPlaneCount = 0;
             stack.clipPlane = (plane_t*)alloca(sizeof(plane_t) * prevstack->source->numpoints * prevstack->pass->numpoints);
 
-            ClipToSeperators(prevstack->source, prevstack->pass, NULL, false, &stack);
-            ClipToSeperators(prevstack->pass, prevstack->source, NULL, true, &stack);
+            ClipBothWays(prevstack->source, prevstack->pass, NULL, &stack);
         }
 
         if (stack.clipPlaneCount > 0)
@@ -917,13 +950,7 @@ static void     RecursiveLeafFlow(const int leafnum, threaddata_t* const thread,
         }
 #else
 
-        stack.pass = ClipToSeperators(stack.source, prevstack->pass, stack.pass, false, &stack);
-        if (!stack.pass)
-        {
-            continue;
-        }
-
-        stack.pass = ClipToSeperators(prevstack->pass, stack.source, stack.pass, true, &stack);
+        stack.pass = ClipBothWays(stack.source, prevstack->pass, stack.pass, &stack);
         if (!stack.pass)
         {
             continue;
@@ -932,13 +959,7 @@ static void     RecursiveLeafFlow(const int leafnum, threaddata_t* const thread,
 
         if (g_fullvis)
         {
-            stack.source = ClipToSeperators(stack.pass, prevstack->pass, stack.source, false, &stack);
-            if (!stack.source)
-            {
-                continue;
-            }
-
-            stack.source = ClipToSeperators(prevstack->pass, stack.pass, stack.source, true, &stack);
+            stack.source = ClipBothWays(stack.pass, prevstack->pass, stack.source, &stack);
             if (!stack.source)
             {
                 continue;
