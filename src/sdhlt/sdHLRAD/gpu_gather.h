@@ -32,10 +32,34 @@ extern int      g_gpu_duty;                                // target active time
 // 0 = the GPU path is not running, 1 = collect pass, 2 = consume pass.
 extern int      g_gpu_phase;
 
-// Runs the whole BuildFacelights phase on the GPU path. Returns false without
-// having touched anything if the map or the machine is outside what the kernel
-// covers, in which case RAD runs its ordinary CPU pass.
+// False selects the tiled CPU gather. In automatic mode Vulkan can still
+// compute AO concurrently, using the CPU pass's exact sample positions.
 extern bool     GpuBuildFacelights();
+#ifdef SDHLT_GPU
+// A small patch matrix rarely pays for staging all its ray endpoints.
+// Keep a gather-only request out of the visibility and transfer phases.
+inline bool GpuTracePatchVisibility(unsigned patches)
+{
+    return g_gpu && g_gpu_transfers &&
+        (!g_gpu_auto || patches >= (g_gpu_duty <= 50 ? 16384u : 4096u));
+}
+
+inline size_t GpuVisibilityBatch()
+{
+    return g_gpu_duty < 100 ? 32768 : 131072;
+}
+
+struct HybridAOJob;
+extern int      GpuHybridAOMode();
+extern HybridAOJob *GpuHybridAOBeginFace(int capacity);
+extern void     GpuHybridAOAppend(HybridAOJob *job, int cell, const vec3_t pos, const vec3_t normal);
+extern bool     GpuHybridAOModels();
+extern bool     GpuHybridAOModelsOnly();
+extern void     GpuHybridAOSubmit(HybridAOJob *job, size_t host_samples);
+extern void     GpuHybridAOCollect(HybridAOJob *job, vec_t *alphas);
+extern void     GpuHybridAOStart();
+extern bool     GpuHybridAOEnd();
+#endif
 extern void     GpuGatherBeginFace(int facenum);
 extern void     GpuGatherResetFace(int facenum);
 extern void     GpuGatherIntercept(const vec3_t pos, const byte* const pvs, const vec3_t normal,

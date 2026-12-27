@@ -14,6 +14,8 @@ int             g_gpu_phase = 0;
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <deque>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -21,6 +23,7 @@ int             g_gpu_phase = 0;
 #include <memory>
 #include <mutex>
 #include <string>
+#include <system_error>
 #include <thread>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -53,6 +56,7 @@ namespace
         size_t rowbytes;
         bool ao_models = false;
         size_t ao_gpu_bsp = 0, ao_gpu_models = 0, ao_cpu = 0;
+        rad::gpu::AOBatchSchedule bsp_batches{false}, model_batches{true};
 
         // consume
         std::vector< rad::gpu::work_item_gpu > items;       // flat, face major
@@ -156,7 +160,7 @@ namespace
         return stats;
     }
 
-    bool MarshalScene (rad::gpu::gather_scene &scene)
+    bool MarshalTnodes (rad::gpu::gather_scene &scene)
     {
         int tnodecount = ExportTnodes (NULL, 0);
         if (tnodecount <= 0)
@@ -173,6 +177,29 @@ namespace
         {
             return false;
         }
+
+        return true;
+    }
+
+    void AppendOccluders (rad::gpu::gather_scene &scene)
+    {
+        // Append flat studio + opaque brush entity BVH + triangles to face_gap so
+        // gather.comp can raytrace opaque shadows directly on the GPU without any
+        // extra Vulkan descriptor bindings.
+        scene.studio_box_ofs = 0;
+        {
+            const uint32_t ofs = (uint32_t)scene.face_gap.size ();
+            if (ExportStudioBVH (scene.face_gap))
+            {
+                scene.studio_box_ofs = ofs;
+            }
+        }
+    }
+
+    bool MarshalScene (rad::gpu::gather_scene &scene)
+    {
+        if (!MarshalTnodes (scene))
+            return false;
 
         // The kernel walks the lights in the CPU's order: leaf index ascending,
         // then the leaf's list in order. Flatten in exactly that order and the
@@ -313,17 +340,7 @@ namespace
                 g_data->compact_to_style.push_back (st);
             }
         }
-        // Append flat studio + opaque brush entity BVH + triangles to face_gap so
-        // gather.comp can raytrace opaque shadows directly on the GPU without any
-        // extra Vulkan descriptor bindings.
-        scene.studio_box_ofs = 0;
-        {
-            const uint32_t ofs = (uint32_t)scene.face_gap.size ();
-            if (ExportStudioBVH (scene.face_gap))
-            {
-                scene.studio_box_ofs = ofs;
-            }
-        }
+        AppendOccluders (scene);
         // Trailer read by gather.comp, after all packed triangle indices.
         scene.face_gap.push_back (g_adaptive_shadows ? 1.0f : 0.0f);
         return true;
@@ -1019,7 +1036,7 @@ namespace
         c.ao_alphas[k] = (float)RadGpuComputeAO_CPU (pos, normal);
     }
 
-    void ComputeChunkAO (gpu_chunk &c, bool &ao_gpu_active, bool on_device_thread)
+    void ComputeChunkAO (gpu_chunk &c, bool &ao_gpu_active, bool on_device_thread, bool report_copies = true)
     {
         if (!g_ao_enable || !g_ao_all || c.items.empty ())
         {
@@ -1081,14 +1098,13 @@ namespace
                 return;
             }
             const size_t directions = (size_t)g_numskynormals[g_ao_level];
-            const size_t budget = g_gpu_duty < 100 ? (models ? 32768u : 262144u)
-                                                   : (models ? 524288u : 4194304u);
-            const size_t limit = qmax ((size_t)1, qmin (AO_BATCH_SAMPLES, budget / directions));
+            auto &schedule = models ? g_data->model_batches : g_data->bsp_batches;
+            const bool paced = g_gpu_duty < 100;
             std::vector< rad::gpu::ao_sample > batch;
             std::vector< float > alphas;
-            batch.reserve (limit);
-            for (size_t base = 0; base < indices.size (); base += limit)
+            for (size_t base = 0; base < indices.size (); )
             {
+                const size_t limit = schedule.limit (directions, AO_BATCH_SAMPLES, paced);
                 const size_t n = qmin (indices.size () - base, limit);
                 batch.resize (n);
                 for (size_t i = 0; i < n; i++)
@@ -1101,9 +1117,12 @@ namespace
                     batch[i].normal[1] = it.normal[1];
                     batch[i].normal[2] = it.normal[2];
                 }
+                const double before = paced ? rad::gpu::get_duty_metrics ().active_seconds : 0;
                 if (rad::gpu::ao_run (batch.data (), n, models, (float)g_ao_scale, (float)g_ao_gain,
                                       (float)g_ao_opacity, (float)g_ao_minweight, alphas))
                 {
+                    if (paced)
+                        schedule.completed (n, limit, rad::gpu::get_duty_metrics ().active_seconds - before);
                     for (size_t i = 0; i < n; i++)
                     {
                         if (alphas[i] < 0.0f)
@@ -1131,6 +1150,7 @@ namespace
                     }
                     break;
                 }
+                base += n;
             }
         };
         dispatch_ao (gpu_indices, false);
@@ -1152,7 +1172,7 @@ namespace
         }
         for (const auto &copy : duplicates)
             c.ao_alphas[copy.first] = c.ao_alphas[copy.second];
-        if (!duplicates.empty ())
+        if (report_copies && !duplicates.empty ())
             Log ("  AO: reused %zu identical position/normal pairs\n", duplicates.size ());
     }
 }
@@ -1195,7 +1215,8 @@ namespace
         {
             if (!g_incremental || !g_ao_enable || !g_ao_all) return;
             scene = RadSceneFingerprint ();
-            add (scene, UINT64_C(0x414f524144000001)); // AO schema
+            add (scene, UINT64_C(0x414f524144000002)); // AO schema
+            add (scene, rad::gpu::ao_parallel_rays (g_numskynormals[g_ao_level]));
             add (scene, g_ao_level);
             add (scene, g_ao_scale);
             add (scene, g_ao_gain);
@@ -1295,6 +1316,207 @@ namespace
     };
 }
 
+// One job per active CPU face, joined before its lightmap is filtered.
+// The job owns copies of the rays, so the Vulkan thread never observes
+// another worker's mutable face data or thread-local preparation buffer.
+struct HybridAOJob
+{
+    gpu_chunk chunk{};
+    std::vector<int> cells;
+    bool complete = false;
+};
+
+namespace
+{
+    bool BeginAO (const rad::gpu::gather_scene &scene, bool *cacheable = nullptr)
+    {
+        std::vector< float > ao_normals;
+        const int aonum = g_numskynormals[g_ao_level];
+        ao_normals.reserve ((size_t)aonum * 4);
+        for (int k = 0; k < aonum; k++)
+        {
+            ao_normals.push_back ((float)g_skynormals[g_ao_level][k][0]);
+            ao_normals.push_back ((float)g_skynormals[g_ao_level][k][1]);
+            ao_normals.push_back ((float)g_skynormals[g_ao_level][k][2]);
+            ao_normals.push_back ((float)g_skynormalsizes[g_ao_level][k]);
+        }
+        const char *models = std::getenv ("SDHLT_GPU_AO_MODELS");
+        g_data->ao_models = scene.studio_box_ofs != 0 && !(models && *models == '0');
+        bool ao_gpu_active = rad::gpu::ao_begin (scene, g_data->ao_models, ao_normals, (uint32_t)AO_BATCH_SAMPLES);
+        if (!ao_gpu_active && g_data->ao_models)
+        {
+            // A full geometry upload can fail on low-VRAM cards. Retry BSP only.
+            if (cacheable) *cacheable = false;
+            g_data->ao_models = false;
+            ao_gpu_active = rad::gpu::ao_begin (scene, false, ao_normals, (uint32_t)AO_BATCH_SAMPLES);
+        }
+        if (!ao_gpu_active)
+            Warning ("GPU AO setup failed (%s); using CPU AO", rad::gpu::last_error ().c_str ());
+        else if (g_profile)
+            Log ("  Vulkan AO: %d directions, %s\n", aonum,
+                 rad::gpu::ao_parallel_rays (aonum) ? "one group per sample" : "one lane per sample");
+        return ao_gpu_active;
+    }
+
+    struct HybridQueue
+    {
+        std::mutex mutex;
+        std::condition_variable ready, completed;
+        std::deque<HybridAOJob *> pending;
+        size_t host_samples = 0;
+        bool models_only = false;
+        bool stopping = false, active = true, cacheable = true, enabled = true;
+        std::thread worker;
+
+        void run ()
+        {
+            std::vector<HybridAOJob *> group;
+            gpu_chunk combined{};
+            std::unique_lock<std::mutex> lock (mutex);
+            for (;;)
+            {
+                ready.wait (lock, [&] { return stopping || !pending.empty (); });
+                if (pending.empty ()) break;
+                // Combine ready faces without waiting to fill a batch. The
+                // owners work on direct light while their AO is in flight.
+                group.clear ();
+                size_t count = 0;
+                do
+                {
+                    group.push_back (pending.front ());
+                    count += pending.front ()->chunk.items.size ();
+                    pending.pop_front ();
+                } while (!pending.empty () && count + pending.front ()->chunk.items.size () <= AO_BATCH_SAMPLES);
+                lock.unlock ();
+                if (group.size () == 1)
+                    ComputeChunkAO (group.front ()->chunk, active, true, false);
+                else if (count)
+                {
+                    combined.items.clear ();
+                    combined.items.reserve (count);
+                    for (auto *job : group)
+                    {
+                        const auto &items = job->chunk.items;
+                        combined.items.insert (combined.items.end (), items.begin (), items.end ());
+                    }
+                    ComputeChunkAO (combined, active, true, false);
+                    auto it = combined.ao_alphas.begin ();
+                    for (auto *job : group)
+                    {
+                        const auto end = it + job->chunk.items.size ();
+                        job->chunk.ao_alphas.assign (it, end);
+                        it = end;
+                    }
+                }
+                lock.lock ();
+                for (auto *job : group)
+                    job->complete = true;
+                completed.notify_all ();
+            }
+        }
+    };
+    HybridQueue *hybrid = nullptr;
+}
+
+int GpuHybridAOMode ()
+{
+    if (!hybrid || !hybrid->enabled) return 0;
+    return (g_data->ao_models ? 2 : 1) + (hybrid->models_only ? 8 : 0) +
+        (rad::gpu::ao_parallel_rays (g_numskynormals[g_ao_level]) ? 4 : 0);
+}
+
+void GpuHybridAOStart ()
+{
+    if (!hybrid) return;
+    rad::gpu::gather_scene scene;
+    // Zero denotes no geometry in the AO push constants. A single padding
+    // word suffices instead of marshalling every direct light and PCF plane.
+    scene.face_gap.push_back (0);
+    if (g_data->ao_models)
+        AppendOccluders (scene);
+    hybrid->enabled = MarshalTnodes (scene) && BeginAO (scene, &hybrid->cacheable);
+    if (!hybrid->enabled)
+        return;
+    try
+    {
+        hybrid->worker = std::thread ([] { hybrid->run (); });
+    }
+    catch (const std::system_error &e)
+    {
+        Warning ("GPU AO worker unavailable (%s); using CPU AO", e.what ());
+        hybrid->enabled = false;
+    }
+}
+
+HybridAOJob *GpuHybridAOBeginFace (int capacity)
+{
+    auto *job = new HybridAOJob;
+    job->chunk.items.reserve (capacity);
+    job->cells.reserve (capacity);
+    return job;
+}
+
+void GpuHybridAOAppend (HybridAOJob *job, int cell, const vec3_t pos, const vec3_t normal)
+{
+    rad::gpu::work_item_gpu item{};
+    VectorCopy (pos, item.pos);
+    VectorCopy (normal, item.normal);
+    job->chunk.items.push_back (item);
+    job->cells.push_back (cell);
+}
+
+bool GpuHybridAOModels ()
+{
+    return g_data->ao_models;
+}
+
+bool GpuHybridAOModelsOnly ()
+{
+    return hybrid->models_only;
+}
+
+void GpuHybridAOSubmit (HybridAOJob *job, size_t host_samples)
+{
+    std::lock_guard<std::mutex> lock (hybrid->mutex);
+    hybrid->host_samples += host_samples;
+    if (!job) return;
+    hybrid->pending.push_back (job);
+    hybrid->ready.notify_one ();
+}
+
+void GpuHybridAOCollect (HybridAOJob *job, vec_t *alphas)
+{
+    std::unique_lock<std::mutex> lock (hybrid->mutex);
+    hybrid->completed.wait (lock, [&] { return job->complete; });
+    lock.unlock ();
+    for (size_t i = 0; i < job->cells.size (); ++i)
+        alphas[job->cells[i]] = job->chunk.ao_alphas[i];
+    delete job;
+}
+
+bool GpuHybridAOEnd ()
+{
+    if (!hybrid) return true;
+    if (hybrid->worker.joinable ())
+    {
+        {
+            std::lock_guard<std::mutex> lock (hybrid->mutex);
+            hybrid->stopping = true;
+            hybrid->ready.notify_one ();
+        }
+        hybrid->worker.join ();
+    }
+    const bool cacheable = hybrid->enabled && hybrid->active && hybrid->cacheable;
+    g_data->ao_cpu += hybrid->host_samples;
+    delete hybrid;
+    hybrid = nullptr;
+    Log ("  AO samples: GPU BSP %zu, GPU models %zu, CPU %zu\n",
+         g_data->ao_gpu_bsp, g_data->ao_gpu_models, g_data->ao_cpu);
+    rad::gpu::ao_end ();
+    GpuGatherFinish ();
+    return cacheable;
+}
+
 bool GpuBuildFacelights ()
 {
     if (g_numfaces <= 0)
@@ -1302,6 +1524,7 @@ bool GpuBuildFacelights ()
         return false;
     }
     const direct_light_stats light_stats = CountDirectLights ();
+    bool hybrid_ao = false;
     if (g_gpu_auto)
     {
         const direct_light_stats &stats = light_stats;
@@ -1312,9 +1535,35 @@ bool GpuBuildFacelights ()
         extern int num_models;
         const bool heavy_ao = g_ao_enable && g_ao_all && g_numfaces >= 512 &&
             (g_ao_level >= 4 || (num_models > 0 && g_ao_level >= 3));
+        const char *policy = std::getenv ("SDHLT_GPU_HYBRID");
+        const bool force_hybrid = policy && !std::strcmp (policy, "1");
+        // A long per-sample loop duplicates thousands of shadow rays the
+        // CPU can prove together for an entire tile. Under a duty target
+        // even one such item can monopolize the queue. Offload AO instead.
+        const bool dense = stats.surface >= 1024 ||
+            (g_gpu_duty < 100 && stats.total >= 1024 && (g_pcf > 1 || num_models)) ||
+            (g_gpu_duty <= 50 && stats.surface >= 128);
+        // A BSP-only hemisphere is cheap in the tiled path, and small maps
+        // cannot hide driver setup or the rests between AO submissions.
+        // In a small room even a few props cannot amortize the Vulkan
+        // setup and per-face fences. Large lit ceilings can hide that work.
+        const bool enough_work = g_gpu_duty > 50 || stats.surface >= 512 ||
+            g_numfaces >= 512 || num_models >= 64;
+        const bool offload_ao = (num_models > 0 && enough_work) ||
+            (g_ao_level >= 4 && (g_gpu_duty > 50 || stats.surface >= 512));
+        const bool small_direct = stats.sky_rays * taps < GPU_AUTO_SKY_RAYS &&
+            stats.total * taps < GPU_AUTO_GATHER_LIGHTS;
+        hybrid_ao = g_ao_enable && g_ao_all && !g_lightcache && !g_extraadapt &&
+            !(policy && !std::strcmp (policy, "0")) &&
+            (force_hybrid || (offload_ao && (dense || (heavy_ao && small_direct))));
         if (heavy_ao)
             Log ("GPU auto: AO level %d on %d faces with %d shadow models\n", g_ao_level, g_numfaces, num_models);
-        if (!heavy_ao && stats.sky_rays * taps < GPU_AUTO_SKY_RAYS && stats.total * taps < GPU_AUTO_GATHER_LIGHTS)
+        if (!hybrid_ao && dense && !g_lightcache && !(policy && !std::strcmp (policy, "0")))
+        {
+            Log ("GPU auto: tiled CPU direct lighting for %zu active lights, transfer policy unchanged\n", stats.total);
+            return false;
+        }
+        if (!hybrid_ao && (!heavy_ao || !offload_ao) && small_direct)
         {
             Log ("BuildFacelights: GPU auto chose CPU (%d active lights, %d sky rays; GPU crossover starts near %d lights or %d sky rays)\n",
                  (int)stats.total, (int)stats.sky_rays, (int)(GPU_AUTO_GATHER_LIGHTS / taps), (int)(GPU_AUTO_SKY_RAYS / taps));
@@ -1330,6 +1579,19 @@ bool GpuBuildFacelights ()
     }
 
     g_data = new gpu_gather_data ();
+    if (hybrid_ao)
+    {
+        // AO only needs the trace tree and occluders. Defer the upload and
+        // worker until the face cache has found an actual miss.
+        hybrid = new HybridQueue;
+        const char *models = std::getenv ("SDHLT_GPU_AO_MODELS");
+        g_data->ao_models = !(models && *models == '0');
+        extern int num_models;
+        hybrid->models_only = num_models > 0 && g_data->ao_models && g_gpu_duty <= 50;
+        Log ("GPU auto: tiled CPU direct lighting + Vulkan AO (%s, %zu active lights)\n",
+             rad::gpu::device_name ().c_str (), light_stats.total);
+        return false;
+    }
     g_data->rowbytes = (size_t)((g_dmodels[0].visleafs + 7) / 8);
     g_data->face_items.resize (g_numfaces);
     g_data->face_miptex.resize (g_numfaces);
@@ -1351,38 +1613,25 @@ bool GpuBuildFacelights ()
     std::sort (g_data->ordered_styles.begin (), g_data->ordered_styles.end ());
 
     const std::string gather_device = rad::gpu::device_name ();
+    // One lane per light keeps the device occupied even when a heavy
+    // scene has to use very small batches. The legacy kernel remains the
+    // authority for sky loops, mixed styles and adaptive PCF budgets.
+    const char *parallel = std::getenv ("SDHLT_GPU_PARALLEL_LIGHTS");
+    const char *fp64 = std::getenv ("SDHLT_GPU_FP64_NORMALIZE");
+    const bool dense_lighting = light_stats.total >= 2048 || (parallel && !std::strcmp (parallel, "1"));
+    scene.parallel_lights = dense_lighting && !g_adaptive_shadows &&
+        !(parallel && !std::strcmp (parallel, "0")) && !(fp64 && *fp64 && *fp64 != '0') &&
+        std::all_of (scene.lights.begin (), scene.lights.end (), [](const rad::gpu::light_gpu &light) {
+            return light.compact_style == 0 && light.type != emit_skylight;
+        });
+    bool ao_gpu_active = g_ao_enable && g_ao_all && BeginAO (scene);
     Log ("BuildFacelights (GPU: %s, %d lights in %d lit leaves):\n",
          gather_device.c_str (), (int)scene.lights.size (), (int)scene.lightleafs.size ());
+    if (scene.parallel_lights)
+        Log ("  Vulkan parallel lights: one workgroup per sample, ordered accumulation\n");
     if (g_pcf > 1)
         Log ("  Vulkan PCF (%d x %d taps)\n", g_pcf, g_pcf);
     g_gpu_phase = 1;
-
-    bool ao_gpu_active = false;
-    if (g_ao_enable && g_ao_all)
-    {
-        std::vector< float > ao_normals;
-        const int aonum = g_numskynormals[g_ao_level];
-        ao_normals.reserve ((size_t)aonum * 4);
-        for (int k = 0; k < aonum; k++)
-        {
-            ao_normals.push_back ((float)g_skynormals[g_ao_level][k][0]);
-            ao_normals.push_back ((float)g_skynormals[g_ao_level][k][1]);
-            ao_normals.push_back ((float)g_skynormals[g_ao_level][k][2]);
-            ao_normals.push_back ((float)g_skynormalsizes[g_ao_level][k]);
-        }
-        const char *models = std::getenv ("SDHLT_GPU_AO_MODELS");
-        g_data->ao_models = scene.studio_box_ofs != 0 && !(models && *models == '0');
-        ao_gpu_active = rad::gpu::ao_begin (scene, g_data->ao_models, ao_normals, (uint32_t)AO_BATCH_SAMPLES);
-        if (!ao_gpu_active && g_data->ao_models)
-        {
-            // A full geometry upload can fail on low-VRAM cards. Retry BSP only.
-            g_data->ao_models = false;
-            ao_gpu_active = rad::gpu::ao_begin (scene, false, ao_normals, (uint32_t)AO_BATCH_SAMPLES);
-        }
-        if (!ao_gpu_active)
-            Warning ("GPU AO setup failed (%s); using CPU AO", rad::gpu::last_error ().c_str ());
-    }
-
     DirectCache direct_cache;
     direct_cache.begin (scene, ao_gpu_active);
     if (!g_data->cached.empty () && std::find (g_data->cached.begin (), g_data->cached.end (), 0) == g_data->cached.end ())
@@ -1409,7 +1658,7 @@ bool GpuBuildFacelights ()
     // for diffuse sky dome rays and packed studio/opaque BVH tracing so heavy
     // sky+PCF+studio workloads start at TDR-safe batch sizes (e.g. on AMD Polaris).
     size_t diffuse_sky_rays = 0;
-    if (g_indirect_sun > 0.0)
+    if (g_indirect_sun > 0.0 && !scene.sky_step_match)
     {
         for (const auto &lg : scene.lights)
         {
@@ -1435,7 +1684,10 @@ bool GpuBuildFacelights ()
         const size_t studio_factor = 2u + std::min<size_t> (bvh_models / 8u, 4u);
         light_work = (light_work <= SIZE_MAX / studio_factor) ? (light_work * studio_factor) : SIZE_MAX;
     }
-    rad::gpu::DirectGatherSchedule schedule (GATHER_CHUNK_ITEMS, light_work, g_pcf, gather_device, g_gpu_duty < 100);
+    // The parallel kernel uses count groups instead of ceil(count / 64).
+    // Keep its working set small and below the Vulkan dispatch dimension.
+    const size_t batch_capacity = scene.parallel_lights ? 4096 : GATHER_CHUNK_ITEMS;
+    rad::gpu::DirectGatherSchedule schedule (batch_capacity, light_work, g_pcf, gather_device, g_gpu_duty < 100);
     if (g_profile)
     {
         Log ("  Vulkan direct schedule: first %zu, cap %zu, target %.3fs wall "
@@ -1536,7 +1788,7 @@ bool GpuBuildFacelights ()
         {
             memcpy (&pvs_words[r * stride_words], &c.pvs_rows[r][0], g_data->rowbytes);
         }
-        const size_t cap = qmin (c.items.size (), GATHER_CHUNK_ITEMS);
+        const size_t cap = qmin (c.items.size (), batch_capacity);
         const bool trace_begin = g_profile && dispatch_stats.dispatches == 0;
         if (trace_begin)
             Log ("  Vulkan direct stage: first gather_begin start (%zu work items, %zu buffer cap)\n",

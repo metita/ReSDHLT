@@ -63,7 +63,6 @@ static std::atomic<uint64_t> s_sparse_visible_pairs(0);
 
 #ifdef SDHLT_GPU
 static bool s_sparse_vis_gpu = false;
-static const size_t SPARSE_GPU_BATCH = 131072;
 
 struct sparse_visray_t
 {
@@ -388,7 +387,7 @@ static void     TestPatchToFace(const unsigned patchnum, const int facenum, cons
 						VectorCopy (origin1, vr.origin1);
 						VectorCopy (origin2, vr.origin2);
 						pending->push_back (vr);
-						if (pending->size () >= SPARSE_GPU_BATCH)
+						if (pending->size () >= GpuVisibilityBatch ())
 						{
 							FlushSparseVisRays (*pending, *segs, *results, *leaf_visible);
 						}
@@ -468,7 +467,7 @@ static void     BuildVisLeafs(int threadnum)
 	std::vector<std::vector<unsigned> > leaf_visible;
 	if (s_sparse_vis_gpu)
 	{
-		pending.reserve(SPARSE_GPU_BATCH);
+		pending.reserve(GpuVisibilityBatch());
     }
 
     // Each source patch belongs to exactly one BSP leaf, hence to one
@@ -597,7 +596,7 @@ static void     BuildVisLeafs(int threadnum)
 #endif
 		}
 #ifdef SDHLT_GPU
-        if (s_sparse_vis_gpu && (pending.size() >= SPARSE_GPU_BATCH / 2 || batch_patches.size() >= 128))
+        if (s_sparse_vis_gpu && (pending.size() >= GpuVisibilityBatch() / 2 || batch_patches.size() >= 128))
             finish_batch();
 #endif
     }
@@ -661,16 +660,17 @@ static void     BuildVisMatrix()
     BuildFacePatchBoxes();
 #ifdef SDHLT_GPU
     s_sparse_vis_gpu = false;
-    if (g_gpu && rad::gpu::available())
+    if (GpuTracePatchVisibility(g_num_patches) && rad::gpu::available())
     {
         const int tnodecount = ExportTnodes(NULL, 0);
         if (tnodecount > 0)
         {
             std::vector<rad::gpu::tnode_gpu> tnodes((size_t)tnodecount);
             if (ExportTnodes((gputnode_t*)tnodes.data(), tnodecount) == tnodecount
-                && rad::gpu::trace_begin(tnodes, (uint32_t)SPARSE_GPU_BATCH))
+                && rad::gpu::trace_begin(tnodes, (uint32_t)GpuVisibilityBatch()))
             {
                 s_sparse_vis_gpu = true;
+                if (g_profile) Log("[PROF] Vulkan patch visibility, sparse matrix\n");
             }
         }
     }

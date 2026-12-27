@@ -138,6 +138,37 @@ vec3 faceAxis(int offset)
     return vec3(faceGap[offset], faceGap[offset + 1], faceGap[offset + 2]);
 }
 
+#ifdef PARALLEL_LIGHTS
+// All lanes have the same rotated grid. Have one lane per tap compute
+// its exact coordinates, bounds and center visibility once. Report a
+// stack overflow only if a light actually consults that tap.
+shared vec4 sampleTaps[64];
+void prepareTap(WorkItem item, uint index)
+{
+    int base = item.face * faceStride;
+    vec3 pos = vec3(item.px, item.py, item.pz);
+    float spacing = 16.0 / float(pcf);
+    float start = -8.0 + spacing * 0.5;
+    precise float u = (start + float(int(index) / pcf) * spacing) * 0.70710678118;
+    precise float v = (start + float(int(index) % pcf) * spacing) * 0.70710678118;
+    precise vec3 tap = pos + (u - v) * faceAxis(base) + (u + v) * faceAxis(base + 3);
+    precise float s = dot(tap, faceAxis(base + 6)) + faceGap[base + 12];
+    precise float t = dot(tap, faceAxis(base + 9)) + faceGap[base + 13];
+    float status = 0.0;
+    if (s >= faceGap[base + 14] && s <= faceGap[base + 15] &&
+        t >= faceGap[base + 16] && t <= faceGap[base + 17])
+    {
+        int flags = 0;
+        float a, b, c;
+        if (traceLine(pos.x,pos.y,pos.z,tap.x,tap.y,tap.z,a,b,c,flags) == CONTENTS_EMPTY)
+            status = 1.0;
+        if ((flags & TRACE_FLAG_STACK_OVERFLOW) != 0)
+            status = -1.0;
+    }
+    sampleTaps[index] = vec4(tap, status);
+}
+#endif
+
 // Like the CPU, only the central ray tests models and opaque entities.
 // For sky the caller has already tested the center against the BSP too.
 float pcfVisibility(WorkItem item, vec3 target, bool sky, inout uvec2 checked,
@@ -169,6 +200,12 @@ float pcfVisibility(WorkItem item, vec3 target, bool sky, inout uvec2 checked,
                 continue;
         }
         int tapIndex = i * pcf + j;
+#ifdef PARALLEL_LIGHTS
+        vec4 cached = sampleTaps[tapIndex];
+        if (cached.w < 0.0) flags |= TRACE_FLAG_STACK_OVERFLOW;
+        if (cached.w <= 0.0) continue;
+        vec3 tap = cached.xyz;
+#else
         int word = tapIndex >> 5;
         uint bit = 1u << (tapIndex & 31);
         if ((checked[word] & bit) != 0u && (valid[word] & bit) == 0u)
@@ -188,6 +225,7 @@ float pcfVisibility(WorkItem item, vec3 target, bool sky, inout uvec2 checked,
                 continue;
             valid[word] |= bit;
         }
+#endif
         tested++;
         precise vec3 endPt = sky ? tap - BOGUS_RANGE * target : target;
         if (traceLine(tap.x,tap.y,tap.z,endPt.x,endPt.y,endPt.z,a,b,c,flags)
@@ -241,9 +279,21 @@ float normalizeExact(inout float dx, inout float dy, inout float dz)
 }
 #endif
 
+#ifdef PARALLEL_LIGHTS
+// Dense single-style scenes without sky or a sequential PCF error budget.
+// Each group owns one sample. Lanes trace independent lights, then lane zero
+// adds the results in the original leaf/list order (not a tree reduction).
+shared vec4 blockLight[64];
+shared uvec3 blockFlags[64];
+#endif
+
 void main()
 {
+#ifdef PARALLEL_LIGHTS
+    uint idx = gl_WorkGroupID.x;
+#else
     uint idx = gl_GlobalInvocationID.x;
+#endif
     if (idx >= numItems)
         return;
 
@@ -282,6 +332,41 @@ void main()
 
     uint visOfs = visLeafRange[uint(item.pvsRow) * 2u];
     uint visCnt = visLeafRange[uint(item.pvsRow) * 2u + 1u];
+#ifdef PARALLEL_LIGHTS
+    // Immediately before this row's leaf IDs are their exclusive ends in
+    // light order. The regular deep-retry kernel can still read the IDs.
+    uint lane = gl_LocalInvocationID.x;
+    uint width = gl_WorkGroupSize.x;
+    if (pcf > 1)
+    {
+        for (uint tap = lane; tap < uint(pcf * pcf); tap += width)
+            prepareTap(item, tap);
+        barrier();
+    }
+    uint prefix = visOfs - visCnt;
+    uint total = visCnt == 0u ? 0u : visLeafList[visOfs - 1u];
+    uint v = 0u;
+    for (uint base = 0u; base < total; base += width)
+    {
+        blockLight[lane] = vec4(0.0);
+        // One iteration at most. The early continues below must all
+        // reconverge at the group barrier, including the last partial block.
+        for (uint order = base + lane; order < min(total, base + width); order += width)
+        {
+            // Most blocks stay in the same leaf. Avoid the search then.
+            uint high = visLeafList[prefix + v] > order ? v : visCnt;
+            while (v < high)
+            {
+                uint mid = v + (high - v) / 2u;
+                if (visLeafList[prefix + mid] <= order)
+                    v = mid + 1u;
+                else
+                    high = mid;
+            }
+            LightLeaf leaf = lightleafs[visLeafList[visOfs + v]];
+            int li = leaf.firstlight + leaf.numlights - int(visLeafList[prefix + v] - order);
+            Light L = lights[li];
+#else
     for (uint vi = 0u; vi < visCnt; vi++)
     {
         LightLeaf leaf = lightleafs[visLeafList[visOfs + vi]];
@@ -554,6 +639,7 @@ void main()
                 continue;
             }
 
+#endif
             // point / spotlight / surface
             if (item.step != L.topatch)
                 continue;
@@ -723,9 +809,14 @@ void main()
                 int st = traceStudio(item.px, item.py, item.pz, L.ox, L.oy, L.oz);
                 if (st < 0)
                 {
+#ifdef PARALLEL_LIGHTS
+                    anyOverflow |= 4;
+                    continue;
+#else
                     results[idx].touched = 0u;
                     results[idx].pad0 = 4u;
                     return;
+#endif
                 }
                 if (st > 0)
                     continue;
@@ -733,7 +824,9 @@ void main()
 
             if (L.type != EMIT_SURFACE)
                 lightMask[(li >> 5) & 1] |= 1u << uint(li & 31);
-#ifdef SINGLE_STYLE
+#ifdef PARALLEL_LIGHTS
+            blockLight[lane] = vec4(addX, addY, addZ, 1.0);
+#elif defined(SINGLE_STYLE)
             adds0X += addX;
             adds0Y += addY;
             adds0Z += addZ;
@@ -746,8 +839,40 @@ void main()
             touched |= 1u << uint(s);
 #endif
         }
+#ifdef PARALLEL_LIGHTS
+        barrier();
+        if (lane == 0u)
+        {
+            for (uint i = 0u; i < width; ++i)
+            {
+                vec4 add = blockLight[i];
+                if (add.w == 0.0) continue;
+                adds0X += add.x;
+                adds0Y += add.y;
+                adds0Z += add.z;
+                touched = 1u;
+            }
+        }
+        barrier();
+#endif
     }
 
+#ifdef PARALLEL_LIGHTS
+    blockFlags[lane] = uvec3(lightMask, uint(anyOverflow));
+    barrier();
+    if (lane != 0u) return;
+    for (uint i = 1u; i < width; ++i)
+    {
+        lightMask |= blockFlags[i].xy;
+        anyOverflow |= int(blockFlags[i].z);
+    }
+    if ((anyOverflow & 4) != 0)
+    {
+        results[idx].touched = 0u;
+        results[idx].pad0 = 4u; // full CPU replay, including near lights
+        return;
+    }
+#endif
 #ifdef SINGLE_STYLE
     results[idx].adds[0] = adds0X;
     results[idx].adds[1] = adds0Y;

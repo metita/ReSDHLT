@@ -8,6 +8,33 @@ namespace rad
 {
 namespace gpu
 {
+    // A fixed number of rays pays a high driver cost for open rooms, yet
+    // can take too long near a detailed mesh. Learn separate BSP and mesh
+    // batch sizes from fenced submissions, excluding the pacing rests.
+    class AOBatchSchedule
+    {
+    public:
+        explicit AOBatchSchedule(bool models) : initial_(models ? 32768 : 262144), rays_(initial_) {}
+
+        std::size_t limit(std::size_t directions, std::size_t capacity, bool paced) const
+        {
+            const std::size_t budget = paced ? rays_ : 16 * initial_;
+            const std::size_t n = budget / (directions ? directions : 1);
+            return n > capacity ? capacity : n ? n : 1;
+        }
+
+        void completed(std::size_t count, std::size_t requested, double seconds)
+        {
+            if (seconds > 0.005 && rays_ > initial_ / 4)
+                rays_ /= 2;
+            else if (count == requested && seconds > 0 && seconds < 0.0015 && rays_ < initial_ * 8)
+                rays_ *= 2;
+        }
+
+    private:
+        std::size_t initial_, rays_;
+    };
+
     // Only sizes future, synchronous direct-gather submits. This never
     // resubmits work, handles a failed fence, or changes shader inputs.
     class DirectGatherSchedule

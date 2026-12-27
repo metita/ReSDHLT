@@ -1802,7 +1802,9 @@ typedef struct
 }
 facelight_t;
 
+static bool g_has_step0_lights = true;
 static bool g_has_step1_lights = true;
+static byte g_lit_leaf_bits[(MAX_MAP_LEAFS + 7) / 8];
 
 static directlight_t* directlights[MAX_MAP_LEAFS];
 static facelight_t facelight[MAX_MAP_FACES];
@@ -2589,12 +2591,17 @@ void            CreateDirectLights()
 	for (unsigned oi = 0; oi < g_opaque_face_count; ++oi)
 		reserve_style (g_opaque_face_list[oi].style);
 
-	g_has_step1_lights = false;
+	g_has_step0_lights = g_has_step1_lights = false;
+	memset (g_lit_leaf_bits, 0, sizeof g_lit_leaf_bits);
 	bool has_any_skylight = false;
 	for (int leaf_i = 0; leaf_i < 1 + g_dmodels[0].visleafs; leaf_i++)
 	{
+		if (leaf_i && directlights[leaf_i])
+			g_lit_leaf_bits[(leaf_i - 1) >> 3] |= (byte)(1 << ((leaf_i - 1) & 7));
 		for (directlight_t* dl_chk = directlights[leaf_i]; dl_chk; dl_chk = dl_chk->next)
 		{
+			if (!dl_chk->topatch || (dl_chk->type == emit_skylight && !g_softsky && !g_fastmode))
+				g_has_step0_lights = true;
 			reserve_style (dl_chk->style);
 			if (dl_chk->type == emit_skylight)
 			{
@@ -3109,6 +3116,9 @@ struct pcf_cache_t
 	unsigned long long checked = 0, valid = 0;
 	int tap_root = INT_MIN;
 	vec3_t taps[MAX_PCF * MAX_PCF];
+	int packed_count = -1;
+	bool four_corners = false;
+	const vec_t *packed[MAX_PCF * MAX_PCF];
 };
 static_assert (MAX_PCF * MAX_PCF <= 64, "PCF validity mask overflow");
 
@@ -3219,6 +3229,43 @@ static float PCFVisibility (const vec3_t pos, const pcfplane_t *p, pcf_cache_t &
 	return (float)visible / (float)tested;
 }
 
+// After all tap positions have been checked they are immutable for this
+// sample. Pack only valid ones, keeping the four-corner early exit intact.
+static float PCFPackedVisibility(const vec3_t pos, const vec3_t target, pcf_cache_t &cache, int node)
+{
+	if (cache.packed_count < 0)
+	{
+		const int n = g_pcf;
+		cache.packed_count = 0;
+		auto append = [&](int k)
+		{
+			if (cache.valid & (1ULL << k))
+				cache.packed[cache.packed_count++] = cache.taps[k];
+		};
+		append(0);
+		append(n - 1);
+		append((n - 1) * n);
+		append(n * n - 1);
+		cache.four_corners = cache.packed_count == 4;
+		for (int i = 0; i < n; ++i)
+			for (int j = 0; j < n; ++j)
+				if ((i != 0 && i != n - 1) || (j != 0 && j != n - 1))
+					append(i * n + j);
+	}
+	if (!cache.packed_count)
+		return TestLineFromNode(node, pos, target) == CONTENTS_EMPTY ? 1.0f : 0.0f;
+	int visible = 0, k = 0;
+	for (; k + 4 <= cache.packed_count; k += 4)
+	{
+		visible += VisiblePCFTaps4(node, &cache.packed[k], target);
+		if (!k && cache.four_corners && (visible == 0 || visible == 4))
+			return visible ? 1.0f : 0.0f;
+	}
+	for (; k < cache.packed_count; ++k)
+		visible += TestLineFromNode(node, cache.packed[k], target) == CONTENTS_EMPTY;
+	return (float)visible / cache.packed_count;
+}
+
 static float PCFShadowPoint (const vec3_t pos, const vec3_t target, const pcfplane_t *p, pcf_cache_t &cache,
                              signed char *beam = NULL, const double (*corners)[3] = NULL, int start_node = 0,
                              bool taps_proven_empty = false)
@@ -3231,16 +3278,17 @@ static float PCFShadowPoint (const vec3_t pos, const vec3_t target, const pcfpla
 			return 0.0f;
 	}
 	if (!beam || *beam == BEAM_MIXED)
+	{
+		if (cache.checked == (~0ULL >> (64 - g_pcf * g_pcf)))
+			return PCFPackedVisibility(pos, target, cache, start_node);
 		return PCFVisibility (pos, p, cache, [&](const vec3_t tap) { return TestLineFromNode (start_node, tap, target) == CONTENTS_EMPTY; }, NULL, taps_proven_empty);
+	}
 	return PCFVisibility (pos, p, cache, [&](const vec3_t tap)
 	{
 		if (*beam == BEAM_MIXED)
 			return TestLineFromNode (start_node, tap, target) == CONTENTS_EMPTY;
 		const double apex[1][3] = {{target[0], target[1], target[2]}};
-		const bool blocked = BeamRayBlocked (tap, target, beam, corners, 8, apex, 1);
-		if (*beam != BEAM_CLEAR && *beam != BEAM_BLOCKED)
-			*beam = BEAM_MIXED; // at most one proof attempt per tile/light
-		return !blocked;
+		return !BeamRayBlocked (tap, target, beam, corners, 8, apex, 1);
 	}, beam, taps_proven_empty);
 }
 
@@ -3287,6 +3335,29 @@ struct gatherlights_t
 static thread_local gatherlights_t t_gatherlights[GATHERLIGHTS_CACHE];
 static thread_local unsigned long long t_gatherlights_clock;
 
+// Leaf zero has its own fixed sky rule. Other unlit leaves cannot affect
+// this list, its order or its dependency mask. The sky-reach test still
+// receives the original, unmasked PVS of each sample.
+static bool SameLightLeaves(const byte *a, const byte *b, size_t bytes)
+{
+    if (!memcmp(a, b, bytes))
+        return true;
+    size_t i = 0;
+    for (; i + sizeof(uint64_t) <= bytes; i += sizeof(uint64_t))
+    {
+        uint64_t x, y, mask;
+        memcpy(&x, a + i, sizeof x);
+        memcpy(&y, b + i, sizeof y);
+        memcpy(&mask, g_lit_leaf_bits + i, sizeof mask);
+        if ((x ^ y) & mask)
+            return false;
+    }
+    for (; i < bytes; ++i)
+        if ((a[i] ^ b[i]) & g_lit_leaf_bits[i])
+            return false;
+    return true;
+}
+
 static const std::vector<directlight_t*>& GatherLightsForPVS(const byte* const pvs, unsigned long long* built = NULL)
 {
     const int       visleafs = g_dmodels[0].visleafs;
@@ -3297,7 +3368,7 @@ static const std::vector<directlight_t*>& GatherLightsForPVS(const byte* const p
     for (int c = 0; c < GATHERLIGHTS_CACHE; c++)
     {
         gatherlights_t* e = &t_gatherlights[c];
-        if (e->valid && e->pvs.size() == bytes && !memcmp(e->pvs.data(), pvs, bytes))
+        if (e->valid && e->pvs.size() == bytes && SameLightLeaves(e->pvs.data(), pvs, bytes))
         {
             e->lastuse = t_gatherlights_clock;
             if (cpu_face_dependency)
@@ -3396,6 +3467,7 @@ struct tilelight_t
     directlight_t*  l;
     signed char     beam;                   // BEAM_*: the shadow rays from the block to l
     signed char     opaque_state;           // 0=untried, 1=proven_clear, 2=may_hit
+    bool            fixed_in_tile;          // no center in this tile can use an alternate texlight origin
     int             light_root;             // lazily refined BSP root for BEAM_MIXED (-1 = unset)
     signed char     subbeam[4];             // 4x4 quadrant BEAM_* when 8x8 beam is BEAM_MIXED
 };
@@ -3424,8 +3496,10 @@ struct gathertile_t
     double          sub_corners[4][8][3];
     unsigned long long key;                 // the PVS list the lights were taken from
     std::vector<tilelight_t> lights;
+    std::vector<studio_candidates_t> studio;
     // Per-tile AO classification cache (flat tiles with uniform_normal)
     signed char     ao_state;               // 0=untried, 1=all_clear, 2=active, -1=disabled
+    signed char     hybrid_clear;           // zero until the whole-hemisphere proof runs
     bool            ao_check_opaque;
     int             ao_root;
     bool            ao_root_is_single;
@@ -3632,26 +3706,37 @@ static bool     PreparePCFSubTileHull(gathertile_t* tile, int q, const pcfplane_
     return false;
 }
 
+static void PrepareCenterQuadrant(gathertile_t *tile, int q)
+{
+    // Center-only mode never shares this storage with the PCF tap hull.
+    if (tile->sub_pcf_hull[q])
+        return;
+    for (int c = 0; c < 8; ++c)
+    {
+        double extent[3];
+        for (int a = 0; a < 3; ++a)
+        {
+            const double pad = 0.02 + 2e-5 * qmax(fabs(tile->sub_lo[q][a]), fabs(tile->sub_hi[q][a]));
+            extent[a] = (c & (1 << a)) ? tile->sub_hi[q][a] + pad : tile->sub_lo[q][a] - pad;
+        }
+        for (int k = 0; k < 3; ++k)
+            tile->sub_corners[q][c][k] = extent[0] * tile->axis[0][k] + extent[1] * tile->axis[1][k]
+                + extent[2] * tile->axis[2][k];
+    }
+    tile->sub_pcf_hull[q] = 1;
+}
+
 static int      TileLightStartNode(tilelight_t* tl, const gathertile_t* tile, const vec3_t target)
 {
     if (tl->light_root != -1)
         return tl->light_root;
     vec3_t lo = { target[0], target[1], target[2] };
     vec3_t hi = { target[0], target[1], target[2] };
-    for (int c = 0; c < 8; ++c)
-    {
-        for (int k = 0; k < 3; ++k)
-        {
-            const vec_t v = (vec_t)tile->corners[c][k];
-            if (v < lo[k]) lo[k] = v;
-            if (v > hi[k]) hi[k] = v;
-        }
-    }
     const vec_t pad = 0.05f;
     for (int k = 0; k < 3; ++k)
     {
-        lo[k] -= pad;
-        hi[k] += pad;
+        lo[k] = qmin(lo[k], tile->hull_aabb_min[k]) - pad;
+        hi[k] = qmax(hi[k], tile->hull_aabb_max[k]) + pad;
     }
     tl->light_root = RefineTnodeForBounds(0, lo, hi);
     if (tl->light_root < 0)
@@ -3852,9 +3937,8 @@ static bool     TileSkipsLight(const gathertile_t* tile, const directlight_t* l,
 }
 
 // The PCF taps only change the later visibility test. Cull a light for the
-// tile only when the existing squared-distance test rejects every center.
-// Do not use the legacy angular proof (a clamped distance is not a lower
-// bound for normalizing a delta shorter than one).
+// tile only when every center would skip the light. The angular bound
+// below requires distances above one, outside the normalization clamp.
 static bool     TileSkipsPcfLight(const gathertile_t* tile, const directlight_t* l, double lightingpower, double lightingscale)
 {
     if ((int)l->topatch != tile->step || !(l->intensity[0] || l->intensity[1] || l->intensity[2]))
@@ -3945,9 +4029,48 @@ static bool     TileSkipsPcfLight(const gathertile_t* tile, const directlight_t*
     if (surface)
     {
         const float er = l->patch_emitter_range * 2.0f + 1.0f;
-        return lower2 > er * er && max_i < skip * 0.95f * lower2;
+        if (!(lower2 > er * er))
+            return false; // the near path integrates the winding, even behind the receiver
+        if (max_i < skip * 0.95f * lower2)
+            return true;
+
+        // Far texlights use two cosines. Bound the two unnormalized dot
+        // products over the box of actual centers (not the PCF tap hull).
+        // This is tight for a flat receiver facing a plane of emitters.
+        if (lightingpower != 0 || l->stopdot > 0 || !(l->patch_area > 0))
+            return false;
+        const double margin = 0.05 + 1e-4 * coord_scale;
+        double receiver = margin + tile->maxdev * (lower + slack + 2 * tile->radius);
+        double emitter = margin;
+        for (int k = 0; k < 3; ++k)
+        {
+            const double lo = origin[k] - tile->aabb_max[k];
+            const double hi = origin[k] - tile->aabb_min[k];
+            receiver += tile->nbar[k] * (tile->nbar[k] > 0 ? hi : lo);
+            emitter -= l->normal[k] * (l->normal[k] > 0 ? lo : hi);
+        }
+        if (receiver < 0 || emitter < 0)
+            return true;
+        return max_i * receiver * emitter < 0.95 * skip * lower2 * lower2;
     }
     return max_i < skip * 0.95f * l->fade * lower2;
+}
+
+static bool TileHasFixedTarget(const gathertile_t *tile, const directlight_t *l)
+{
+    if (l->type != emit_surface)
+        return true;
+    // Even a narrow cone can at most double the emitter's near range.
+    // Leave room for the offset onto the patch plane and float rounding.
+    double distance2 = 0, scale = 0;
+    for (int i = 0; i < 3; ++i)
+    {
+        const double d = l->origin[i] - tile->center[i];
+        distance2 += d * d;
+        scale += fabs(l->origin[i]) + fabs(tile->center[i]);
+    }
+    const double range = tile->radius + 2.0 * l->patch_emitter_range + 2.0 * PATCH_HUNT_OFFSET + 1.0 + 1e-4 * scale;
+    return distance2 > range * range;
 }
 
 // The block's list for the PVS list a sample brings: rebuilt only when that
@@ -3960,16 +4083,45 @@ static void     TileLightsFor(gathertile_t* tile, const std::vector<directlight_
     }
     tile->key = key;
     tile->lights.clear();
+    tile->studio.clear();
     for (directlight_t* l : pvslights)
     {
         if (l->type == emit_skylight || !(pcf ? TileSkipsPcfLight(tile, l, lightingpower, lightingscale)
             : TileSkipsLight(tile, l, lightingpower, lightingscale)))
         {
-            tile->lights.push_back({l, BEAM_UNTRIED, 0, -1, {BEAM_UNTRIED, BEAM_UNTRIED, BEAM_UNTRIED, BEAM_UNTRIED}});
+            tile->lights.push_back({l, BEAM_UNTRIED, 0, TileHasFixedTarget(tile, l), -1, {}});
         }
     }
 }
 
+
+// Nearby patches on one emissive surface often see the same open room.
+// Test a bundle of targets only after its first light proved clear. A failed
+// proof leaves every target untouched. Visibility through entities and model
+// meshes is still checked independently, as is the lighting contribution.
+static void ExtendClearBeam(gathertile_t *tile, size_t first)
+{
+    const auto &lights = tile->lights;
+    const auto *source = lights[first].l;
+    double targets[8][3];
+    int count = 0;
+    for (size_t j = first + 1; j < lights.size() && count < 8; ++j)
+    {
+        const tilelight_t &next = lights[j];
+        const auto *light = next.l;
+        if (!next.fixed_in_tile || next.beam != BEAM_UNTRIED || light->type != emit_surface)
+            break;
+        vec3_t offset;
+        VectorSubtract(light->origin, source->origin, offset);
+        if (DotProduct(offset, offset) > 128 * 128)
+            break;
+        VectorCopy(light->origin, targets[count]);
+        ++count;
+    }
+    if (count >= 2 && TestBeamClear(tile->corners, 8, targets, count, 128))
+        for (int j = 1; j <= count; ++j)
+            tile->lights[first + j].beam = BEAM_CLEAR;
+}
 
 static bool PcfTileUseful(size_t lights)
 {
@@ -4061,7 +4213,7 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 	const pcfplane_t *pcfplane = pcf ? GetPCFPlaneForFace (texlightgap_surfacenum) : NULL;
 
 	// Tile culling still concerns sample centers. The separate PCF ray hull
-	// also encloses the taps, and is used only for stable point/spot targets.
+	// also encloses the taps, and is used only for rays to a fixed target.
 	unsigned long long pvslistkey;
 	const std::vector<directlight_t*>& pvslights = GatherLightsForPVS (pvs, &pvslistkey);
 	// A short PVS list does not amortize distance culling by itself. But
@@ -4084,6 +4236,26 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 	}
 	const size_t numgather = tile? tile->lights.size (): pvslights.size ();
 	const bool can_pcf_beam = pcf && CanUsePCFTileBeam(tile, texlightgap_surfacenum);
+	const bool skip_blocked = tile && (!pcf || (can_pcf_beam && !adaptive_pcf));
+	// Patch lighting in fast mode has no receiver tile. Trace consecutive
+	// contributing lights together and commit their colors in input order.
+	const bool packet_lights = step == 1 && !pcf && !emitteroccl && !tile && numgather >= 32 &&
+		!g_opaque_face_count && !num_models && !g_raybench;
+	vec3_t packet_targets[4], packet_colors[4];
+	int packet_styles[4], pending = 0;
+	auto flush_packet = [&]()
+	{
+		const int mask = pending == 4 ? VisiblePatchLights4(pos, packet_targets) : 0;
+		for (int lane = 0; lane < pending; ++lane)
+		{
+			if (pending == 4 ? !(mask & (1 << lane)) : TestLine(pos, packet_targets[lane]) != CONTENTS_EMPTY)
+				continue;
+			const int st = packet_styles[lane];
+			touch_style(st);
+			VectorAdd(adds[st], packet_colors[lane], adds[st]);
+		}
+		pending = 0;
+	};
 
     {
         {
@@ -4091,10 +4263,16 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
                 for (size_t gi = 0; gi < numgather; gi++)
                 {
                     tilelight_t* const tl = tile? &tile->lights[gi]: NULL;
+                    // A full shadow cannot contribute or affect styles. With
+                    // adaptive PCF the original energy debit must still run.
+                    if (skip_blocked && tl->fixed_in_tile && (tl->beam == BEAM_BLOCKED ||
+                        (tile_subq >= 0 && tl->subbeam[tile_subq] == BEAM_BLOCKED)))
+                        continue;
                     l = tile? tl->l: pvslights[gi];
                     // skylights work fundamentally differently than normal lights
                     if (l->type == emit_skylight)
                     {
+						if (pending) flush_packet();
 						// Nothing this sample can see is sky: both the sun loop
 						// and the sky dome below would trace thousands of rays
 						// only to find them all occluded.
@@ -4611,7 +4789,7 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 							{
 								ratio = dot * dot2 / (dist * dist);
 							}
-							
+
 							// analogous to the one in MakeScales
 							// 0.4f is tested to be able to fully eliminate bright spots
 							if (ratio * l->patch_area > 0.4f)
@@ -4708,6 +4886,18 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 						{
 							continue;
 						}
+						if (packet_lights)
+						{
+							VectorCopy(testline_origin, packet_targets[pending]);
+							VectorCopy(add, packet_colors[pending]);
+							packet_styles[pending++] = l->style;
+							if (pending == 4) flush_packet();
+							continue;
+						}
+						// A nearby texlight may move the target on its winding.
+						// Beam and model proofs cover only the original origin.
+						const bool fixed_target = tl && testline_origin[0] == l->origin[0]
+							&& testline_origin[1] == l->origin[1] && testline_origin[2] == l->origin[2];
 						float shadowvis = 1.0f;
 						if (pcf)
 						{
@@ -4719,8 +4909,7 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 								pcf_budget -= energy;
 								shadowvis = TestLine (pos, testline_origin) == CONTENTS_EMPTY ? 1.0f : 0.0f;
 							}
-							else if (can_pcf_beam
-								&& (l->type == emit_point || l->type == emit_spotlight) && PreparePCFTileHull(tile, pcfplane))
+							else if (can_pcf_beam && fixed_target && PreparePCFTileHull(tile, pcfplane))
 							{
 								const bool taps_empty = tile->pcf_taps_all_empty;
 								if (tl->beam == BEAM_MIXED && tile_subq >= 0 && PreparePCFSubTileHull(tile, tile_subq, pcfplane))
@@ -4731,7 +4920,10 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 								else
 								{
 									const int start_node = (tl->beam == BEAM_MIXED) ? TileLightStartNode (tl, tile, testline_origin) : 0;
+									const bool probe = tl->beam == BEAM_UNTRIED;
 									shadowvis = PCFShadowPoint (pos, testline_origin, pcfplane, pcf_cache, &tl->beam, tile->corners, start_node, taps_empty);
+									if (probe && tl->beam == BEAM_CLEAR && l->type == emit_surface)
+										ExtendClearBeam(tile, gi);
 								}
 							}
 							else
@@ -4743,21 +4935,33 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 						}
 						else
 						{
-							// The block's proofs are for rays to the light's own
-							// origin; the near path of a texlight aims elsewhere.
-							const bool beam = tl && testline_origin[0] == l->origin[0] && testline_origin[1] == l->origin[1] && testline_origin[2] == l->origin[2];
 							bool blocked;
-							if (beam)
+							if (fixed_target)
 							{
-								if (tl->beam == BEAM_MIXED)
+								signed char *beam = &tl->beam;
+								const double (*corners)[3] = tile->corners;
+								if (*beam == BEAM_MIXED && tile_subq >= 0)
+								{
+									beam = &tl->subbeam[tile_subq];
+									if (*beam == BEAM_UNTRIED)
+									{
+										PrepareCenterQuadrant(tile, tile_subq);
+										corners = tile->sub_corners[tile_subq];
+									}
+								}
+								if (*beam == BEAM_MIXED)
 								{
 									const int start_node = TileLightStartNode (tl, tile, testline_origin);
 									blocked = TestLineFromNode (start_node, pos, testline_origin) != CONTENTS_EMPTY;
 								}
+								else if (*beam != BEAM_UNTRIED)
+									blocked = *beam == BEAM_BLOCKED;
 								else
 								{
 									const double apex[1][3] = {{l->origin[0], l->origin[1], l->origin[2]}};
-									blocked = BeamRayBlocked (pos, testline_origin, &tl->beam, tile->corners, 8, apex, 1);
+									blocked = BeamRayBlocked (pos, testline_origin, beam, corners, 8, apex, 1);
+									if (tl->beam == BEAM_CLEAR && l->type == emit_surface)
+										ExtendClearBeam(tile, gi);
 								}
 							}
 							else
@@ -4774,20 +4978,32 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
 						vec3_t transparency = { 1.0f, 1.0f, 1.0f };
 						int opaquestyle = -1;
 						extern int num_models;
-						if (g_opaque_face_count > 0 || num_models > 0)
+						if (fixed_target && !g_opaque_face_count && num_models > 0)
+						{
+							if (!tl->opaque_state)
+							{
+								if (tile->studio.empty ())
+									tile->studio.resize (numgather);
+								StudioBeamCandidates (tile->aabb_min, tile->aabb_max, l->origin, tile->studio[gi]);
+								tl->opaque_state = tile->studio[gi].count == 0 ? 1 : 2;
+							}
+							if (tl->opaque_state != 1 && TestSegmentAgainstStudioList (pos, testline_origin, &tile->studio[gi]))
+								continue;
+						}
+						else if (g_opaque_face_count > 0 || num_models > 0)
 						{
 							bool need_opaque = true;
-							if (tl && testline_origin[0] == l->origin[0] && testline_origin[1] == l->origin[1] && testline_origin[2] == l->origin[2])
+							if (fixed_target)
 							{
 								if (tl->opaque_state == 0)
 								{
-									vec3_t olo, ohi;
+									// Sweep the box to the light. Every converging
+									// ray lies in this parallel sweep since its
+									// offset from the center shrinks along the ray.
+									vec3_t sweep;
 									for (int k = 0; k < 3; k++)
-									{
-										olo[k] = qmin (tile->aabb_min[k], l->origin[k]);
-										ohi[k] = qmax (tile->aabb_max[k], l->origin[k]);
-									}
-									tl->opaque_state = SegmentBoxMayHitOpaque (olo, ohi) ? 2 : 1;
+										sweep[k] = l->origin[k] - 0.5f * (tile->aabb_min[k] + tile->aabb_max[k]);
+									tl->opaque_state = SkyBeamMayHitOpaque (tile->aabb_min, tile->aabb_max, sweep, 1.0) ? 2 : 1;
 								}
 								need_opaque = (tl->opaque_state != 1);
 							}
@@ -4826,6 +5042,7 @@ static void     GatherSampleLight(const vec3_t pos, const byte* const pvs, const
         }
     }
 
+	if (pending) flush_packet();
 	// Ascending style order: which slot of styles[] a style lands in depends on
 	// the order they are visited, so keeping that identical to the old full
 	// scan is what makes this a pure speed change. numtouched is 1 or 2 in
@@ -5533,8 +5750,20 @@ static void FillAdaptiveInterpolated (lightinfo_t *l, const unsigned char *lmfla
 // Reuse the ordered weighted ray list while still tracing from each sample.
 struct AORay
 {
-	unsigned int direction, octant, cone;
+	unsigned int direction;
+	unsigned char octant, cone;
 	vec_t weight;
+};
+
+// In the axial single-wall case all rays depend on one coordinate. Adjacent
+// rows/columns often repeat it exactly, even when the whole sample is unique.
+// Keep position and plane distance separate: subtracting before adding a ray
+// offset could change the rounding of the endpoint test.
+struct AOAxialSample
+{
+	int axis, c0, c1;
+	float dist;
+	vec_t position, alpha;
 };
 
 struct AORaySchedule
@@ -5547,7 +5776,12 @@ struct AORaySchedule
 	std::vector<AORay> rays;
 	std::vector<vec_t> dir_axis[3];
 	std::vector<vec_t> ray_weight;
+	static constexpr unsigned wall_slots = 16;
+	AOAxialSample walls[wall_slots];
+	unsigned wall_count = 0, wall_next = 0;
+	unsigned octants = 0;
 	vec_t total = 0, minweight = 0;
+	vec_t scale = 0, gain = 0, opacity = 0;
 	int level = 0;
 	bool valid = false;
 };
@@ -5573,7 +5807,7 @@ static inline unsigned AORayCone(const vec3_t d, unsigned octant)
 	return octant * 6u + sector;
 }
 
-static const AORaySchedule& GetAORaySchedule(const vec3_t normal)
+static AORaySchedule& GetAORaySchedule(const vec3_t normal)
 {
 	static thread_local AORaySchedule cache[4];
 	// The most recently used entry is checked first; nearby faces often share
@@ -5584,8 +5818,9 @@ static const AORaySchedule& GetAORaySchedule(const vec3_t normal)
 	for (unsigned i = 0; i < 4; ++i)
 	{
 		const unsigned item = (recent + i) & 3u;
-		const AORaySchedule& e = cache[item];
+		AORaySchedule& e = cache[item];
 		if (e.valid && e.level == g_ao_level && e.minweight == g_ao_minweight &&
+		    e.scale == g_ao_scale && e.gain == g_ao_gain && e.opacity == g_ao_opacity &&
 		    e.normal[0] == normal[0] && e.normal[1] == normal[1] && e.normal[2] == normal[2])
 		{
 			recent = item;
@@ -5597,17 +5832,27 @@ static const AORaySchedule& GetAORaySchedule(const vec3_t normal)
 	e.valid = true;
 	e.level = g_ao_level;
 	e.minweight = g_ao_minweight;
+	e.scale = g_ao_scale;
+	e.gain = g_ao_gain;
+	e.opacity = g_ao_opacity;
+	e.wall_count = e.wall_next = 0;
+	e.octants = 0;
 	VectorCopy(normal, e.normal);
 	VectorClear(e.dirmin);
 	VectorClear(e.dirmax);
-	for (unsigned i = 0; i < 8; ++i)
+	// The small AO levels never reach the cone classifier. Avoid building
+	// its 48 bounds on every distinct Phong normal in those modes.
+	const int directions = g_numskynormals[g_ao_level];
+	const bool build_octants = directions >= 16;
+	const bool build_cones = directions >= 96;
+	for (unsigned i = 0; build_octants && i < 8; ++i)
 	{
 		VectorClear(e.octant_min[i]);
 		VectorClear(e.octant_max[i]);
 		e.octant_end_min[i][0] = e.octant_end_min[i][1] = e.octant_end_min[i][2] = 1e30f;
 		e.octant_end_max[i][0] = e.octant_end_max[i][1] = e.octant_end_max[i][2] = -1e30f;
 	}
-	for (unsigned i = 0; i < 48; ++i)
+	for (unsigned i = 0; build_cones && i < 48; ++i)
 	{
 		VectorClear(e.cone_min[i]);
 		VectorClear(e.cone_max[i]);
@@ -5616,7 +5861,7 @@ static const AORaySchedule& GetAORaySchedule(const vec3_t normal)
 	}
 	e.rays.clear();
 	e.total = 0;
-	for (int i = 0; i < g_numskynormals[g_ao_level]; ++i)
+	for (int i = 0; i < directions; ++i)
 	{
 		const vec_t dot = DotProduct(normal, dirs[i]);
 		if (dot <= NORMAL_EPSILON)
@@ -5625,8 +5870,9 @@ static const AORaySchedule& GetAORaySchedule(const vec3_t normal)
 		e.total += weight;
 		const unsigned octant = (dirs[i][0] < 0 ? 1u : 0u) |
 			(dirs[i][1] < 0 ? 2u : 0u) | (dirs[i][2] < 0 ? 4u : 0u);
-		const unsigned cone = AORayCone(dirs[i], octant);
-		e.rays.push_back({static_cast<unsigned>(i), octant, cone, weight});
+		const unsigned cone = build_cones ? AORayCone(dirs[i], octant) : 0;
+		e.rays.push_back({static_cast<unsigned>(i), static_cast<unsigned char>(octant),
+			static_cast<unsigned char>(cone), weight});
 	}
 	const vec_t cutoff = g_ao_minweight * e.total / qmax(static_cast<int>(e.rays.size()), 1);
 	size_t kept = 0;
@@ -5634,15 +5880,20 @@ static const AORaySchedule& GetAORaySchedule(const vec3_t normal)
 	{
 		if (ray.weight < cutoff)
 			continue;
+		e.octants |= 1u << ray.octant;
 		for (int k = 0; k < 3; ++k)
 		{
 			const vec_t d = dirs[ray.direction][k];
 			e.dirmin[k] = qmin(e.dirmin[k], d);
 			e.dirmax[k] = qmax(e.dirmax[k], d);
+			if (!build_octants)
+				continue;
 			e.octant_min[ray.octant][k] = qmin(e.octant_min[ray.octant][k], d);
 			e.octant_max[ray.octant][k] = qmax(e.octant_max[ray.octant][k], d);
 			e.octant_end_min[ray.octant][k] = qmin(e.octant_end_min[ray.octant][k], d);
 			e.octant_end_max[ray.octant][k] = qmax(e.octant_end_max[ray.octant][k], d);
+			if (!build_cones)
+				continue;
 			e.cone_min[ray.cone][k] = qmin(e.cone_min[ray.cone][k], d);
 			e.cone_max[ray.cone][k] = qmax(e.cone_max[ray.cone][k], d);
 			e.cone_end_min[ray.cone][k] = qmin(e.cone_end_min[ray.cone][k], d);
@@ -5651,20 +5902,70 @@ static const AORaySchedule& GetAORaySchedule(const vec3_t normal)
 		e.rays[kept++] = ray;
 	}
 	e.rays.resize(kept);
-	e.dir_axis[0].resize(kept);
-	e.dir_axis[1].resize(kept);
-	e.dir_axis[2].resize(kept);
-	e.ray_weight.resize(kept);
-	for (size_t i = 0; i < kept; ++i)
-	{
-		const vec_t* d = dirs[e.rays[i].direction];
-		e.dir_axis[0][i] = d[0];
-		e.dir_axis[1][i] = d[1];
-		e.dir_axis[2][i] = d[2];
-		e.ray_weight[i] = e.rays[i].weight;
-	}
+	// The projection arrays only serve the axial single-wall shortcut.
+	// Retain their capacity and fill an axis only when it is actually used.
+	for (auto& axis : e.dir_axis)
+		axis.clear();
+	e.ray_weight.clear();
 	return e;
 }
+
+// The initial sphere query also sees models behind a face, or in just one
+// corner of its hemisphere. Each octant box includes the origin as well as
+// every retained endpoint, hence all its segments. A negative overlap test
+// skips only the model/brush query; the world BSP test is unchanged.
+static unsigned AOOpaqueOctants(const vec3_t spot, const AORaySchedule& batch)
+{
+	if (batch.rays.size() < 96)
+		return batch.octants;
+
+	unsigned candidates = 0;
+	for (unsigned octant = 0; octant < 8; ++octant)
+	{
+		const unsigned bit = 1u << octant;
+		if (!(batch.octants & bit))
+			continue;
+
+		vec3_t lo, hi;
+		VectorMA(spot, g_ao_scale, batch.octant_min[octant], lo);
+		VectorMA(spot, g_ao_scale, batch.octant_max[octant], hi);
+		if (SegmentBoxMayHitOpaque(lo, hi))
+			candidates |= bit;
+	}
+	return candidates;
+}
+
+#ifdef SDHLT_GPU
+// A flat axial receiver has a known hemisphere even before sampling. Cover
+// that entire half-cube (including rays below the weight cutoff), so this
+// proof does not depend on agreement between host and shader arithmetic.
+static bool HybridAOTileClear(const gathertile_t &tile, const vec3_t normal)
+{
+	if (!tile.uniform_normal || !std::isfinite(g_ao_scale) || g_ao_scale < 0)
+		return false;
+	int axis = -1;
+	for (int k = 0; k < 3; ++k)
+	{
+		if (normal[k] == 0) continue;
+		if (axis != -1 || fabs(normal[k]) != 1) return false;
+		axis = k;
+	}
+	if (axis < 0)
+		return false;
+	vec3_t lo, hi;
+	VectorSubtractVec(tile.aabb_min, g_ao_scale, lo);
+	VectorAddVec(tile.aabb_max, g_ao_scale, hi);
+	if (normal[axis] > 0)
+		lo[axis] = tile.aabb_min[axis];
+	else
+		hi[axis] = tile.aabb_max[axis];
+	const int root = ClassifyAOBoxFast(0, lo, hi, lo, hi, 24, 0);
+	if (root >= 0 || root == CONTENTS_SOLID)
+		return false;
+	const vec3_t center = {(vec_t)tile.center[0], (vec_t)tile.center[1], (vec_t)tile.center[2]};
+	return !StudioSphereNearAny(center, (vec_t)tile.radius + g_ao_scale + 1.0f);
+}
+#endif
 
 static vec_t AmbientOcclusionAlpha (const vec3_t spot, const vec3_t pointnormal, gathertile_t *tile = NULL)
 {
@@ -5677,7 +5978,7 @@ static vec_t AmbientOcclusionAlpha (const vec3_t spot, const vec3_t pointnormal,
 	if (schedule_enabled && std::isfinite(pointnormal[0]) && std::isfinite(pointnormal[1])
 	    && std::isfinite(pointnormal[2]) && std::isfinite(g_ao_scale) && g_ao_scale >= 0)
 	{
-		const AORaySchedule& batch = GetAORaySchedule(pointnormal);
+		AORaySchedule& batch = GetAORaySchedule(pointnormal);
 		if (batch.total <= 0 || batch.rays.empty())
 			return 0.0;
 
@@ -5767,8 +6068,28 @@ static vec_t AmbientOcclusionAlpha (const vec3_t spot, const vec3_t pointnormal,
 					return 0.0;
 				if (hi < -ON_EPSILON / 2 && root_stn.c1 != CONTENTS_SOLID)
 					return 0.0;
+				for (unsigned i = 0; i < batch.wall_count; ++i)
+				{
+					const AOAxialSample& saved = batch.walls[i];
+					if (saved.position == s_a && saved.dist == dist && saved.axis == axis &&
+					    saved.c0 == root_stn.c0 && saved.c1 == root_stn.c1)
+						return saved.alpha;
+				}
 				const float front = (float)(s_a - dist);
 				const size_t nrays = batch.rays.size();
+				if (batch.dir_axis[axis].empty())
+				{
+					auto& projection = batch.dir_axis[axis];
+					projection.resize(nrays);
+					for (size_t ri = 0; ri < nrays; ++ri)
+						projection[ri] = dirs[batch.rays[ri].direction][axis];
+				}
+				if (batch.ray_weight.empty())
+				{
+					batch.ray_weight.resize(nrays);
+					for (size_t ri = 0; ri < nrays; ++ri)
+						batch.ray_weight[ri] = batch.rays[ri].weight;
+				}
 				const vec_t* da = batch.dir_axis[axis].data();
 				const vec_t* rw = batch.ray_weight.data();
 				if (root_stn.c0 != CONTENTS_SOLID && root_stn.c0 != CONTENTS_SKY
@@ -5833,7 +6154,16 @@ static vec_t AmbientOcclusionAlpha (const vec3_t spot, const vec3_t pointnormal,
 			vec_t occlusion = occluded / batch.total;
 			if (g_ao_gain != 1.0)
 				occlusion = pow(occlusion, g_ao_gain);
-			return occlusion * g_ao_opacity;
+			const vec_t alpha = occlusion * g_ao_opacity;
+			if (root_stn.type < plane_anyx)
+			{
+				batch.walls[batch.wall_next] = {root_stn.type, root_stn.c0, root_stn.c1,
+					root_stn.dist, spot[root_stn.type], alpha};
+				batch.wall_next = (batch.wall_next + 1) % AORaySchedule::wall_slots;
+				if (batch.wall_count < AORaySchedule::wall_slots)
+					++batch.wall_count;
+			}
+			return alpha;
 		};
 
 		if (!check_opaque && use_tile_ao && tile->ao_root_is_single)
@@ -5849,7 +6179,8 @@ static vec_t AmbientOcclusionAlpha (const vec3_t spot, const vec3_t pointnormal,
 		{
 			ao_root = ClassifyAOBoxFast(ao_root, mins, maxs, mins, maxs, 16, 0);
 		}
-		if (ao_root < 0 && ao_root != CONTENTS_SOLID && !check_opaque)
+		const unsigned opaque_octants = check_opaque ? AOOpaqueOctants(spot, batch) : 0;
+		if (ao_root < 0 && ao_root != CONTENTS_SOLID && !opaque_octants)
 			return 0.0;
 
 		// Ultra-fast inline single-wall path: when the entire AO hemisphere only
@@ -6037,7 +6368,8 @@ static vec_t AmbientOcclusionAlpha (const vec3_t spot, const vec3_t pointnormal,
 					active_front = cone_front[ray.cone];
 				}
 			}
-			if (node < 0 && node != CONTENTS_SOLID && !check_opaque)
+			const bool test_opaque = (opaque_octants & (1u << ray.octant)) != 0;
+			if (node < 0 && node != CONTENTS_SOLID && !test_opaque)
 				continue;
 			bool hit;
 			if (node < 0)
@@ -6068,7 +6400,7 @@ static vec_t AmbientOcclusionAlpha (const vec3_t spot, const vec3_t pointnormal,
 				vec3_t dest;
 				VectorMA(spot, g_ao_scale, dirs[ray.direction], dest);
 				hit = TestLineSolidFromNode(node, spot, dest);
-				if (!hit && check_opaque)
+				if (!hit && test_opaque)
 				{
 					vec3_t transparency;
 					int opaquestyle;
@@ -6076,7 +6408,7 @@ static vec_t AmbientOcclusionAlpha (const vec3_t spot, const vec3_t pointnormal,
 				}
 				goto apply_hit;
 			}
-			if (!hit && check_opaque)
+			if (!hit && test_opaque)
 			{
 				vec3_t dest;
 				VectorMA(spot, g_ao_scale, dirs[ray.direction], dest);
@@ -6207,6 +6539,35 @@ static void ApplyAmbientOcclusion (const vec3_t spot, const vec3_t pointnormal, 
 static thread_local std::vector<lmsample_t> t_lmsamples;
 static thread_local std::vector<gathertile_t> t_gathertiles;
 
+// Extra samples outside a face can land on the same nudged point. This
+// table is private to one CPU pass of one face. A hash collision replaces
+// a candidate; only identical gather inputs may share a completed cell.
+static thread_local std::vector<int> t_sample_slots;
+
+static int PreviousSample(const std::vector<lmsample_t> &prep, int i)
+{
+	const lmsample_t &p = prep[i];
+	uint32_t key = (uint32_t)p.surface;
+	for (int k = 0; k < 3; ++k)
+	{
+		uint32_t bits;
+		static_assert(sizeof bits == sizeof p.spot[k], "RAD positions must be floats");
+		memcpy (&bits, &p.spot[k], sizeof bits);
+		key = (key ^ bits) * 2654435761u;
+	}
+	int &slot = t_sample_slots[(key ^ (key >> 16)) & (t_sample_slots.size () - 1)];
+	if (slot >= 0)
+	{
+		const lmsample_t &old = prep[slot];
+		if (p.surface == old.surface && (!g_visdatasize || p.visofs == old.visofs)
+			&& !memcmp (p.spot, old.spot, sizeof p.spot)
+			&& !memcmp (p.pointnormal, old.pointnormal, sizeof p.pointnormal))
+			return slot;
+	}
+	slot = i;
+	return -1;
+}
+
 // Fills t_gathertiles with the blocks of a face: a box around each block's
 // samples, on the axes of the face plane, and the spread of their normals.
 static void BuildGatherTiles (const lightinfo_t *l, const std::vector<lmsample_t> &prep, int step)
@@ -6272,6 +6633,7 @@ static void BuildGatherTiles (const lightinfo_t *l, const std::vector<lmsample_t
 			tile.key = 0;
 			tile.lights.clear ();
 			tile.ao_state = 0;
+			tile.hybrid_clear = 0;
 			tile.ao_check_opaque = false;
 			tile.ao_root = 0;
 			tile.ao_root_is_single = false;
@@ -6718,8 +7080,60 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 	const bool tiled = pass == LM_NORMAL && g_gpu_phase != 1;
 	const int tilesw = (l->lmcachewidth + GATHERTILE_SIDE - 1) / GATHERTILE_SIDE;
 	if (tiled)
-	{
 		BuildGatherTiles (l, prep, 0);
+
+#ifdef SDHLT_GPU
+	HybridAOJob *ao_job = NULL;
+	const bool hybrid_ao = tiled && l->lmcache_ao && !g_face_ao_skip[facenum] && GpuHybridAOMode ();
+	if (hybrid_ao)
+	{
+		const bool host_models = num_models > 0 && !GpuHybridAOModels ();
+		const bool models_only = GpuHybridAOModelsOnly ();
+		size_t host_samples = 0;
+		for (int cell = 0; cell < numpoints; ++cell)
+		{
+			const lmsample_t &p = prep[cell];
+			if (p.blocked)
+				continue;
+			const int x = cell % l->lmcachewidth, y = cell / l->lmcachewidth;
+			gathertile_t &tile = t_gathertiles[x / GATHERTILE_SIDE + y / GATHERTILE_SIDE * tilesw];
+			if (tile.hybrid_clear == 0)
+				tile.hybrid_clear = HybridAOTileClear(tile, p.pointnormal) ? 1 : -1;
+			if (tile.hybrid_clear == 1)
+				continue; // lmcache_ao starts at zero
+			// The CPU clips opaque brush solids, while the device sees
+			// triangles. Grazing AO rays can disagree on edges or seams.
+			// Keep those samples on the face worker, overlapping Vulkan.
+			// At low duty, the existing BSP cone and wall cache is cheaper
+			// than a round trip for a sample with no nearby models.
+			if ((g_opaque_face_count && OpaqueSphereNearAny(p.spot, g_ao_scale)) ||
+				(host_models && StudioSphereNearAny(p.spot, g_ao_scale)) ||
+				(models_only && !StudioSphereNearAny(p.spot, g_ao_scale)))
+			{
+				l->lmcache_ao[cell] = -1;
+				++host_samples;
+				continue;
+			}
+			if (!ao_job)
+				ao_job = GpuHybridAOBeginFace (numpoints);
+			GpuHybridAOAppend (ao_job, cell, p.spot, p.pointnormal);
+		}
+		if (ao_job || host_samples)
+			GpuHybridAOSubmit (ao_job, host_samples);
+	}
+#endif
+
+	// The style list is append-only. The first occurrence installed its
+	// slots, and later slots were zeroed with the rest of that cell. Direct
+	// AO tint, diagnostic colours and two-sided gathers have extra inputs.
+	const bool reuse_samples = tiled && numpoints >= 16 && !l->translucent_b
+		&& !g_drawnudge && !g_raybench && (!g_ao_enable || g_ao_all);
+	if (reuse_samples)
+	{
+		size_t capacity = 16;
+		while (capacity < (size_t)numpoints && capacity < 16384)
+			capacity *= 2;
+		t_sample_slots.assign (capacity, -1);
 	}
 
 	const int num_adapt_passes = cpu_adapt ? 2 : 1;
@@ -6759,6 +7173,17 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 		{
 			blocked = p->blocked;
 			nudged = p->nudged;
+		}
+		if (reuse_samples && !blocked)
+		{
+			const int prev = PreviousSample (prep, i);
+			if (prev >= 0)
+			{
+				memcpy (sampled, l->cell (prev), l->lmcache_stride * sizeof (vec3_t));
+				if (l->lmcache_ao)
+					l->lmcache_ao[i] = l->lmcache_ao[prev];
+				continue;
+			}
 		}
 		if (record_only)
 		{
@@ -6840,6 +7265,9 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 			// they start (a func_plat down in its pit) and stay wrong everywhere
 			// else they go.
 			const bool ao = g_ao_enable && pass == LM_NORMAL && !g_face_ao_skip[facenum]
+#ifdef SDHLT_GPU
+				&& (!hybrid_ao || l->lmcache_ao[i] < 0)
+#endif
 				&& (!g_ao_all || l->lmcache_ao != NULL);
 			const bool aoexempt = ao && !g_ao_all;
 			vec3_t emitterlight[ALLSTYLES];
@@ -6955,6 +7383,10 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 		}
 	}
 	} // end apass
+#ifdef SDHLT_GPU
+	if (ao_job)
+		GpuHybridAOCollect (ao_job, l->lmcache_ao);
+#endif
 	if (cpu_adapt)
 	{
 		FillAdaptiveInterpolated (l, lmflags, styles);
@@ -6978,6 +7410,14 @@ typedef struct
 	void           *prep;                                  // lmsample_t* kept across GPU adaptive passes
 }
 facebuild_t;
+
+// With only patch lights the direct map is identically zero. CalcPoints
+// still places the luxels for interpolation and model lighting, but their
+// extra filter grid, normals and wall tests would only blur zeros.
+static bool EmptyDirectGrid(int pass)
+{
+	return pass == LM_NORMAL && !g_has_step0_lights && !g_ao_enable && !g_drawnudge && !g_raybench;
+}
 
 static bool     BuildFacelights_Begin(const int facenum, facebuild_t *fb, int pass)
 {
@@ -7046,6 +7486,8 @@ static bool     BuildFacelights_Begin(const int facenum, facebuild_t *fb, int pa
 		hlassume (fb->lmflags != NULL, assume_NoMemory);
 	}
 	fb->prep = NULL;
+	if (EmptyDirectGrid (pass))
+		return true;
 	CalcLightmap (&l
 		, f_styles
 		, pass
@@ -7218,7 +7660,8 @@ static void     BuildFacelights_End(const int facenum, facebuild_t *fb, int pass
 
 	const int side = l.lmcache_side;
 	const int width = 2 * side + 1;
-	BlurTap *taps = BlurKernel (side, 0.5 * g_blur * l.lmcache_density);
+	const bool empty_grid = EmptyDirectGrid (pass);
+	BlurTap *taps = empty_grid ? NULL : BlurKernel (side, 0.5 * g_blur * l.lmcache_density);
     spot = l.surfpt[0];
     for (i = 0; i < l.numsurfpt; i++, spot += 3)
     {
@@ -7228,6 +7671,8 @@ static void     BuildFacelights_End(const int facenum, facebuild_t *fb, int pass
             VectorCopy(spot, fl_samples[k][i].pos);
 			fl_samples[k][i].surface = l.surfpt_surface[i];
         }
+		if (empty_grid)
+			continue;
 
 		int s, t, pos;
 		int s_center, t_center;

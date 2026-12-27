@@ -48,6 +48,7 @@ class DirectCache
         add (scene, RadSceneFingerprint ());
         add (scene, g_data->compact_to_style[0]);
         add (scene, s.pcf);
+        add (scene, s.parallel_lights);
         add (scene, s.sky_step_match);
         add (scene, s.sky_lighting_fix);
         add (scene, s.light_skip);

@@ -88,12 +88,26 @@ int traceStudio(float sx, float sy, float sz, float ex, float ey, float ez)
 
 #ifndef AO_THREADED_BVH
     uint stack[24];
-#endif
     for (uint m = 0u; m < nmodels; m++)
     {
-#ifdef AO_THREADED_BVH
-        if (m < 32u && (aoModelMask & (1u << (m & 31u))) == 0u)
-            continue;
+#else
+    // Iterate set bits, preserving model order and CPU fallback precedence.
+    uint nextModel = 0u;
+    while (nextModel < nmodels)
+    {
+        uint m = nextModel++;
+        if (nmodels <= 128u)
+        {
+            uint word = m >> 5u;
+            uint bits = aoModelMask[word] & (0xffffffffu << (m & 31u));
+            if (bits == 0u)
+            {
+                nextModel = (word + 1u) * 32u;
+                continue;
+            }
+            m = word * 32u + uint(findLSB(bits));
+            nextModel = m + 1u;
+        }
 #endif
         uint mbase = studioBoxOfs + 9u + m * 12u;
         if (!segHitsAABB(sx, sy, sz, ex, ey, ez, mbase))

@@ -8,6 +8,9 @@
 #include "qrad.h"
 #include "profiling.h"
 #include "gpu_gather.h"
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 
 // #define      ON_EPSILON      0.001
 
@@ -465,6 +468,30 @@ int             TestLine_r(const int node_in, const vec3_t start_in, const vec3_
             continue;
         }
         const int side = (front - back) < 0;
+        const int near_child = tnode->children[side];
+        const int far_child = tnode->children[!side];
+        // A terminal near half needs no stack frame. Preserve the entry
+        // point for sky and the medium transition rules of the leaf path.
+        // The coplanar case above must still visit both children.
+        if (near_child < 0)
+        {
+            if (near_child == CONTENTS_SOLID)
+                return CONTENTS_SOLID;
+            if (near_child == CONTENTS_SKY)
+            {
+                if (skyhit)
+                    VectorCopy(start, skyhit);
+                return CONTENTS_SKY;
+            }
+            if (linecontent && linecontent != near_child)
+                return CONTENTS_SOLID;
+            linecontent = near_child;
+            if (far_child < 0 && (far_child != CONTENTS_SKY || !skyhit))
+            {
+                node = far_child;
+                continue;
+            }
+        }
         float frac = front / (front - back);
         if (frac < 0) frac = 0;
         if (frac > 1) frac = 1;
@@ -472,24 +499,29 @@ int             TestLine_r(const int node_in, const vec3_t start_in, const vec3_
         mid[0] = start[0] + (stop[0] - start[0]) * frac;
         mid[1] = start[1] + (stop[1] - start[1]) * frac;
         mid[2] = start[2] + (stop[2] - start[2]) * frac;
-        if (sp < 64)
+        if (near_child < 0)
         {
-            stack[sp].node = tnode->children[!side];
+            node = far_child;
+            VectorCopy(mid, start);
+        }
+        else if (sp < 64)
+        {
+            stack[sp].node = far_child;
             VectorCopy(mid, stack[sp].start);
             VectorCopy(stop, stack[sp].stop);
             ++sp;
-            node = tnode->children[side];
+            node = near_child;
             VectorCopy(mid, stop);
         }
         else
         {
-            const int r = TestLine_r(tnode->children[side], start, mid
+            const int r = TestLine_r(near_child, start, mid
                 , linecontent
                 , skyhit
                 );
             if (r != CONTENTS_EMPTY)
                 return r;
-            node = tnode->children[!side];
+            node = far_child;
             VectorCopy(mid, start);
         }
     }
@@ -1034,6 +1066,123 @@ int             TestLineFromNode(int start_node, const vec3_t start, const vec3_
 		);
 }
 
+// Four PCF rays often share almost the entire BSP walk. Keep their individual
+// endpoints and the scalar midpoint operation order. At a divergent or
+// coplanar node trace just that subtree normally, then resume the packet.
+template<bool common_start>
+static int VisiblePacket(int start_node, const vec_t* const taps[4], const vec3_t target)
+{
+#if defined(__SSE2__) || defined(_M_X64)
+    struct Points { __m128 p[3]; };
+    struct Frame { Points start, end; int node; };
+    Frame stack[24];
+    int depth = 0, node = start_node;
+    Points start, end;
+    for (int k = 0; k < 3; ++k)
+    {
+        const __m128 varying = _mm_setr_ps(taps[0][k], taps[1][k], taps[2][k], taps[3][k]);
+        const __m128 fixed = _mm_set1_ps(target[k]);
+        start.p[k] = common_start ? fixed : varying;
+        end.p[k] = common_start ? varying : fixed;
+    }
+    const __m128 eps = _mm_set1_ps((float)ON_EPSILON);
+    const __m128 half = _mm_set1_ps((float)(ON_EPSILON / 2));
+    const __m128 neg_half = _mm_set1_ps((float)(-ON_EPSILON / 2));
+    const __m128 sign = _mm_set1_ps(-0.0f);
+    int visible = 15, medium = 0, lane_medium[4] = {};
+    for (;;)
+    {
+        if (node < 0)
+        {
+            if (node == CONTENTS_SOLID || node == CONTENTS_SKY || (medium && medium != node))
+                return 0;
+            if (!medium)
+            {
+                for (int k = 0; k < 4; ++k)
+                    if (lane_medium[k] && lane_medium[k] != node) visible &= ~(1 << k);
+                medium = node;
+            }
+        }
+        else
+        {
+            const tnode_t &tn = tnodes[node];
+            auto project = [&](const Points &v)
+            {
+                const __m128 d = tn.type < plane_anyx ? v.p[tn.type] :
+                    _mm_add_ps(_mm_add_ps(_mm_mul_ps(v.p[0], _mm_set1_ps(tn.normal[0])),
+                                          _mm_mul_ps(v.p[1], _mm_set1_ps(tn.normal[1]))),
+                               _mm_mul_ps(v.p[2], _mm_set1_ps(tn.normal[2])));
+                return _mm_sub_ps(d, _mm_set1_ps(tn.dist));
+            };
+            const __m128 a = project(start), b = project(end);
+            const int front = _mm_movemask_ps(_mm_cmpgt_ps(_mm_min_ps(a, b), half));
+            if (front == 15) { node = tn.children[0]; continue; }
+            const int back = _mm_movemask_ps(_mm_cmplt_ps(_mm_max_ps(a, b), neg_half));
+            if (back == 15) { node = tn.children[1]; continue; }
+            const __m128 delta = _mm_sub_ps(a, b);
+            const int sides = _mm_movemask_ps(_mm_cmplt_ps(delta, _mm_setzero_ps()));
+            if (!(front | back) && (sides == 0 || sides == 15) && depth < 24 &&
+                !_mm_movemask_ps(_mm_cmple_ps(_mm_max_ps(_mm_andnot_ps(sign, a), _mm_andnot_ps(sign, b)), eps)))
+            {
+                const int side = sides != 0;
+                const int near_child = tn.children[side], far_child = tn.children[!side];
+                if (near_child == CONTENTS_SOLID || near_child == CONTENTS_SKY ||
+                    far_child == CONTENTS_SOLID || far_child == CONTENTS_SKY)
+                    return 0;
+                const __m128 frac = _mm_max_ps(_mm_setzero_ps(),
+                    _mm_min_ps(_mm_set1_ps(1.0f), _mm_div_ps(a, delta)));
+                Points mid;
+                for (int k = 0; k < 3; ++k)
+                    mid.p[k] = _mm_add_ps(start.p[k], _mm_mul_ps(_mm_sub_ps(end.p[k], start.p[k]), frac));
+                stack[depth++] = {mid, end, far_child};
+                node = near_child;
+                end = mid;
+                continue;
+            }
+            alignas(16) float s[3][4], e[3][4];
+            for (int k = 0; k < 3; ++k)
+            {
+                _mm_store_ps(s[k], start.p[k]);
+                _mm_store_ps(e[k], end.p[k]);
+            }
+            for (int k = 0; k < 4; ++k)
+            {
+                if (!(visible & (1 << k))) continue;
+                vec3_t p = {s[0][k], s[1][k], s[2][k]}, q = {e[0][k], e[1][k], e[2][k]};
+                if (medium) lane_medium[k] = medium;
+                if (TestLine_r(node, p, q, lane_medium[k], NULL) != CONTENTS_EMPTY)
+                    visible &= ~(1 << k);
+            }
+        }
+        if (!visible || !depth)
+            return visible;
+        const Frame &f = stack[--depth];
+        node = f.node;
+        start = f.start;
+        end = f.end;
+    }
+#else
+    int mask = 0;
+    for (int k = 0; k < 4; ++k)
+        if (TestLineFromNode(start_node, common_start ? target : taps[k],
+                             common_start ? taps[k] : target) == CONTENTS_EMPTY)
+            mask |= 1 << k;
+    return mask;
+#endif
+}
+
+int VisiblePCFTaps4(int start_node, const vec_t* const taps[4], const vec3_t target)
+{
+    const int v = VisiblePacket<false>(start_node, taps, target);
+    return (v & 1) + ((v >> 1) & 1) + ((v >> 2) & 1) + (v >> 3);
+}
+
+int VisiblePatchLights4(const vec3_t pos, const vec3_t targets[4])
+{
+    const vec_t* const rays[4] = { targets[0], targets[1], targets[2], targets[3] };
+    return VisiblePacket<true>(0, rays, pos);
+}
+
 // =====================================================================================
 //  TestBeamClear
 //      Whether TestLine returns CONTENTS_EMPTY for every segment from a point
@@ -1070,7 +1219,22 @@ struct beamset_t
     const double (*b)[3];
     int nb;
     double margin;
+    double amin[3], amax[3], bmin[3], bmax[3];
 };
+
+// Extrema along each Cartesian axis are independent of the BSP plane.
+// Non-axial planes still use the actual hull, not an enclosing box.
+static void BeamAxialBounds(const double (*p)[3], int n, double lo[3], double hi[3])
+{
+    for (int k = 0; k < 3; ++k)
+        lo[k] = hi[k] = p[0][k];
+    for (int i = 1; i < n; ++i)
+        for (int k = 0; k < 3; ++k)
+        {
+            lo[k] = qmin(lo[k], p[i][k]);
+            hi[k] = qmax(hi[k], p[i][k]);
+        }
+}
 
 static bool     TestBeamClear_r(int node, const beamset_t& s, double t0, double t1, int& content, int& budget)
 {
@@ -1097,18 +1261,10 @@ static bool     TestBeamClear_r(int node, const beamset_t& s, double t0, double 
         if (tnode->type < plane_anyx)
         {
             const int axis = tnode->type;
-            for (int k = 0; k < s.na; k++)
-            {
-                const double d = s.a[k][axis] - tnode->dist;
-                mina = d < mina? d: mina;
-                maxa = d > maxa? d: maxa;
-            }
-            for (int k = 0; k < s.nb; k++)
-            {
-                const double d = s.b[k][axis] - tnode->dist;
-                minb = d < minb? d: minb;
-                maxb = d > maxb? d: maxb;
-            }
+            mina = s.amin[axis] - tnode->dist;
+            maxa = s.amax[axis] - tnode->dist;
+            minb = s.bmin[axis] - tnode->dist;
+            maxb = s.bmax[axis] - tnode->dist;
         }
         else
         {
@@ -1125,6 +1281,16 @@ static bool     TestBeamClear_r(int node, const beamset_t& s, double t0, double 
                 minb = d < minb? d: minb;
                 maxb = d > maxb? d: maxb;
             }
+        }
+        if (mina > s.margin && minb > s.margin)
+        {
+            node = tnode->children[0];
+            continue;
+        }
+        if (maxa < -s.margin && maxb < -s.margin)
+        {
+            node = tnode->children[1];
+            continue;
         }
         // front: where (1 - t) maxa + t maxb >= -margin
         double flo = t0, fhi = t1;
@@ -1206,12 +1372,16 @@ static double   BeamSize(const double (*p)[3], int n, double size)
 
 bool            TestBeamClear(const double (*a)[3], int na, const double (*b)[3], int nb, int budget)
 {
+    if (na <= 0 || nb <= 0)
+        return false;
     beamset_t s;
     s.a = a;
     s.na = na;
     s.b = b;
     s.nb = nb;
     s.margin = ON_EPSILON + 4e-6 * BeamSize (b, nb, BeamSize (a, na, 0));
+    BeamAxialBounds(a, na, s.amin, s.amax);
+    BeamAxialBounds(b, nb, s.bmin, s.bmax);
     int content = 0;
     return TestBeamClear_r (0, s, 0.0, 1.0, content, budget);
 }
@@ -1231,128 +1401,147 @@ bool            TestBeamClear(const double (*a)[3], int na, const double (*b)[3]
 //      CONTENTS_EMPTY either.
 //
 //      The leaf to try is the one that stopped a segment already known to be
-//      blocked: probe is that segment, walked again recording its path. If the
+//      blocked: the probe already recorded its path. If the
 //      segments between every corner of one set and every corner of the other
 //      cross that leaf's inside, every segment between the sets does. For a
 //      fixed end, the other ends whose segment crosses a convex cell form a
 //      convex set; so a corner of b reaches the cell from all of a, and then
 //      any point of a reaches it from all of b.
 // =====================================================================================
-static int      TestLineProbe_r(const int node, const vec3_t start, const vec3_t stop, int& linecontent,
-                                int* stack, int depth, int* out, int& outdepth)
+static int TestLineProbe_r(int node, const vec3_t origin, const vec3_t stop, int &linecontent,
+                           int *stack, int depth, int *out, int &outdepth)
 {
-    if (node < 0)
+    // Recurse only when a split needs both sides. The common path follows
+    // a run of one-sided planes before entering an empty near leaf.
+    vec3_t start;
+    VectorCopy(origin, start);
+    while (node >= 0)
     {
-        if (node == linecontent)
-            return CONTENTS_EMPTY;
-        if (node == CONTENTS_SOLID || node == CONTENTS_SKY)
+        if (depth >= MAX_PROBE_DEPTH)
         {
-            memcpy (out, stack, depth * sizeof (int));
-            outdepth = depth;
-            return node;
+            outdepth = 0;
+            return TestLine_r(node, start, stop, linecontent, NULL);
         }
-        if (linecontent)
+        const tnode_t &tn = tnodes[node];
+        const float front = (tn.type < plane_anyx ? start[tn.type] : DotProduct(start, tn.normal)) - tn.dist;
+        const float back = (tn.type < plane_anyx ? stop[tn.type] : DotProduct(stop, tn.normal)) - tn.dist;
+        if (front > ON_EPSILON / 2 && back > ON_EPSILON / 2)
         {
-            outdepth = 0;                   // stopped by a change of contents, not by one leaf
-            return CONTENTS_SOLID;
+            stack[depth++] = node * 2;
+            node = tn.children[0];
+            continue;
         }
-        linecontent = node;
-        return CONTENTS_EMPTY;
+        if (front < -ON_EPSILON / 2 && back < -ON_EPSILON / 2)
+        {
+            stack[depth++] = node * 2 + 1;
+            node = tn.children[1];
+            continue;
+        }
+        if (fabs(front) <= ON_EPSILON && fabs(back) <= ON_EPSILON)
+        {
+            stack[depth] = node * 2;
+            const int first = TestLineProbe_r(tn.children[0], start, stop, linecontent, stack, depth + 1, out, outdepth);
+            if (first == CONTENTS_SOLID)
+                return CONTENTS_SOLID;
+            stack[depth] = node * 2 + 1;
+            const int second = TestLineProbe_r(tn.children[1], start, stop, linecontent, stack, depth + 1, out, outdepth);
+            return second == CONTENTS_SOLID ? CONTENTS_SOLID :
+                (first == CONTENTS_SKY || second == CONTENTS_SKY ? CONTENTS_SKY : CONTENTS_EMPTY);
+        }
+        const int side = (front - back) < 0;
+        const int near_child = tn.children[side], far_child = tn.children[!side];
+        stack[depth] = node * 2 + side;
+        if (near_child < 0)
+        {
+            if (near_child == CONTENTS_SOLID || near_child == CONTENTS_SKY)
+            {
+                ++depth;
+                node = near_child;
+                break;
+            }
+            if (linecontent && linecontent != near_child)
+            {
+                outdepth = 0;
+                return CONTENTS_SOLID;
+            }
+            linecontent = near_child;
+        }
+        if (near_child >= 0 || far_child >= 0)
+        {
+            float frac = front / (front - back);
+            if (frac < 0) frac = 0;
+            if (frac > 1) frac = 1;
+            vec3_t mid;
+            for (int k = 0; k < 3; ++k)
+                mid[k] = start[k] + (stop[k] - start[k]) * frac;
+            if (near_child >= 0)
+            {
+                const int result = TestLineProbe_r(near_child, start, mid, linecontent, stack, depth + 1, out, outdepth);
+                if (result != CONTENTS_EMPTY)
+                    return result;
+            }
+            VectorCopy(mid, start);
+        }
+        stack[depth++] = node * 2 + !side;
+        node = far_child;
     }
-    if (depth >= MAX_PROBE_DEPTH)
+    if (node == linecontent)
+        return CONTENTS_EMPTY;
+    if (node == CONTENTS_SOLID || node == CONTENTS_SKY)
+    {
+        memcpy(out, stack, depth * sizeof(int));
+        outdepth = depth;
+        return node;
+    }
+    if (linecontent)
     {
         outdepth = 0;
-        return CONTENTS_SOLID;              // too deep to record: no proof, the caller traces
+        return CONTENTS_SOLID;
     }
-    const tnode_t* tnode = &tnodes[node];
-    float front, back;
-    switch (tnode->type)
-    {
-    case plane_x:
-        front = start[0] - tnode->dist;
-        back = stop[0] - tnode->dist;
-        break;
-    case plane_y:
-        front = start[1] - tnode->dist;
-        back = stop[1] - tnode->dist;
-        break;
-    case plane_z:
-        front = start[2] - tnode->dist;
-        back = stop[2] - tnode->dist;
-        break;
-    default:
-        front = (start[0] * tnode->normal[0] + start[1] * tnode->normal[1] + start[2] * tnode->normal[2]) - tnode->dist;
-        back = (stop[0] * tnode->normal[0] + stop[1] * tnode->normal[1] + stop[2] * tnode->normal[2]) - tnode->dist;
-        break;
-    }
-    if (front > ON_EPSILON/2 && back > ON_EPSILON/2)
-    {
-        stack[depth] = node * 2;
-        return TestLineProbe_r (tnode->children[0], start, stop, linecontent, stack, depth + 1, out, outdepth);
-    }
-    if (front < -ON_EPSILON/2 && back < -ON_EPSILON/2)
-    {
-        stack[depth] = node * 2 + 1;
-        return TestLineProbe_r (tnode->children[1], start, stop, linecontent, stack, depth + 1, out, outdepth);
-    }
-    if (fabs(front) <= ON_EPSILON && fabs(back) <= ON_EPSILON)
-    {
-        stack[depth] = node * 2;
-        int r1 = TestLineProbe_r (tnode->children[0], start, stop, linecontent, stack, depth + 1, out, outdepth);
-        if (r1 == CONTENTS_SOLID)
-            return CONTENTS_SOLID;
-        stack[depth] = node * 2 + 1;
-        int r2 = TestLineProbe_r (tnode->children[1], start, stop, linecontent, stack, depth + 1, out, outdepth);
-        if (r2 == CONTENTS_SOLID)
-            return CONTENTS_SOLID;
-        if (r1 == CONTENTS_SKY || r2 == CONTENTS_SKY)
-            return CONTENTS_SKY;
-        return CONTENTS_EMPTY;
-    }
-    int side = (front - back) < 0;
-    float frac = front / (front - back);
-    if (frac < 0) frac = 0;
-    if (frac > 1) frac = 1;
-    vec3_t mid;
-    mid[0] = start[0] + (stop[0] - start[0]) * frac;
-    mid[1] = start[1] + (stop[1] - start[1]) * frac;
-    mid[2] = start[2] + (stop[2] - start[2]) * frac;
-    stack[depth] = node * 2 + side;
-    int r = TestLineProbe_r (tnode->children[side], start, mid, linecontent, stack, depth + 1, out, outdepth);
-    if (r != CONTENTS_EMPTY)
-        return r;
-    stack[depth] = node * 2 + !side;
-    return TestLineProbe_r (tnode->children[!side], mid, stop, linecontent, stack, depth + 1, out, outdepth);
+    linecontent = node;
+    return CONTENTS_EMPTY;
 }
 
-bool            TestBeamBlocked(const double (*a)[3], int na, const double (*b)[3], int nb, const vec3_t probestart, const vec3_t probestop)
+// For the common fan of eight rays ending at one light, clip each ray's
+// interval as we visit a plane. No MAX_PROBE_DEPTH x 8 scratch tables, and
+// the first empty interval stops the proof.
+static bool BeamBlockedAtLight(const double (*a)[3], int na, const double b[3], const int *path, int pathlen, double margin)
 {
-    int stack[MAX_PROBE_DEPTH];
-    int path[MAX_PROBE_DEPTH];
-    int pathlen = 0;
-    int linecontent = 0;
-    const int r = TestLineProbe_r (0, probestart, probestop, linecontent, stack, 0, path, pathlen);
-    if ((r != CONTENTS_SOLID && r != CONTENTS_SKY) || pathlen == 0)
+    double t0[8] = {}, t1[8] = {1,1,1,1,1,1,1,1};
+    for (int i = 0; i < pathlen; ++i)
     {
-        return false;
+        const tnode_t* tn = &tnodes[path[i] >> 1];
+        const double side = (path[i] & 1) ? -1.0 : 1.0;
+        auto distance = [&](const double p[3])
+        {
+            const double d = tn->type < plane_anyx ? p[tn->type] : DotProduct(p, tn->normal);
+            return side * (d - tn->dist) - margin;
+        };
+        const double gb = distance(b);
+        for (int k = 0; k < na; ++k)
+        {
+            const double ga = distance(a[k]);
+            if (ga <= 0)
+            {
+                if (gb <= 0) return false;
+                t0[k] = qmax(t0[k], ga / (ga - gb));
+            }
+            else if (gb <= 0)
+                t1[k] = qmin(t1[k], ga / (ga - gb));
+            if (!(t0[k] < t1[k])) return false;
+        }
     }
-    double size = 0;
-    for (int k = 0; k < na; k++)
-    {
-        size = qmax (size, fabs (a[k][0]) + fabs (a[k][1]) + fabs (a[k][2]));
-    }
-    for (int k = 0; k < nb; k++)
-    {
-        size = qmax (size, fabs (b[k][0]) + fabs (b[k][1]) + fabs (b[k][2]));
-    }
-    const double margin = ON_EPSILON + 4e-6 * size;
+    return true;
+}
+
+// The transfer-matrix proof needs both sets of corners. Keep its large
+// scratch arrays out of the per-light stack frame.
+static bool BeamBlockedBetweenHulls(const double (*a)[3], int na, const double (*b)[3], int nb,
+                                    const int *path, int pathlen, double margin)
+{
     // each corner's distance to each plane of the path, signed so that the
     // leaf's side is positive and shrunk by the margin
     double da[MAX_PROBE_DEPTH][8], db[MAX_PROBE_DEPTH][8];
-    if (na > 8 || nb > 8)
-    {
-        return false;
-    }
     for (int i = 0; i < pathlen; i++)
     {
         const tnode_t* tnode = &tnodes[path[i] >> 1];
@@ -1398,6 +1587,25 @@ bool            TestBeamBlocked(const double (*a)[3], int na, const double (*b)[
     return true;
 }
 
+static bool BeamBlockedOnPath(const double (*a)[3], int na, const double (*b)[3], int nb, const int *path, int pathlen)
+{
+    if (!pathlen || na <= 0 || nb <= 0 || na > 8 || nb > 8)
+        return false;
+    double size = 0;
+    for (int k = 0; k < na; k++)
+    {
+        size = qmax (size, fabs (a[k][0]) + fabs (a[k][1]) + fabs (a[k][2]));
+    }
+    for (int k = 0; k < nb; k++)
+    {
+        size = qmax (size, fabs (b[k][0]) + fabs (b[k][1]) + fabs (b[k][2]));
+    }
+    const double margin = ON_EPSILON + 4e-6 * size;
+    if (nb == 1)
+        return BeamBlockedAtLight(a, na, b[0], path, pathlen, margin);
+    return BeamBlockedBetweenHulls(a, na, b, nb, path, pathlen, margin);
+}
+
 // =====================================================================================
 //  BeamRayBlocked
 //      TestLine (start, stop) != CONTENTS_EMPTY for one ray of a set whose rays
@@ -1416,17 +1624,17 @@ bool            BeamRayBlocked(const vec3_t start, const vec3_t stop, signed cha
     {
         return true;
     }
-    const bool blocked = TestLine (start, stop) != CONTENTS_EMPTY;
-    if (blocked && (*state == BEAM_UNTRIED || *state == BEAM_NOTCLEAR))
-    {
-        *state = TestBeamBlocked (a, na, b, nb, start, stop)? BEAM_BLOCKED:
-            *state == BEAM_UNTRIED? BEAM_NOTBLOCKED: BEAM_MIXED;
-    }
-    else if (!blocked && (*state == BEAM_UNTRIED || *state == BEAM_NOTBLOCKED))
-    {
-        *state = TestBeamClear (a, na, b, nb, BEAM_BUDGET)? BEAM_CLEAR:
-            *state == BEAM_UNTRIED? BEAM_NOTCLEAR: BEAM_MIXED;
-    }
+    if (*state != BEAM_UNTRIED)
+        return TestLine (start, stop) != CONTENTS_EMPTY;
+    // The first ray is already a counterexample to the opposite proof.
+    // Keep its blocking path rather than clipping the segment a second time.
+    int stack[MAX_PROBE_DEPTH], path[MAX_PROBE_DEPTH];
+    int pathlen = 0, linecontent = 0;
+    const bool blocked = TestLineProbe_r (0, start, stop, linecontent, stack, 0, path, pathlen) != CONTENTS_EMPTY;
+    if (blocked)
+        *state = BeamBlockedOnPath(a, na, b, nb, path, pathlen) ? BEAM_BLOCKED : BEAM_MIXED;
+    else
+        *state = TestBeamClear (a, na, b, nb, BEAM_BUDGET) ? BEAM_CLEAR : BEAM_MIXED;
     return blocked;
 }
 

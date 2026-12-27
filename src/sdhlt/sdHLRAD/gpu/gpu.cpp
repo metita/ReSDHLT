@@ -34,8 +34,10 @@
 #include "spirv/gather_f32_d128_spirv.h"
 #include "spirv/gather_f32_d192_spirv.h"
 #include "spirv/gather_f32_s1_d32_spirv.h"
+#include "spirv/gather_parallel_spirv.h"
 #include "spirv/formfactor_spirv.h" // generated: g_formfactor_spirv[]
 #include "spirv/bounce_spirv.h"     // generated: g_bounce_spirv[]
+#include "spirv/ao_parallel_spirv.h"
 #include "spirv/ao_spirv.h"         // generated: g_ao_spirv[]
 
 // vulkan host plumbing for the gpu lighting backend the loader is opened
@@ -142,10 +144,12 @@ namespace rad
                 VkDescriptorSetLayout ao_set_layout = VK_NULL_HANDLE;
                 VkPipelineLayout ao_pipeline_layout = VK_NULL_HANDLE;
                 VkPipeline ao_pipeline = VK_NULL_HANDLE;
+                bool ao_parallel = false;
 
                 bool has_float64 = false;
                 int gather_f32_depth = 0;   // stack depth the cached kernel was built for
                 bool gather_f32_single_style = false;
+                bool gather_parallel = false;
                 int gather_pcf = 1;
                 int gather_f32_pcf = 1;
                 int gather_f32_fallback_pcf = 1;
@@ -994,7 +998,7 @@ namespace rad
             }
 
             bool ensure_gather_pipeline_locked(bool float_normalize, int tree_depth, bool single_style,
-                                               int32_t pcf, uint32_t width)
+                                               int32_t pcf, uint32_t width, bool parallel)
             {
                 if (float_normalize)
                 {
@@ -1005,7 +1009,8 @@ namespace rad
                     const int fast_depth = tree_depth > 32 ? 32 : tree_depth;
                     const bool use_s1 = single_style && (fast_depth <= 32);
                     const gather_variant s1_var = {32, g_gather_f32_s1_d32_spirv, g_gather_f32_s1_d32_spirv_size, "gather_f32_s1_d32"};
-                    const gather_variant *v = use_s1 ? &s1_var : pick_gather_variant(fast_depth);
+                    const gather_variant parallel_var = {32, g_gather_parallel_spirv, g_gather_parallel_spirv_size, "gather_parallel"};
+                    const gather_variant *v = parallel ? &parallel_var : use_s1 ? &s1_var : pick_gather_variant(fast_depth);
                     if (!v)
                     {
                         g.error = "gather_begin: bsp tree depth " + std::to_string(tree_depth)
@@ -1013,9 +1018,10 @@ namespace rad
                         return false;
                     }
                     if (!g.gather_f32_pipeline || g.gather_f32_depth != v->depth || g.gather_f32_single_style != use_s1
-                        || g.gather_f32_pcf != pcf || g.gather_f32_width != width)
+                        || g.gather_f32_pcf != pcf || g.gather_f32_width != width || g.gather_parallel != parallel)
                     {
                         g.gather_f32_pipeline = VK_NULL_HANDLE;
+                        g.gather_parallel = parallel;
                         g.gather_f32_depth = v->depth;
                         g.gather_f32_single_style = use_s1;
                         g.gather_f32_pcf = pcf;
@@ -1124,7 +1130,7 @@ namespace rad
         duty_metrics get_duty_metrics()
         {
             std::lock_guard<std::mutex> lock(g_mutex);
-            return { duty.active_seconds(), duty_sleep_seconds };
+            return { duty.active_seconds(), duty_sleep_seconds, duty.submissions(), duty.longest_seconds() };
         }
 
         std::string device_name()
@@ -1480,6 +1486,7 @@ namespace rad
                 const gather_variant *fallback_variant = nullptr;   // replay only if d32 really overflows
                 int32_t pcf = 1;                                   // identical specialization for both stages
                 uint32_t workgroup_width = 64;
+                bool parallel = false;
                 VkPipelineLayout pipeline_layout = VK_NULL_HANDLE; // (unowned)
                 uint32_t max_items = 0;
                 uint32_t max_near = 0;
@@ -1678,7 +1685,9 @@ namespace rad
                         break;
                     }
                 }
-                if (!ensure_device_locked() || !ensure_gather_pipeline_locked(float_normalize, depth, single_style, scene.pcf, width))
+                gsess.parallel = float_normalize && single_style && scene.parallel_lights;
+                if (!ensure_device_locked() || !ensure_gather_pipeline_locked(float_normalize, depth, single_style,
+                                                                               scene.pcf, width, gsess.parallel))
                     return false;
             }
 
@@ -1708,6 +1717,22 @@ namespace rad
                 }
                 vis_range[r * 2] = first;
                 vis_range[r * 2 + 1] = (uint32_t)vis_list.size() - first;
+                if (gsess.parallel)
+                {
+                    // Prefix entries are per visible leaf, not per light.
+                    // Keep the contiguous list of IDs for deep retries.
+                    const uint32_t count = vis_range[r * 2 + 1];
+                    vis_list.resize(vis_list.size() + count);
+                    uint32_t end = 0;
+                    for (uint32_t j = 0; j < count; ++j)
+                    {
+                        const uint32_t leaf = vis_list[first + j];
+                        vis_list[first + count + j] = leaf;
+                        end += scene.lightleafs[leaf].numlights;
+                        vis_list[first + j] = end;
+                    }
+                    vis_range[r * 2] += count;
+                }
             }
 
 
@@ -1784,7 +1809,8 @@ namespace rad
                 || !fits_ssbo(items_size, "work_items")
                 || !fits_ssbo(near_size, "near_pairs")
                 || !fits_ssbo(results_size, "results")
-                || ((uint64_t)max_chunk_items + width - 1u) / width > dev_props.limits.maxComputeWorkGroupCount[0])
+                || (gsess.parallel ? max_chunk_items : ((uint64_t)max_chunk_items + width - 1u) / width)
+                    > dev_props.limits.maxComputeWorkGroupCount[0])
             {
                 if (g.error.empty())
                     g.error = "gather_begin: dispatch exceeds maxComputeWorkGroupCount";
@@ -1944,7 +1970,8 @@ namespace rad
             g.fn.CmdPushConstants(g.command_buffer, gsess.pipeline_layout,
                                   VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
             const uint32_t wg_width = gsess.workgroup_width;
-            g.fn.CmdDispatch(g.command_buffer, ((uint32_t)count + wg_width - 1u) / wg_width, 1, 1);
+            g.fn.CmdDispatch(g.command_buffer, gsess.parallel ? (uint32_t)count :
+                             ((uint32_t)count + wg_width - 1u) / wg_width, 1, 1);
 
             VkMemoryBarrier to_copy = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
             to_copy.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -2550,12 +2577,22 @@ namespace rad
             };
             ao_session aosess;
 
-            bool ensure_ao_pipeline_locked()
+            bool ensure_ao_pipeline_locked(size_t directions)
             {
+                const bool parallel = ao_parallel_rays(directions);
                 if (g.ao_pipeline)
+                {
+                    if (g.ao_parallel != parallel)
+                    {
+                        g.error = "ao_begin: AO kernel changed within one map";
+                        return false;
+                    }
                     return true;
+                }
+                g.ao_parallel = parallel;
                 return ensure_descriptor_pool_locked()
-                    && create_compute_pipeline(g_ao_spirv, g_ao_spirv_size, 5, 28,
+                    && create_compute_pipeline(g.ao_parallel ? g_ao_parallel_spirv : g_ao_spirv,
+                                               g.ao_parallel ? g_ao_parallel_spirv_size : g_ao_spirv_size, 5, 28,
                                                "ao", g.ao_set_layout,
                                                g.ao_pipeline_layout, g.ao_pipeline);
             }
@@ -2583,6 +2620,41 @@ namespace rad
             }
         }
 
+        bool ao_parallel_rays(size_t directions)
+        {
+            // The shared array in ao.comp covers up to AO level 5. For
+            // smaller hemispheres a lane per sample avoids three barriers.
+            const char *policy = std::getenv("SDHLT_GPU_PARALLEL_AO");
+            return directions <= 1026 && (policy && *policy ? *policy == '1' : directions >= 258);
+        }
+
+        // The six axial receivers share exact cosine weights for the whole
+        // map. Store the positive hemisphere in the original ray order. Each
+        // header is (first vec4, count, sum, unused) after the original table.
+        static std::vector<float> axial_ao_tables(const std::vector<float> &normals)
+        {
+            std::vector<float> table = normals;
+            table.resize(normals.size() + 6 * 4);
+            for (int face = 0; face < 6; ++face)
+            {
+                const size_t header = normals.size() + face * 4;
+                const size_t start = table.size() / 4;
+                float total = 0;
+                for (size_t i = 0; i < normals.size(); i += 4)
+                {
+                    const float d = normals[i + face / 2] * ((face & 1) ? -1.0f : 1.0f);
+                    if (d <= 0.00001f) continue; // NORMAL_EPSILON in trace_lib.glsl
+                    table.insert(table.end(), &normals[i], &normals[i+3]);
+                    table.push_back(d * normals[i+3]);
+                    total += table.back();
+                }
+                table[header] = (float)start;
+                table[header+1] = (float)(table.size() / 4 - start);
+                table[header+2] = total;
+            }
+            return table;
+        }
+
         bool ao_begin(const gather_scene &scene, bool use_models,
                       const std::vector<float> &ao_normals,
                       uint32_t max_samples)
@@ -2591,16 +2663,18 @@ namespace rad
             if (g.quarantined)
                 return false;
             ao_end_locked();
-            if (!ensure_device_locked() || !ensure_ao_pipeline_locked())
+            if (!ensure_device_locked() || !ensure_ao_pipeline_locked(ao_normals.size() / 4))
                 return false;
             const auto &tnodes = scene.tnodes;
-            if (tnodes.empty() || ao_normals.empty() || max_samples == 0)
+            if (tnodes.empty() || ao_normals.empty() || ao_normals.size() % 4 || max_samples == 0)
             {
                 g.error = "ao_begin: empty input";
                 return false;
             }
             const VkDeviceSize sample_size = (VkDeviceSize)max_samples * sizeof(ao_sample);
             const VkDeviceSize out_size = (VkDeviceSize)max_samples * sizeof(float);
+            const auto axial = g.ao_parallel ? axial_ao_tables(ao_normals) : std::vector<float>{};
+            const auto &directions = g.ao_parallel ? axial : ao_normals;
             // Offsets in the packed BVH are absolute. Keep the original prefix and
             // bind the same layout as gather.comp for the lifetime of the AO pass.
             aosess.studio_box_ofs = use_models ? scene.studio_box_ofs : 0;
@@ -2610,10 +2684,10 @@ namespace rad
             const VkDeviceSize ao_max_ssbo = ao_props.limits.maxStorageBufferRange;
             if ((VkDeviceSize)geometry_size > ao_max_ssbo
                 || (VkDeviceSize)tnodes.size() * sizeof(tnode_gpu) > ao_max_ssbo
-                || (VkDeviceSize)ao_normals.size() * sizeof(float) > ao_max_ssbo
+                || (VkDeviceSize)directions.size() * sizeof(float) > ao_max_ssbo
                 || sample_size > ao_max_ssbo
                 || out_size > ao_max_ssbo
-                || ((uint64_t)max_samples + 63u) / 64u > ao_props.limits.maxComputeWorkGroupCount[0])
+                || (g.ao_parallel ? max_samples : ((uint64_t)max_samples + 63u) / 64u) > ao_props.limits.maxComputeWorkGroupCount[0])
             {
                 g.error = "ao_begin: scene exceeds device storage buffer or workgroup limits";
                 return false;
@@ -2663,8 +2737,8 @@ namespace rad
                                                   tnodes.size() * sizeof(tnode_gpu),
                                                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                                                   "ao_begin tnodes")
-                && upload_device_buffer_locked(aosess.normal_buf, ao_normals.data(),
-                                               ao_normals.size() * sizeof(float),
+                && upload_device_buffer_locked(aosess.normal_buf, directions.data(),
+                                               directions.size() * sizeof(float),
                                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                                                "ao_begin normals")
                 && create_host_buffer(aosess.sample_buf, sample_size)
@@ -2776,7 +2850,7 @@ namespace rad
                                        g.ao_pipeline_layout, 0, 1, &aosess.set, 0, nullptr);
             g.fn.CmdPushConstants(g.command_buffer, g.ao_pipeline_layout,
                                   VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-            g.fn.CmdDispatch(g.command_buffer, ((uint32_t)count + 63) / 64, 1, 1);
+            g.fn.CmdDispatch(g.command_buffer, g.ao_parallel ? (uint32_t)count : ((uint32_t)count + 63) / 64, 1, 1);
 
             VkMemoryBarrier to_copy = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
             to_copy.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;

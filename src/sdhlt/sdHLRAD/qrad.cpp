@@ -2730,6 +2730,11 @@ struct gpu_bounce_state_t
 
 static bool PrepareGpuBounce(gpu_bounce_state_t& state)
 {
+    // Draft runs just one iteration. The host already owns the transfer
+    // lists, so automatic mode avoids converting and uploading them once.
+    if (g_gpu_auto && g_numbounce == 1 && !g_gpu_bounces)
+        return false;
+
     // Float accumulation may round a byte differently across iterations.
     // Multi-bounce GPU accumulation therefore requires explicit opt-in.
     if (!g_numbounce || (g_numbounce > 1 && (!g_gpu_bounces || g_dumppatches))
@@ -3602,10 +3607,17 @@ static void     RadWorld()
 		const int reused = RadCpuFaceCacheBegin ();
 		if (reused < g_numfaces)
 		{
+#ifdef SDHLT_GPU
+			GpuHybridAOStart ();
+#endif
 			RadEnsurePositionMaps (reused > 0 && reused >= g_numfaces / 4);
 			NamedRunThreadsOnIndividual(g_numfaces, g_estimate, BuildFacelights);
 		}
+#ifdef SDHLT_GPU
+		RadCpuFaceCacheEnd (GpuHybridAOEnd ());
+#else
 		RadCpuFaceCacheEnd ();
+#endif
 	}
     const double gatherEnd = g_profile ? I_FloatTime() : 0.0;
     if (g_workbench)
@@ -5105,9 +5117,9 @@ int             main(const int argc, char** argv)
 		{
 			if (++i >= argc)
 				Error ("Expected a percentage after -gpuduty (1 to 100)");
-			char *end = nullptr;
-			const long percent = strtol (argv[i], &end, 10);
-			if (*end || percent < 1 || percent > 100)
+			char *tail = nullptr;
+			const long percent = strtol (argv[i], &tail, 10);
+			if (*tail || percent < 1 || percent > 100)
 				Error ("Expected an integer from 1 to 100 for -gpuduty");
 			g_gpu_duty = (int)percent;
 		}
@@ -5458,8 +5470,9 @@ int             main(const int argc, char** argv)
     if (g_profile && g_gpu && g_gpu_duty < 100)
     {
         const auto metrics = rad::gpu::get_duty_metrics();
-        Log("[PROF] Vulkan duty target %d%%, submit-to-fence %.6fs, pacing sleep %.6fs\n",
-            g_gpu_duty, metrics.active_seconds, metrics.sleep_seconds);
+        Log("[PROF] Vulkan duty target %d%%, submit-to-fence %.6fs, pacing sleep %.6fs, "
+            "%zu submissions, longest %.3fms\n", g_gpu_duty, metrics.active_seconds, metrics.sleep_seconds,
+            metrics.submissions, metrics.longest_seconds * 1000.0);
     }
 #endif
 	FreeStudioModels(); //seedee

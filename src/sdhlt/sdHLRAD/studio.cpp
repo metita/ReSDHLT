@@ -29,9 +29,141 @@ static vec3_t g_studio_global_mins;
 static vec3_t g_studio_global_maxs;
 static bool   g_studio_bounds_valid = false;
 
+namespace
+{
+// The mesh BVHs only accelerate rays that already reached a model. Index
+// their padded boxes too, without changing model IDs, cache keys or GPU data.
+// Nodes are in preorder, so a miss can skip a subtree without a ray stack.
+struct StudioBoundsNode
+{
+	vec3_t mins, maxs;
+	int model; // -1 on internal nodes
+	int skip;
+};
+
+// One leaf per model, with at least two children per internal node.
+StudioBoundsNode studio_nodes[2 * MAX_MODELS - 1];
+int studio_node_count = 0;
+
+void BuildStudioNode( int *begin, int *end )
+{
+	StudioBoundsNode &node = studio_nodes[studio_node_count++];
+	VectorCopy( g_studio_mins[*begin], node.mins );
+	VectorCopy( g_studio_maxs[*begin], node.maxs );
+	for( int *it = begin + 1; it < end; ++it )
+	{
+		for( int k = 0; k < 3; ++k )
+		{
+			node.mins[k] = std::min( node.mins[k], g_studio_mins[*it][k] );
+			node.maxs[k] = std::max( node.maxs[k], g_studio_maxs[*it][k] );
+		}
+	}
+
+	node.model = end - begin == 1 ? *begin : -1;
+	if( end - begin > 4 )
+	{
+		int axis = 0;
+		for( int k = 1; k < 3; ++k )
+			if( node.maxs[k] - node.mins[k] > node.maxs[axis] - node.mins[axis] )
+				axis = k;
+		int *mid = begin + (end - begin) / 2;
+		std::nth_element( begin, mid, end, [axis]( int a, int b )
+		{
+			return g_studio_mins[a][axis] + g_studio_maxs[a][axis]
+			     < g_studio_mins[b][axis] + g_studio_maxs[b][axis];
+		} );
+		BuildStudioNode( begin, mid );
+		BuildStudioNode( mid, end );
+	}
+	else if( node.model < 0 )
+	{
+		// Small groups need just their own boxes, no extra binary levels.
+		for( int *it = begin; it < end; ++it )
+			BuildStudioNode( it, it + 1 );
+	}
+	node.skip = studio_node_count;
+}
+
+// Studio queries only ask whether ANY model matches. An internal box can
+// reject a group but only the original leaf test may report a hit.
+template<typename Intersects, typename TestModel>
+inline bool AnyStudioHit( const Intersects &intersects, const TestModel &test_model )
+{
+	for( int i = 0; i < studio_node_count; )
+	{
+		const StudioBoundsNode &node = studio_nodes[i];
+		if( !intersects( node.mins, node.maxs ) )
+		{
+			i = node.skip;
+			continue;
+		}
+		if( node.model >= 0 && test_model( node.model ) )
+			return true;
+		++i;
+	}
+	return false;
+}
+
+bool StudioOverlap( const vec3_t lo, const vec3_t hi, vec_t pad )
+{
+	vec3_t mins, maxs;
+	for( int k = 0; k < 3; ++k )
+	{
+		mins[k] = lo[k] - pad;
+		maxs[k] = hi[k] + pad;
+	}
+	return AnyStudioHit( [&]( const vec3_t bmins, const vec3_t bmaxs )
+	{
+		return maxs[0] >= bmins[0] && mins[0] <= bmaxs[0]
+		    && maxs[1] >= bmins[1] && mins[1] <= bmaxs[1]
+		    && maxs[2] >= bmins[2] && mins[2] <= bmaxs[2];
+	}, []( int ){ return true; } );
+}
+
+// Keep the original float slab test, but divide only once per ray and axis.
+struct StudioSegment
+{
+	const vec_t *origin;
+	float inv[3];
+	bool parallel[3];
+
+	StudioSegment( const vec_t *p1, const vec_t *p2 ) : origin( p1 )
+	{
+		for( int k = 0; k < 3; ++k )
+		{
+			const float d = (float)( p2[k] - p1[k] );
+			parallel[k] = fabs( d ) < 1e-8f;
+			inv[k] = parallel[k] ? 0.0f : 1.0f / d;
+		}
+	}
+
+	bool operator()( const vec3_t mins, const vec3_t maxs ) const
+	{
+		float tmin = 0.0f, tmax = 1.0f;
+		for( int k = 0; k < 3; ++k )
+		{
+			if( parallel[k] )
+			{
+				if( origin[k] < mins[k] || origin[k] > maxs[k] )
+					return false;
+				continue;
+			}
+			float t0 = ( (float)mins[k] - (float)origin[k] ) * inv[k];
+			float t1 = ( (float)maxs[k] - (float)origin[k] ) * inv[k];
+			if( t0 > t1 ) std::swap( t0, t1 );
+			if( t0 > tmin ) tmin = t0;
+			if( t1 < tmax ) tmax = t1;
+			if( tmin > tmax ) return false;
+		}
+		return true;
+	}
+};
+}
+
 static void BuildStudioBounds( void )
 {
-	g_studio_bounds_valid = false;
+	studio_node_count = 0;
+	int ids[MAX_MODELS], count = 0;
 	VectorFill( g_studio_global_mins,  99999999.0f );
 	VectorFill( g_studio_global_maxs, -99999999.0f );
 
@@ -51,38 +183,11 @@ static void BuildStudioBounds( void )
 			if( g_studio_mins[i][k] < g_studio_global_mins[k] ) g_studio_global_mins[k] = g_studio_mins[i][k];
 			if( g_studio_maxs[i][k] > g_studio_global_maxs[k] ) g_studio_global_maxs[k] = g_studio_maxs[i][k];
 		}
-		g_studio_bounds_valid = true;
+		ids[count++] = i;
 	}
-}
-
-static inline bool SegmentIntersectsAABB( const vec_t* p1, const vec_t* p2, const vec3_t mins, const vec3_t maxs )
-{
-	float tmin = 0.0f;
-	float tmax = 1.0f;
-	for( int k = 0; k < 3; k++ )
-	{
-		const float d = (float)( p2[k] - p1[k] );
-		if( fabs( d ) < 1e-8f )
-		{
-			if( p1[k] < mins[k] || p1[k] > maxs[k] )
-				return false;
-		}
-		else
-		{
-			const float inv = 1.0f / d;
-			float t0 = ( (float)mins[k] - (float)p1[k] ) * inv;
-			float t1 = ( (float)maxs[k] - (float)p1[k] ) * inv;
-			if( t0 > t1 )
-			{
-				const float tmp = t0; t0 = t1; t1 = tmp;
-			}
-			if( t0 > tmin ) tmin = t0;
-			if( t1 < tmax ) tmax = t1;
-			if( tmin > tmax )
-				return false;
-		}
-	}
-	return true;
+	g_studio_bounds_valid = count > 0;
+	if( g_studio_bounds_valid )
+		BuildStudioNode( ids, ids + count );
 }
 
 int ExportStudioBoxes( float *out6, int max_boxes )
@@ -564,37 +669,8 @@ bool ExportStudioBVH( std::vector<float> &out )
 
 bool StudioSphereNearAny( const vec3_t center, vec_t radius )
 {
-	if( g_studio_bounds_valid )
-	{
-		bool in_global = true;
-		for( int k = 0; k < 3; k++ )
-		{
-			if( center[k] + radius < g_studio_global_mins[k] || center[k] - radius > g_studio_global_maxs[k] )
-			{
-				in_global = false;
-				break;
-			}
-		}
-		if( in_global )
-		{
-			for( int i = 0; i < num_models; i++ )
-			{
-				if( !models[i].mesh.GetMesh() )
-					continue;
-				if( center[0] + radius >= g_studio_mins[i][0] && center[0] - radius <= g_studio_maxs[i][0]
-					&& center[1] + radius >= g_studio_mins[i][1] && center[1] - radius <= g_studio_maxs[i][1]
-					&& center[2] + radius >= g_studio_mins[i][2] && center[2] - radius <= g_studio_maxs[i][2] )
-				{
-					return true;
-				}
-			}
-		}
-	}
-	if( OpaqueSphereNearAny( center, radius ))
-	{
-		return true;
-	}
-	return false;
+	return ( g_studio_bounds_valid && StudioOverlap( center, center, radius ) )
+	    || OpaqueSphereNearAny( center, radius );
 }
 
 char g_moddir[_MAX_PATH] = "";	// -moddir
@@ -1240,6 +1316,7 @@ void FreeStudioModels( void )
 	memset( models, 0, sizeof( models ));
 	num_models = 0;
 	g_studio_bounds_valid = false;
+	studio_node_count = 0;
 }
 
 void MoveBounds( const vec3_t start, const vec3_t mins, const vec3_t maxs, const vec3_t end, vec3_t outmins, vec3_t outmaxs )
@@ -1259,17 +1336,82 @@ void MoveBounds( const vec3_t start, const vec3_t mins, const vec3_t maxs, const
 	}
 }
 
-bool TestSegmentAgainstStudioList( const vec_t* p1, const vec_t* p2 )
+void StudioBeamCandidates( const vec3_t lo, const vec3_t hi, const vec3_t target, studio_candidates_t &out )
+{
+	out.count = 0;
+	if( !g_studio_bounds_valid ) return;
+	// At t from the light, the entire beam fits in target + t * [lo-target, hi-target].
+	// Intersect that interval against each slab. Reject only when there is no
+	// common t. The extra unit covers float rounding in StudioSegment.
+	const auto intersects = [&]( const vec3_t mins, const vec3_t maxs )
+	{
+		double near_t = 0, far_t = 1;
+		for( int k = 0; k < 3; ++k )
+		{
+			const double origin = target[k];
+			const double u = hi[k] - origin, v = lo[k] - origin;
+			const double a = mins[k] - origin - 1, b = maxs[k] - origin + 1;
+			if( a > 0 )
+			{
+				if( u < a ) return false;
+				near_t = qmax( near_t, a / u );
+			}
+			else if( u < a )
+				far_t = qmin( far_t, a / u );
+			if( b < 0 )
+			{
+				if( v > b ) return false;
+				near_t = qmax( near_t, b / v );
+			}
+			else if( v > b )
+				far_t = qmin( far_t, b / v );
+			if( near_t > far_t ) return false;
+		}
+		return true;
+	};
+	AnyStudioHit( intersects, [&]( int i )
+	{
+		// A single prop can cover a room even if none of its triangles
+		// crosses this beam. Only SHADOW_NORMAL uses a geometric ray
+		// through the mesh tree. Keep swept-box modes conservative.
+		const mmesh_t *mesh = models[i].mesh.GetMesh();
+		if( !mesh )
+			return false;
+		if( mesh->nodes && mesh->trace_mode == SHADOW_NORMAL )
+		{
+			const uint end = mesh->nodes[0].skip;
+			uint n = 0;
+			for( int budget = 64; n < end && budget > 0; --budget )
+			{
+				const mesh_bvh_node_t &node = mesh->nodes[n];
+				if( !intersects( node.mins, node.maxs ) )
+					n = node.skip;
+				else if( node.count )
+					break;
+				else
+					++n;
+			}
+			if( n == end )
+				return false;
+		}
+		if( out.count == sizeof(out.models) / sizeof(out.models[0]) )
+		{
+			out.count = -1;
+			return true;
+		}
+		out.models[out.count++] = (unsigned short)i;
+		return false;
+	} );
+}
+
+bool TestSegmentAgainstStudioList( const vec_t* p1, const vec_t* p2, const studio_candidates_t *candidates )
 {
 	if( !num_models || !g_studio_bounds_valid ) return false; // easy out
-	if( !SegmentIntersectsAABB( p1, p2, g_studio_global_mins, g_studio_global_maxs ))
-		return false;
-
-	for( int i = 0; i < num_models; i++ )
+	const StudioSegment segment( p1, p2 );
+	TraceMesh trm;
+	bool ready = false;
+	const auto test = [&]( int i )
 	{
-		if( !SegmentIntersectsAABB( p1, p2, g_studio_mins[i], g_studio_maxs[i] ))
-			continue;
-
 		model_t *m = &models[i];
 
 		if( m->has_lightspot )
@@ -1279,45 +1421,37 @@ bool TestSegmentAgainstStudioList( const vec_t* p1, const vec_t* p2 )
 			VectorSubtract( p1, m->lightspot, d1 );
 			VectorSubtract( p2, m->lightspot, d2 );
 			if( DotProduct( d1, d1 ) < r2 || DotProduct( d2, d2 ) < r2 )
-				continue; // the texel the game lights this model from
+				return false; // the texel the game lights this model from
 		}
 
 		mmesh_t *pMesh = m->mesh.GetMesh();
 
 		if( !pMesh )
-			continue;
+			return false;
 
-		TraceMesh	trm;	// a name like Doom3 :-)
-
+		if( !ready )
+		{
+			trm.SetupTrace( p1, vec3_origin, vec3_origin, p2 );
+			ready = true;
+		}
 		trm.SetTraceModExtradata( m->extradata );
 		trm.SetTraceMesh( pMesh );
-		trm.SetupTrace( p1, vec3_origin, vec3_origin, p2 );
-
-		if( trm.DoTrace())
-			return true; // we hit studio model
+		return trm.DoTrace();
+	};
+	if( !candidates || candidates->count < 0 )
+		return AnyStudioHit( segment, test );
+	for( int k = 0; k < candidates->count; ++k )
+	{
+		const int i = candidates->models[k];
+		if( segment( g_studio_mins[i], g_studio_maxs[i] ) && test( i ) )
+			return true;
 	}
-
 	return false;
 }
 
 bool StudioBoxIntersectsAABB( const vec3_t lo, const vec3_t hi )
 {
-	if( !num_models || !g_studio_bounds_valid )
-		return false;
-	if( hi[0] + 1.0f < g_studio_global_mins[0] || lo[0] - 1.0f > g_studio_global_maxs[0]
-		|| hi[1] + 1.0f < g_studio_global_mins[1] || lo[1] - 1.0f > g_studio_global_maxs[1]
-		|| hi[2] + 1.0f < g_studio_global_mins[2] || lo[2] - 1.0f > g_studio_global_maxs[2] )
-		return false;
-	for( int i = 0; i < num_models; i++ )
-	{
-		if( !models[i].mesh.GetMesh() )
-			continue;
-		if( hi[0] + 1.0f >= g_studio_mins[i][0] && lo[0] - 1.0f <= g_studio_maxs[i][0]
-			&& hi[1] + 1.0f >= g_studio_mins[i][1] && lo[1] - 1.0f <= g_studio_maxs[i][1]
-			&& hi[2] + 1.0f >= g_studio_mins[i][2] && lo[2] - 1.0f <= g_studio_maxs[i][2] )
-			return true;
-	}
-	return false;
+	return g_studio_bounds_valid && StudioOverlap( lo, hi, 1.0f );
 }
 
 bool StudioRayBoxMayHit( const vec3_t tile_min, const vec3_t tile_max, const vec3_t ray_vec, double max_t )
@@ -1330,7 +1464,8 @@ bool StudioRayBoxMayHit( const vec3_t tile_min, const vec3_t tile_max, const vec
 		(vec_t)( ray_vec[1] * max_t ),
 		(vec_t)( ray_vec[2] * max_t )
 	};
-	auto hits_box = [&]( const vec3_t bmins, const vec3_t bmaxs ) -> bool
+	const StudioSegment segment( zero, ray_end );
+	return AnyStudioHit( [&]( const vec3_t bmins, const vec3_t bmaxs )
 	{
 		const vec3_t emin = {
 			bmins[0] - tile_max[0] - 1.0f,
@@ -1342,16 +1477,6 @@ bool StudioRayBoxMayHit( const vec3_t tile_min, const vec3_t tile_max, const vec
 			bmaxs[1] - tile_min[1] + 1.0f,
 			bmaxs[2] - tile_min[2] + 1.0f
 		};
-		return SegmentIntersectsAABB( zero, ray_end, emin, emax );
-	};
-	if( !hits_box( g_studio_global_mins, g_studio_global_maxs ))
-		return false;
-	for( int i = 0; i < num_models; i++ )
-	{
-		if( !models[i].mesh.GetMesh() )
-			continue;
-		if( hits_box( g_studio_mins[i], g_studio_maxs[i] ))
-			return true;
-	}
-	return false;
+		return segment( emin, emax );
+	}, []( int ){ return true; } );
 }

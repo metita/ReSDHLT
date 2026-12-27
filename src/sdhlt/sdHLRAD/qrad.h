@@ -563,7 +563,7 @@ extern void     EnsureSkyParents (int level);
 extern void     BuildFacelights(int facenum);
 extern void     RadCpuFaceCacheArguments(int argc, char **argv);
 extern int      RadCpuFaceCacheBegin();
-extern void     RadCpuFaceCacheEnd();
+extern void     RadCpuFaceCacheEnd(bool cacheable = true);
 extern unsigned long RadCpuCacheProcessId();
 extern bool     RadPublishCpuCacheFile(const char* temporary, const char* destination);
 extern bool     RadSpaceForFaceCache(size_t cache_bytes);
@@ -599,6 +599,8 @@ extern bool     TryClassifyAOSingleWall(int node, const vec3_t spot_min, const v
                                         const vec3_t seg_mins, const vec3_t seg_maxs,
                                         single_tnode_t& out, int budget);
 extern bool     TestLineSolidFromNode(int start_node, const vec3_t start, const vec3_t stop);
+extern int      VisiblePCFTaps4(int start_node, const vec_t* const taps[4], const vec3_t target);
+extern int      VisiblePatchLights4(const vec3_t pos, const vec3_t targets[4]);
 extern int      TestLineFromNode(int start_node, const vec3_t start, const vec3_t stop
 						 , vec_t *skyhitout = NULL
 						 );
@@ -621,13 +623,10 @@ extern signed char PatchGroupFaceState(int groupsize, int facenum);
 #define BEAM_UNTRIED    0
 #define BEAM_CLEAR      1               // every ray gets through
 #define BEAM_BLOCKED    2               // none does
-#define BEAM_NOTCLEAR   3               // "all clear" failed; "all blocked" not tried
-#define BEAM_NOTBLOCKED 4               // "all blocked" failed; "all clear" not tried
 #define BEAM_MIXED      5               // neither holds
 #define SKYBEAM_CLEAR_NEED_OPAQUE 6     // sky proven all-sky in BSP, still needs opaque/studio check
 extern bool     BeamRayBlocked(const vec3_t start, const vec3_t stop, signed char* state,
                                const double (*a)[3], int na, const double (*b)[3], int nb);
-extern bool     TestBeamBlocked(const double (*a)[3], int na, const double (*b)[3], int nb, const vec3_t probestart, const vec3_t probestop);
 #define OPAQUE_NODE_INLINECALL
 #ifdef OPAQUE_NODE_INLINECALL
 typedef struct
@@ -795,7 +794,14 @@ extern void		GetAlternateOrigin (const vec3_t pos, const vec3_t normal, const pa
 // studio.cpp
 extern void LoadStudioModels(void);
 extern void FreeStudioModels(void);
-extern bool TestSegmentAgainstStudioList(const vec_t* p1, const vec_t* p2);
+// A short list of model indices for a beam. Overflow simply uses the BVH.
+struct studio_candidates_t
+{
+    unsigned short models[6];
+    int count;
+};
+extern void StudioBeamCandidates(const vec3_t lo, const vec3_t hi, const vec3_t target, studio_candidates_t &out);
+extern bool TestSegmentAgainstStudioList(const vec_t* p1, const vec_t* p2, const studio_candidates_t *candidates = NULL);
 extern int  ExportStudioBoxes(float *out6, int max_boxes);
 extern bool ExportStudioBVH(std::vector<float> &out);
 extern bool StudioSphereNearAny(const vec3_t center, vec_t radius);

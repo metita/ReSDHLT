@@ -199,6 +199,15 @@ int RadCpuFaceCacheBegin()
     FaceHash(scene, false);
 #endif
     FaceHash(scene, cpu_cache_args);
+#ifdef SDHLT_GPU
+    if (GpuHybridAOMode ())
+    {
+        FaceHash(scene, "Vulkan AO");
+        FaceHash(scene, GpuHybridAOMode ());
+        const char *device = GpuDeviceDescription ();
+        FaceHashBytes(scene, device, strlen(device) + 1);
+    }
+#endif
     FaceHash(scene, g_extra);
     FaceHash(scene, g_fastmode);
     FaceHash(scene, g_ao_enable);
@@ -323,11 +332,11 @@ int RadCpuFaceCacheBegin()
     return hits;
 }
 
-void RadCpuFaceCacheEnd()
+void RadCpuFaceCacheEnd(bool cacheable)
 {
     if (cpu_cache_path.empty())
         return;
-    if (cpu_cache_hits < g_numfaces)
+    if (cacheable && cpu_cache_hits < g_numfaces)
     {
         size_t expected = sizeof(uint64_t) * (2 + cpu_light_energy.size())
             + sizeof(CpuFaceMask) * cpu_face_masks.size();

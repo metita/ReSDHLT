@@ -56,6 +56,8 @@
         add (face_key, UINT64_C(0x4641434500000001));
         add (face_key, gpu);
         add (face_key, g_data->ao_models);
+        if (g_ao_enable && g_ao_all)
+            add (face_key, rad::gpu::ao_parallel_rays (g_numskynormals[g_ao_level]));
         const auto device = rad::gpu::device_name ();
         face_key = hash (face_key, device.data (), device.size ());
         add (face_key, g_blur);

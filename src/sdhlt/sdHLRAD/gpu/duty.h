@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstddef>
 
 namespace rad
 {
@@ -39,16 +40,21 @@ namespace gpu
             pending_ = false;
             const Duration charged = now - start_;
             busy_ += charged;
+            if (charged > longest_) longest_ = charged;
+            ++count_;
             resume_ = now + charged * (100 - percent_) / percent_;
         }
 
         double active_seconds() const { return std::chrono::duration<double>(busy_).count(); }
+        double longest_seconds() const { return std::chrono::duration<double>(longest_).count(); }
+        std::size_t submissions() const { return count_; }
 
     private:
         int percent_;
         bool pending_ = false;
         Time start_{}, resume_{};
-        Duration busy_{};
+        Duration busy_{}, longest_{};
+        std::size_t count_ = 0;
     };
 }
 }

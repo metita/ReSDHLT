@@ -29,6 +29,7 @@ KERNELS = [
     ("formfactor", "formfactor", "g_formfactor_spirv", []),
     ("bounce", "bounce", "g_bounce_spirv", []),
     ("ao", "ao", "g_ao_spirv", ["TRACE_STACK_DEPTH=32"]),
+    ("ao", "ao_parallel", "g_ao_parallel_spirv", ["TRACE_STACK_DEPTH=32", "AO_PARALLEL"]),
 ]
 
 # The gather kernel's traversal stack is seven per-thread arrays, so its depth
@@ -41,6 +42,9 @@ for _depth in (16, 24, 32, 48, 64, 96, 128, 192):
 KERNELS.append(("gather", "gather_f32_s1_d32",
                 "g_gather_f32_s1_d32_spirv",
                 ["FLOAT_NORMALIZE", "SINGLE_STYLE", "TRACE_STACK_DEPTH=32"]))
+KERNELS.append(("gather", "gather_parallel",
+                "g_gather_parallel_spirv",
+                ["FLOAT_NORMALIZE", "SINGLE_STYLE", "TRACE_STACK_DEPTH=32", "PARALLEL_LIGHTS"]))
 
 
 def find_compiler(explicit):

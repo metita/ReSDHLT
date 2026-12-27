@@ -1,5 +1,6 @@
 #include "qrad.h"
 #include "gpu_gather.h"
+#include "profiling.h"
 #ifdef SDHLT_GPU
 #include "gpu/gpu.h"
 #endif
@@ -37,7 +38,6 @@ static std::vector<std::vector<int> > s_leaffaces;           // faces with a pat
 
 #ifdef SDHLT_GPU
 static bool s_vis_gpu = false;
-static const size_t VIS_GPU_BATCH = 131072;
 
 struct visray_t
 {
@@ -202,7 +202,7 @@ static void     TestPatchToFace(const unsigned patchnum, const int facenum, cons
 						VectorCopy (origin1, vr.origin1);
 						VectorCopy (origin2, vr.origin2);
 						pending->push_back (vr);
-						if (pending->size () >= VIS_GPU_BATCH)
+						if (pending->size () >= GpuVisibilityBatch ())
 						{
 							FlushVisRays (*pending, *segs, *results);
 						}
@@ -284,7 +284,7 @@ static void     BuildVisLeafs(int threadnum)
     std::vector<rad::gpu::trace_result> results;
     if (s_vis_gpu)
     {
-        pending.reserve(VIS_GPU_BATCH);
+        pending.reserve(GpuVisibilityBatch());
     }
 #endif
 
@@ -436,16 +436,17 @@ static void     BuildVisMatrix()
     BuildFacePatchBoxes();
 #ifdef SDHLT_GPU
     s_vis_gpu = false;
-    if (g_gpu && rad::gpu::available())
+    if (GpuTracePatchVisibility(g_num_patches) && rad::gpu::available())
     {
         const int tnodecount = ExportTnodes(NULL, 0);
         if (tnodecount > 0)
         {
             std::vector<rad::gpu::tnode_gpu> tnodes((size_t)tnodecount);
             if (ExportTnodes((gputnode_t*)tnodes.data(), tnodecount) == tnodecount
-                && rad::gpu::trace_begin(tnodes, (uint32_t)VIS_GPU_BATCH))
+                && rad::gpu::trace_begin(tnodes, (uint32_t)GpuVisibilityBatch()))
             {
                 s_vis_gpu = true;
+                if (g_profile) Log("[PROF] Vulkan patch visibility, normal matrix\n");
             }
         }
     }

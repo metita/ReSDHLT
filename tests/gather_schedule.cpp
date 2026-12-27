@@ -117,6 +117,8 @@ static void check_duty_cycle ()
         duty.completed (done + milliseconds (100));
         check (duty.delay (done + milliseconds (100)) == rest, "idle time banked for a burst");
         check (std::abs (duty.active_seconds () - 0.2) < 1e-8, "wrong active time");
+        check (duty.submissions () == 2, "wrong number of paced submissions");
+        check (std::abs (duty.longest_seconds () - 0.1) < 1e-8, "wrong longest submission");
     }
 }
 
@@ -125,6 +127,22 @@ int main ()
     try
     {
         check_duty_cycle ();
+        rad::gpu::AOBatchSchedule models(true), bsp(false);
+        check(models.limit(1026, 16384, true) == 31, "initial AO model budget");
+        check(bsp.limit(1026, 16384, true) == 255, "initial AO BSP budget");
+        models.completed(1, 31, 0.0001);
+        check(models.limit(1026, 16384, true) == 31, "partial AO batch grew");
+        for (int i = 0; i < 10; ++i)
+        {
+            auto n = models.limit(1026, 16384, true);
+            models.completed(n, n, 0.001);
+        }
+        check(models.limit(1026, 16384, true) == 255, "paced AO exceeded ray budget");
+        for (int i = 0; i < 20; ++i) models.completed(1, 1, 0.01);
+        check(models.limit(1026, 16384, true) == 7, "AO batch floor");
+        check(models.limit(1026, 16384, false) == 511, "unpaced AO changed");
+        check(bsp.limit(6, 4096, true) == 4096, "AO exceeded buffer capacity");
+        check(bsp.limit(1000000, 4096, true) == 1, "empty AO batch");
         DirectGatherSchedule paced (65536, 57000, 2, "GPU", true);
         check (paced.next (500) == 2 && paced.target_seconds () < 0.01, "large first paced batch");
         paced.completed (2, 0.030);

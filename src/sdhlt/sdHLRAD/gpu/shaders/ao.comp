@@ -1,5 +1,5 @@
 // ao.comp - ray-traced ambient occlusion (-aoall) on GPU
-// One thread = one sample (spot + normal). Mirrors AmbientOcclusionAlpha in
+// One sample (spot + normal) per lane or workgroup. Mirrors AmbientOcclusionAlpha in
 // lightmap.cpp for BSP and packed studio / opaque geometry. Unsupported
 // intersections and traversal overflows request a CPU retry of this sample.
 
@@ -39,23 +39,41 @@ layout(push_constant) uniform Params
 };
 
 #define AO_THREADED_BVH
-uint aoModelMask;
+uvec4 aoModelMask;
 #include "studio_trace.glsl"
 
 // All AO endpoints lie inside the same cube. Skip strictly one-sided
 // ancestors before tracing any ray. The extra unit covers float roundoff
 // throughout the GoldSrc coordinate range, including the coplanar band.
-int commonRoot(vec3 p, float extent)
+int commonRoot(vec3 p, vec3 normal, float extent)
 {
+    // On axial floors and walls all accepted directions stay on the
+    // receiving side. Avoid re-entering the back of the supporting plane.
+    // Keep a quarter-unit guard at the origin for the coplanar test.
+    vec3 lo = p - extent, hi = p + extent;
+    for (int k = 0; k != 3; ++k)
+    {
+        if (normal[(k + 1) % 3] != 0.0 || normal[(k + 2) % 3] != 0.0) continue;
+        if (normal[k] == 1.0) lo[k] = p[k] - 0.25;
+        if (normal[k] == -1.0) hi[k] = p[k] + 0.25;
+    }
     int node = 0;
     while (node >= 0)
     {
         Tnode tn = tnodes[node];
         vec3 n = vec3(tn.normalX, tn.normalY, tn.normalZ);
-        float d = (tn.type < 3 ? p[tn.type] : dot(n, p)) - tn.dist;
-        float limit = tn.type < 3 ? extent : dot(abs(n), vec3(extent)) + 1.0;
-        if (abs(d) <= limit) break;
-        node = d > 0.0 ? tn.child0 : tn.child1;
+        if (tn.type < 3)
+        {
+            if (lo[tn.type] > tn.dist) node = tn.child0;
+            else if (hi[tn.type] < tn.dist) node = tn.child1;
+            else break;
+        }
+        else
+        {
+            float d = dot(n, p) - tn.dist;
+            if (abs(d) <= dot(abs(n), vec3(extent)) + 1.0) break;
+            node = d > 0.0 ? tn.child0 : tn.child1;
+        }
     }
     return node;
 }
@@ -63,19 +81,21 @@ int commonRoot(vec3 p, float extent)
 // Large combined MDLs often span the whole map even though their triangles
 // only occupy a few corners. Cull a model only if its entire hierarchy
 // excludes the ray envelope. Keep unsupported brushes for CPU fallback.
-uint candidateModels(vec3 p, float extent)
+uvec4 candidateModels(vec3 p, float extent, uint first, uint stride)
 {
     uint count = floatBitsToUint(faceGap[studioBoxOfs]);
     uint nodes = floatBitsToUint(faceGap[studioBoxOfs + 1u]);
-    if (count > 32u) return 0xffffffffu;
-    uint mask = 0u;
-    for (uint m = 0u; m < count; ++m)
+    // One sample shares the candidate set across all its rays. Larger
+    // scenes keep the full traversal, including unsupported model modes.
+    if (count > 128u) return uvec4(0xffffffffu);
+    uvec4 mask = uvec4(0u);
+    for (uint m = first; m < count; m += stride)
     {
         uint header = studioBoxOfs + 9u + 12u * m;
         uint i = floatBitsToUint(faceGap[header + 10u]);
         if (i == 0xffffffffu || floatBitsToUint(faceGap[header + 11u]) != 0u)
         {
-            mask |= 1u << m;
+            mask[m >> 5u] |= 1u << (m & 31u);
             continue;
         }
         if (i == 0xfffffffeu) continue;
@@ -94,7 +114,7 @@ uint candidateModels(vec3 p, float extent)
                 ++i;
             else
             {
-                mask |= 1u << m;
+                mask[m >> 5u] |= 1u << (m & 31u);
                 break;
             }
         }
@@ -102,6 +122,147 @@ uint candidateModels(vec3 p, float extent)
     return mask;
 }
 
+// Keep each sample's two sums in normal-table order, including the
+// saturation cutoff and the first unsupported ray. Only independent traces
+// run out of order. A level 5 sample needs 1026 directions, just over 4 KiB.
+#ifdef AO_PARALLEL
+shared int groupRoot;
+shared uint groupMask[4];
+shared float weights[1026];
+shared uint contributions[33];
+shared float total;
+shared float cutoff;
+
+int axialFace(vec3 n)
+{
+    if (abs(n.x) == 1.0 && n.y == 0.0 && n.z == 0.0) return n.x > 0.0 ? 0 : 1;
+    if (abs(n.y) == 1.0 && n.x == 0.0 && n.z == 0.0) return n.y > 0.0 ? 2 : 3;
+    if (abs(n.z) == 1.0 && n.x == 0.0 && n.y == 0.0) return n.z > 0.0 ? 4 : 5;
+    return -1;
+}
+
+void main()
+{
+    uint idx = gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationIndex;
+    AoSample s = samples[idx];
+    vec3 center = vec3(s.px, s.py, s.pz);
+    if (lane == 0u) groupRoot = commonRoot(center, vec3(s.nx, s.ny, s.nz), aoScale + 1.0);
+    if (studioBoxOfs != 0u)
+    {
+        if (lane < 4u) groupMask[lane] = 0u;
+        barrier();
+        uvec4 localMask = candidateModels(center, aoScale + 1.0, lane, 64u);
+        for (uint word = 0u; word < 4u; ++word)
+            if (localMask[word] != 0u)
+                atomicOr(groupMask[word], localMask[word]);
+    }
+
+    if (lane < 33u) contributions[lane] = 0u;
+    int axis = axialFace(vec3(s.nx, s.ny, s.nz));
+    uint first = 0u, count = numAoNormals;
+    if (axis >= 0)
+    {
+        uint header = (numAoNormals + uint(axis)) * 4u;
+        first = uint(aoNormals[header]);
+        count = uint(aoNormals[header + 1u]);
+        if (lane == 0u)
+        {
+            total = aoNormals[header + 2u];
+            cutoff = aoMinWeight * total / float(max(count, 1u));
+        }
+    }
+    else
+    {
+        for (uint k = lane; k < count; k += 64u)
+        {
+            float d = s.nx * aoNormals[k * 4u] + s.ny * aoNormals[k * 4u + 1u] + s.nz * aoNormals[k * 4u + 2u];
+            weights[k] = d > NORMAL_EPSILON ? d * aoNormals[k * 4u + 3u] : 0.0;
+        }
+    }
+    barrier();
+    aoTraceRoot = groupRoot;
+    aoModelMask = studioBoxOfs == 0u ? uvec4(0u) :
+        uvec4(groupMask[0], groupMask[1], groupMask[2], groupMask[3]);
+    bool hasModels = any(notEqual(aoModelMask, uvec4(0u)));
+    if (aoTraceRoot < 0 && aoTraceRoot != CONTENTS_SOLID && !hasModels)
+    {
+        if (lane == 0u) outAlpha[idx] = 0.0;
+        return;
+    }
+    if (axis < 0 && lane == 0u)
+    {
+        float sum = 0.0;
+        int accepted = 0;
+        for (uint k = 0u; k < count; ++k)
+        {
+            sum += weights[k];
+            if (weights[k] > 0.0) accepted++;
+        }
+        total = sum;
+        cutoff = aoMinWeight * sum / float(max(accepted, 1));
+    }
+    barrier();
+    if (total > 0.0)
+    {
+        for (uint k = lane; k < count; k += 64u)
+        {
+            uint base = (first + k) * 4u;
+            float w = axis < 0 ? weights[k] : aoNormals[base + 3u];
+            if (w <= 0.0 || w < cutoff) continue;
+            float dx = s.px + aoScale * aoNormals[base];
+            float dy = s.py + aoScale * aoNormals[base + 1u];
+            float dz = s.pz + aoScale * aoNormals[base + 2u];
+            float sink1, sink2, sink3;
+            int tf = 0;
+            int tr = traceLine(s.px, s.py, s.pz, dx, dy, dz, sink1, sink2, sink3, tf);
+            bool hit = tr == CONTENTS_SOLID;
+            int st = 0;
+            if (!hit && hasModels)
+                st = traceStudio(s.px, s.py, s.pz, dx, dy, dz);
+            bool retry = (tf & TRACE_FLAG_STACK_OVERFLOW) != 0 || st < 0;
+            if (retry || hit || st > 0)
+            {
+                weights[k] = retry ? -1.0 : w;
+                atomicOr(contributions[k >> 5u], 1u << (k & 31u));
+            }
+        }
+    }
+    barrier();
+    if (lane != 0u) return;
+    if (total <= 0.0)
+    {
+        outAlpha[idx] = 0.0;
+        return;
+    }
+    float saturLimit = total * (1.0 - AO_SATURATION_EPSILON);
+    float occluded = 0.0;
+    // Skip runs of empty rays without reordering a single addition.
+    for (uint word = 0u; word * 32u < count; ++word)
+    {
+        uint bits = contributions[word];
+        while (bits != 0u)
+        {
+            float w = weights[word * 32u + uint(findLSB(bits))];
+            if (w < 0.0)
+            {
+                outAlpha[idx] = -1.0;
+                return;
+            }
+            occluded += w;
+            if (occluded >= saturLimit)
+            {
+                outAlpha[idx] = aoOpacity;
+                return;
+            }
+            bits &= bits - 1u;
+        }
+    }
+    float occlusion = occluded / total;
+    if (aoGain != 1.0) occlusion = pow(occlusion, aoGain);
+    outAlpha[idx] = occlusion * aoOpacity;
+}
+#else
 void main()
 {
     uint idx = gl_GlobalInvocationID.x;
@@ -110,9 +271,10 @@ void main()
 
     AoSample s = samples[idx];
     vec3 center = vec3(s.px, s.py, s.pz);
-    aoTraceRoot = commonRoot(center, aoScale + 1.0);
-    aoModelMask = studioBoxOfs == 0u ? 0u : candidateModels(center, aoScale + 1.0);
-    if (aoTraceRoot < 0 && aoTraceRoot != CONTENTS_SOLID && aoModelMask == 0u)
+    aoTraceRoot = commonRoot(center, vec3(s.nx, s.ny, s.nz), aoScale + 1.0);
+    aoModelMask = studioBoxOfs == 0u ? uvec4(0u) : candidateModels(center, aoScale + 1.0, 0u, 1u);
+    bool hasModels = any(notEqual(aoModelMask, uvec4(0u)));
+    if (aoTraceRoot < 0 && aoTraceRoot != CONTENTS_SOLID && !hasModels)
     {
         outAlpha[idx] = 0.0;
         return;
@@ -163,7 +325,7 @@ void main()
         int tr = traceLine(s.px, s.py, s.pz, dx, dy, dz, sink1, sink2, sink3, tf);
         anyOverflow |= (tf & TRACE_FLAG_STACK_OVERFLOW);
         bool hit = tr == CONTENTS_SOLID;
-        if (!hit && aoModelMask != 0u)
+        if (!hit && hasModels)
         {
             int st = traceStudio(s.px, s.py, s.pz, dx, dy, dz);
             if (st < 0)
@@ -194,3 +356,4 @@ void main()
         occlusion = pow(occlusion, aoGain);
     outAlpha[idx] = occlusion * aoOpacity;
 }
+#endif

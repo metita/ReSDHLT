@@ -629,13 +629,13 @@ void GetAlternateOrigin (const vec3_t pos, const vec3_t normal, const patch_t *p
 	VectorCopy (normal, clipplane.normal);
 	clipplane.dist = DotProduct (pos, clipplane.normal);
 	
-	w = *patch->winding;
-	if (w.WindingOnPlaneSide (clipplane.normal, clipplane.dist) != SIDE_CROSS)
+	if (patch->winding->WindingOnPlaneSide (clipplane.normal, clipplane.dist) != SIDE_CROSS)
 	{
 		VectorCopy (patch->origin, origin);
 	}
 	else
 	{
+		w = *patch->winding;
 		w.Clip (clipplane, false);
 		if (w.m_NumPoints == 0)
 		{

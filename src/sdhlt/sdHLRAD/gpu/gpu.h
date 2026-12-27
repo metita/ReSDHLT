@@ -12,7 +12,7 @@ namespace rad
 {
     namespace gpu
     {
-        // lazily creates the d3d12 device on first call prefers the
+        // Lazily creates the Vulkan device on first call. Prefers the
         // high performance adapter (discrete over integrated); index overrides
         // via adapter_override (-1 = automatic)
         bool available();
@@ -23,6 +23,8 @@ namespace rad
         {
             double active_seconds;
             double sleep_seconds;
+            std::size_t submissions;
+            double longest_seconds;
         };
         duty_metrics get_duty_metrics();
         std::string device_name();
@@ -152,6 +154,7 @@ namespace rad
             float light_skip = 0;            // -lightskip: no shadow ray for a light adding less than this
             uint32_t num_sky_normals = 0;    // explicit count when coarse parent triples follow sky_normals
             uint32_t studio_box_ofs = 0;     // offset into face_gap where studio AABBs are packed (0 = none)
+            bool parallel_lights = false;    // one workgroup per sample on dense, eligible maps
         };
 
         // a (work item, light) pair the kernel routed to the cpu (the surface
@@ -288,6 +291,7 @@ namespace rad
         };
         static_assert(sizeof(ao_sample) == 24, "must match GLSL AoSample");
 
+        bool ao_parallel_rays(size_t directions);
         bool ao_begin(const gather_scene &scene, bool use_models,
                       const std::vector<float> &ao_normals,
                       uint32_t max_samples);
