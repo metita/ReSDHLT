@@ -1,4 +1,4 @@
-ReSDHLT 2.8.0  |  Windows x64
+ReSDHLT 2.9.0  |  Windows x64
 
 GETTING STARTED
 
@@ -7,7 +7,17 @@ file onto the window or press Ctrl+O. Choose a quality preset, check the
 output folder and click Compile map or press F5. Press Esc to cancel.
 When the build finishes, click Open folder to find your .bsp.
 
-Release and Cinema enable Face cache. Saved projects keep their settings.
+New profiles use half the available CPU threads, low priority and automatic
+Vulkan acceleration with a 50% active-time target. Saved projects keep their
+settings. To apply the same limits, click CPU and GPU at 50% in Compile.
+Switching quality presets keeps the selected resource settings.
+
+RAD can trace direct lighting on the CPU while Vulkan computes ambient
+occlusion near models. Small jobs can finish sooner entirely on the CPU.
+The GPU target controls averages over submissions. Short peaks can exceed
+it. For a quieter desktop, lower the percentage in RAD or turn off GPU.
+
+All four quality presets enable incremental compilation and face caching.
 Open Settings for paths, game arguments and advanced options for each stage.
 Use Log to filter compiler messages and find troubleshooting tips.
 

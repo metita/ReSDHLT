@@ -4,6 +4,7 @@
 //! real CS 1.6 maps with the tools in this repository; see docs/BENCHMARKS.md
 //! for the raw figures and docs/FPS_Y_TOOL_TEXTURES.md for the FPS side.
 
+use std::mem::take;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -13,6 +14,9 @@ use crate::i18n::tr;
 /// Subfolder that holds everything a compile produces except the .bsp: logs,
 /// the portal file, the .p0-.p3 intermediates and the copied .map.
 pub const WORK_SUBDIR: &str = "intermedios";
+
+/// Keep the one-click CPU setting within the same range as the thread slider.
+pub const MAX_GUI_THREADS: u32 = 64;
 
 // Tool defaults. An option at its default is left off the command line, so
 // these must match sdHLCSG/qcsg.cpp and sdHLRAD/qrad.h.
@@ -275,6 +279,8 @@ pub struct Options {
     pub gpu_transfers: bool,
     /// Vulkan physical-device index. -1 lets RAD choose automatically.
     pub gpu_adapter: i32,
+    /// Target active time across Vulkan batches. 100 leaves dispatch unpaced.
+    pub gpu_duty: u32,
     pub pre25: bool,
     pub nostudioshadow: bool,
     pub studioshadowall: bool,
@@ -384,6 +390,7 @@ impl Default for Options {
             gpu_gather: true,
             gpu_transfers: true,
             gpu_adapter: -1,
+            gpu_duty: 100,
             // Keep the historical compatibility default. The UI deliberately
             // avoids claiming universal client behaviour: releases should be
             // checked in the exact client/server combination they target.
@@ -443,9 +450,8 @@ impl Preset {
                  juzgues el mapa con esto.",
             ),
             Preset::Recommended => tr(
-                "El mejor equilibrio entre calidad y velocidad. VIS completo, -extra, \
-                 -gpuauto (CPU/GPU automático), -lmoptimize y -blurclamp 1 sin sangrado \
-                 de luz. Es también el default al abrir.",
+                "Equilibrio entre calidad y velocidad. VIS completo, -extra, -lmoptimize \
+                 y -blurclamp 1 para reducir el sangrado de luz. Conserva tus ajustes de CPU y GPU.",
             ),
             Preset::Cinematic => tr("Máxima calidad. PCF 4, oclusión ambiental de nivel 5 y 16 rebotes. Puede tardar varios minutos por mapa."),
             Preset::Release => tr(
@@ -460,7 +466,7 @@ impl Preset {
     ///
     /// Rather than tracking "which preset was clicked", which goes stale the
     /// moment a slider moves, the preset is re-applied to a copy and compared:
-    /// what `apply` preserves (paths, threads, layout, UI scale) is ignored for
+    /// what `apply` preserves (paths, resources, layout, UI scale) is ignored for
     /// free.
     pub fn is_active(self, o: &Options) -> bool {
         let mut expected = o.clone();
@@ -468,30 +474,28 @@ impl Preset {
         expected == *o
     }
 
-    /// Applies the preset, preserving paths and thread count.
+    /// Quality presets leave the user's hardware choices and grading alone.
     pub fn apply(self, o: &mut Options) {
-        let map = o.map_path.clone();
-        let tools = o.tools_dir.clone();
-        let out = o.output_dir.clone();
-        let wad = o.wad_dir.clone();
-        let rewrite = o.auto_wads;
-        let threads = o.threads;
-        let scale = o.ui_scale;
-        let organize = o.organize_output;
-        let project = o.project_name.clone();
-
-        let grading = std::mem::take(&mut o.grading);
-        *o = Options::default();
-        o.grading = grading;
-        o.ui_scale = scale;
-        o.organize_output = organize;
-        o.project_name = project;
-        o.map_path = map;
-        o.tools_dir = tools;
-        o.output_dir = out;
-        o.wad_dir = wad;
-        o.auto_wads = rewrite;
-        o.threads = threads;
+        *o = Options {
+            map_path: take(&mut o.map_path),
+            tools_dir: take(&mut o.tools_dir),
+            output_dir: take(&mut o.output_dir),
+            wad_dir: take(&mut o.wad_dir),
+            auto_wads: o.auto_wads,
+            organize_output: o.organize_output,
+            project_name: take(&mut o.project_name),
+            ui_scale: o.ui_scale,
+            grading: take(&mut o.grading),
+            threads: o.threads,
+            low_priority: o.low_priority,
+            gpu: o.gpu,
+            gpu_auto: o.gpu_auto,
+            gpu_gather: o.gpu_gather,
+            gpu_transfers: o.gpu_transfers,
+            gpu_adapter: o.gpu_adapter,
+            gpu_duty: o.gpu_duty,
+            ..Options::default()
+        };
 
         match self {
             Preset::Draft => {
@@ -697,6 +701,109 @@ mod tests {
     }
 
     #[test]
+    fn gpu_duty_is_optional_and_round_trips() {
+        let mut opts: Options = serde_json::from_str(r#"{"gpu":true,"gpu_auto":false}"#).unwrap();
+        let has_duty = |o: &Options| o.rad_args().iter().any(|a| a == "-gpuduty");
+        assert_eq!(opts.gpu_duty, 100);
+        assert!(!has_duty(&opts));
+
+        for duty in [1, 50, 99] {
+            opts.gpu_duty = duty;
+            let json = serde_json::to_string(&opts).unwrap();
+            let saved: Options = serde_json::from_str(&json).unwrap();
+            assert_eq!(saved, opts);
+            let args = saved.rad_args();
+            assert!(args.iter().any(|a| a == "-gpu"));
+            assert!(args
+                .windows(2)
+                .any(|w| w[0] == "-gpuduty" && w[1] == duty.to_string()));
+        }
+
+        opts.gpu = false;
+        assert!(!has_duty(&opts));
+        opts.gpu = true;
+        opts.gpu_transfers = false;
+        assert!(has_duty(&opts));
+        opts.gpu_gather = false;
+        assert!(!has_duty(&opts));
+        opts.gpu_transfers = true;
+        assert!(has_duty(&opts));
+        opts.gpu_duty = 100;
+        assert!(!has_duty(&opts));
+    }
+
+    #[test]
+    fn first_launch_limits_work_without_changing_legacy_profiles() {
+        let fresh = Options::first_launch();
+        assert!(fresh.gpu_auto && fresh.gpu && fresh.low_priority);
+        assert_eq!(fresh.gpu_duty, 50);
+        assert!((1..=MAX_GUI_THREADS).contains(&fresh.threads));
+        assert!(Preset::Recommended.is_active(&fresh));
+        let old: Options = serde_json::from_str(r#"{"threads":3,"gpu":false}"#).unwrap();
+        assert!(!old.gpu);
+        assert_eq!((old.threads, old.gpu_duty), (3, 100));
+    }
+
+    #[test]
+    fn moderate_resources_keep_quality_and_limit_all_stages() {
+        let mut opts = Options::default();
+        Preset::Cinematic.apply(&mut opts);
+        opts.gpu = false;
+        opts.gpu_auto = false;
+        opts.gpu_gather = false;
+        opts.gpu_transfers = false;
+        opts.gpu_adapter = 2;
+        for (available, expected) in [(0, 1), (1, 1), (3, 1), (11, 5), (256, 64), (12, 6)] {
+            opts.use_moderate_resources(available);
+            assert_eq!(opts.threads, expected);
+        }
+        assert!(Preset::Cinematic.is_active(&opts));
+        assert!(opts.gpu && opts.gpu_auto && opts.gpu_gather && opts.gpu_transfers);
+        assert_eq!(opts.gpu_adapter, 2);
+        for args in [
+            opts.csg_args(),
+            opts.bsp_args(),
+            opts.vis_args(),
+            opts.rad_args(),
+        ] {
+            assert!(args.windows(2).any(|w| w == ["-threads", "6"]));
+            assert!(args.iter().any(|v| v == "-low"));
+        }
+        let args = opts.rad_args();
+        assert!(args.iter().any(|v| v == "-gpuauto"));
+        assert!(args.windows(2).any(|w| w == ["-gpuduty", "50"]));
+    }
+
+    #[test]
+    fn quality_presets_preserve_custom_hardware_settings() {
+        let mut opts = Options {
+            threads: 3,
+            low_priority: true,
+            gpu: false,
+            gpu_auto: false,
+            gpu_gather: false,
+            gpu_transfers: false,
+            gpu_adapter: 2,
+            gpu_duty: 35,
+            ..Options::default()
+        };
+        for preset in [
+            Preset::Draft,
+            Preset::Recommended,
+            Preset::Release,
+            Preset::Cinematic,
+        ] {
+            preset.apply(&mut opts);
+            assert!(preset.is_active(&opts));
+            assert_eq!(opts.threads, 3);
+            assert!(opts.low_priority);
+            assert!(!opts.gpu && !opts.gpu_auto && !opts.gpu_gather && !opts.gpu_transfers);
+            assert_eq!((opts.gpu_adapter, opts.gpu_duty), (2, 35));
+            assert!(opts.rad_args().iter().all(|a| !a.starts_with("-gpu")));
+        }
+    }
+
+    #[test]
     fn paths_are_trimmed_before_a_plan_is_saved() {
         let mut options = Options::default();
         options.map_path = "  C:\\maps\\test.map  ".to_string();
@@ -720,13 +827,11 @@ pub struct Rule {
 pub fn always_rules() -> Vec<Rule> {
     vec![
         Rule {
-            title: tr("Deja los hilos en automático"),
+            title: tr("Elige cuántos recursos usar"),
             body: tr(
-                "Este fork arregló dos bugs por los que las herramientas usaban un \
-                   solo hilo: en Linux siempre, y en Windows con CPUs de más de 32 \
-                   hilos lógicos. Medido, usar todos los núcleos dio 1.68x en una \
-                   máquina de 2; con 8 la diferencia es mucho mayor. No pongas un \
-                   número a mano salvo que quieras dejar CPU libre para otra cosa.",
+                "En Compilar, el botón «CPU y GPU al 50 %» deja recursos libres para otras \
+                 tareas. Puedes ajustar los hilos en esa misma pestaña y el tiempo activo \
+                 de la GPU en RAD. Los presets conservan estos ajustes.",
             ),
         },
         Rule {
@@ -857,6 +962,27 @@ fn push_extra(args: &mut Vec<String>, extra: &str) {
 }
 
 impl Options {
+    /// Start new profiles with a shared-machine budget. Deserialization keeps
+    /// the historical defaults for fields missing from existing projects.
+    pub fn first_launch() -> Self {
+        let mut options = Self::default();
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        options.use_moderate_resources(threads);
+        options
+    }
+
+    /// One-click resource settings, independent of the current quality preset.
+    pub fn use_moderate_resources(&mut self, available_threads: usize) {
+        // Zero means all threads to the tools, even on a single-core machine.
+        self.threads = (available_threads / 2).clamp(1, MAX_GUI_THREADS as usize) as u32;
+        self.low_priority = true;
+        self.gpu = true;
+        self.gpu_auto = true;
+        self.gpu_gather = true;
+        self.gpu_transfers = true;
+        self.gpu_duty = 50;
+    }
+
     fn shared(&self, args: &mut Vec<String>) {
         if self.threads > 0 {
             push_num(args, "-threads", self.threads);
@@ -1013,6 +1139,10 @@ impl Options {
             }
             if self.gpu_adapter >= 0 {
                 push_num(&mut a, "-gpuadapter", self.gpu_adapter);
+            }
+            let duty = self.gpu_duty.clamp(1, 100);
+            if duty < 100 && (self.gpu_gather || self.gpu_transfers) {
+                push_num(&mut a, "-gpuduty", duty);
             }
         }
         if self.pre25 {

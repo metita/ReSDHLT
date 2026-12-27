@@ -23,7 +23,7 @@ use egui::{Align, Layout, RichText};
 use fs2::FileExt;
 
 use i18n::{n_, tr};
-use options::{always_rules, AoMode, Options, Preset, VisMatrix, VisQuality};
+use options::{always_rules, AoMode, Options, Preset, VisMatrix, VisQuality, MAX_GUI_THREADS};
 use projects::{FileEntry, FileKind, Library, Project};
 use runner::{CompilePlan, Job, LineKind, Msg, RunOutcome, Stage, STAGES};
 use theme::*;
@@ -165,10 +165,10 @@ impl Default for App {
         let mut startup_errors = Vec::new();
         let mut opts = match load_profile() {
             Ok(Some(opts)) => opts,
-            Ok(None) => Options::default(),
+            Ok(None) => Options::first_launch(),
             Err(error) => {
                 startup_errors.push(error);
-                Options::default()
+                Options::first_launch()
             }
         };
         if opts.tools_dir.trim().is_empty() {
@@ -2685,17 +2685,31 @@ impl App {
         );
 
         card(ui, tr("Rendimiento y salida"), "", |ui| {
+            let help = tr(
+                "Usa la mitad de los hilos disponibles (mínimo uno), baja la prioridad y activa \
+                 Vulkan automático para luz directa y transferencias. El 50 % de tiempo activo \
+                 de la GPU es un objetivo medio. Puede haber picos más altos.",
+            );
+            if row(ui, m, tr("Uso moderado"), help, None, |ui| {
+                ui.button(tr("CPU y GPU al 50 %")).on_hover_text(help)
+            })
+            .clicked()
+            {
+                let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+                self.opts.use_moderate_resources(threads);
+                self.status = tr("Uso moderado activado. Puedes ajustar el tiempo de GPU en RAD.")
+                    .to_string();
+            }
             row(
                 ui,
                 m,
                 tr("Hilos"),
                 tr(
-                    "0 = usar todos los núcleos, que es lo que quieres. Este fork arregló \
-                 dos bugs por los que las tools corrían en un solo hilo. Pon un número \
-                 solo si quieres dejar CPU libre para otra cosa.",
+                    "Con 0 las herramientas usan todos los hilos disponibles. Elige un número \
+                     menor para dejar CPU libre mientras compilas.",
                 ),
                 Some(tr("0 = automático")),
-                |ui| slider_u32(ui, m, &mut self.opts.threads, 0..=64, 0.0),
+                |ui| slider_u32(ui, m, &mut self.opts.threads, 0..=MAX_GUI_THREADS, 0.0),
             );
             toggle_row(
                 ui,
@@ -3466,6 +3480,28 @@ impl App {
                         Some("-gpu-transfers"),
                         &mut self.opts.gpu_transfers,
                     );
+                    if self.opts.gpu_gather || self.opts.gpu_transfers {
+                        row(
+                            ui,
+                            m,
+                            tr("Tiempo activo de GPU"),
+                            tr("RAD añade pausas entre lotes de Vulkan para acercarse al \
+                                porcentaje de tiempo activo elegido. Con 100 % se eliminan las pausas."),
+                            Some("-gpuduty"),
+                            |ui| {
+                                ui.spacing_mut().slider_width = (m.ctrl_w - 78.0).max(90.0);
+                                ui.add(egui::Slider::new(&mut self.opts.gpu_duty, 1..=100).suffix(" %"));
+                            },
+                        );
+                        if self.opts.gpu_duty < 100 {
+                            hint(
+                                ui,
+                                m,
+                                tr("El objetivo es un promedio. La carga instantánea puede ser mayor."),
+                                MUTED,
+                            );
+                        }
+                    }
                     row(
                         ui,
                         m,
