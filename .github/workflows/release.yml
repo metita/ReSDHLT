@@ -121,7 +121,8 @@ jobs:
             run = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
           }
           $metadata | ConvertTo-Json | Set-Content -Encoding utf8 measurements/runner.json
-          foreach ($case in @(@("atrium", 3), @("studio", 3), @("gallery", 8), @("grid", 6), @("sun", 1))) {
+          foreach ($case in @(@("atrium", 3), @("studio", 3), @("gallery", 8), @("grid", 6), @("sun", 1),
+                             @("arcade", 6), @("exhibit", 3))) {
             $scene, $size = $case
             python tests/preset_benchmark.py --reference-dir staging/reference --tools-dir staging/avx2 `
               --scene $scene --size $size --device cpu --threads $threads --repeats 4 `

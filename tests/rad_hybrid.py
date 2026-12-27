@@ -24,6 +24,9 @@ def check(root, tools, duty):
                               stderr=subprocess.STDOUT, text=True, errors="replace", timeout=180)
         if proc.returncode:
             raise RuntimeError(proc.stdout[-3000:])
+        violation = re.search(r"^.*(?:Validation Error|VUID-).*$", proc.stdout, re.M)
+        if violation:
+            raise AssertionError(violation[0])
         return proc.stdout
 
     make_scene(root)
@@ -146,11 +149,40 @@ def check(root, tools, duty):
     assert delta <= 1, delta
     print(f"PASS 36 studio models, {b['ao'][1]} Vulkan model samples, max CPU delta {delta}", flush=True)
 
+    # More than 128 models exercises the second-level candidate mask.
+    # A fixed CPU/device partition lets the same face survive cache hits,
+    # scheduling changes and drivers with no timestamp support.
+    root = root.parent / "exhibit"
+    make_atrium(root, 3, lamps=True)
+    add_posts(root, 3, spacing=64)
+    invoke("CSG", ["-wadinclude", "room.wad"])
+    invoke("BSP", ["-lmoptimize", "-gridsubdivide"])
+    invoke("VIS", ["-full"])
+    bsp = root / "room.bsp"
+    original = bsp.read_bytes()
+    flags = ["-moddir", str(root), "-studioshadowall", "-aoall", "-aolevel", "5", "-pcf", "4"]
+    cpu, _, _ = render(flags, original)
+    device = [*flags, "-gpuauto", "-nogpu-transfers", "-gpuduty", str(duty)]
+    shared, _, a = render(device, original, SDHLT_GPU_TIMESTAMPS="0")
+    assert a["models"] == [144] and a["ao_kernel"] == "group" and a["ao"][1], a
+    assert a["vulkan_timing"][1:] == [0, 0] and a["vulkan_timing"][0] == a["vulkan"][0], a
+    device.extend(["-incremental", "-facecache"])
+    cold, _, b = render(device, original)
+    warm, log, c = render(device, original)
+    assert shared == cold == warm and b["ao"][1], (a, b, c)
+    assert b["vulkan_timing"][0] <= b["vulkan"][0] and c["submissions"] == 0, (b, c)
+    reused = re.search(r"CPU face cache: (\d+)/(\d+) faces reused", log)
+    assert reused and int(reused[1]) == int(reused[2]) > 0, log[-2500:]
+    assert cpu[0] == shared[0] and len(cpu[1]) == len(shared[1])
+    delta = max(abs(x - y) for x, y in zip(cpu[1], shared[1]))
+    assert delta <= 1, delta
+    print(f"PASS 144 studio models, timestamps on/off, {reused[1]} cached faces, max CPU delta {delta}", flush=True)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tools-dir", required=True, type=Path)
-    parser.add_argument("--duty", type=int, default=15, choices=range(1, 101), metavar="PERCENT")
+    parser.add_argument("--duty", type=int, default=15, choices=range(1, 100), metavar="PERCENT")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="resdhlt-hybrid-") as work:
         check(Path(work), args.tools_dir.resolve(), args.duty)

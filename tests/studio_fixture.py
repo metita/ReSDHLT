@@ -71,14 +71,14 @@ def bollard():
     return bytes(data)
 
 
-def add_posts(folder, size):
+def add_posts(folder, size, spacing=128):
     models = folder / "models"
     models.mkdir()
     (models / "bollard.mdl").write_bytes(bollard())
     with (folder / "room.map").open("a", encoding="ascii") as f:
-        for i in range(2 * size):
-            for j in range(2 * size):
-                x, y = i * 128 + 64, j * 128 + 64
+        for i in range(256 * size // spacing):
+            for j in range(256 * size // spacing):
+                x, y = i * spacing + spacing // 2, j * spacing + spacing // 2
                 yaw = (11 * i + 17 * j) % 45
                 f.write('{\n"classname" "env_static"\n"model" "models/bollard.mdl"\n'
                         f'"origin" "{x} {y} 1"\n"angles" "0 {yaw} 0"\n}}\n')

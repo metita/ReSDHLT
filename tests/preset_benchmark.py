@@ -26,7 +26,7 @@ from smoke_package import find_tool
 from studio_fixture import add_posts
 
 
-def make_atrium(folder, size):
+def make_atrium(folder, size, lamps=False):
     """A luminous ceiling, columns, short partitions and two raised ledges."""
     folder.mkdir(parents=True)
     make_scene(folder)
@@ -49,9 +49,17 @@ def make_atrium(folder, size):
                 lines.extend(box([x - 8, y + 18, 0], [x + 8, y + 114, 112]))
     lines.extend(box([0, 48, 132], [88, limit - 48, 148]))
     lines.extend(box([limit - 72, 48, 164], [limit, limit - 48, 180]))
-    lines.extend(['}', '{', '"classname" "info_player_start"', '"origin" "48 48 48"', '}',
-                  '{', '"classname" "info_texlights"', '"LIT" "186 201 232 90"', '}',
-                  '{', '"classname" "light"', '"origin" "78 44 100"', '"_light" "214 104 48 225"', '}'])
+    lines.extend(['}', '{', '"classname" "info_player_start"', '"origin" "48 48 48"', '}'])
+    if lamps:
+        # One lamp per bay isolates model shadows and AO from the cost of
+        # hundreds of emissive ceiling patches, using the same geometry.
+        for a in range(size):
+            for b in range(size):
+                lines.extend(['{', '"classname" "light"', f'"origin" "{80+256*a} {90+256*b} 208"',
+                              '"_light" "186 201 232 360"', '}'])
+    else:
+        lines.extend(['{', '"classname" "info_texlights"', '"LIT" "186 201 232 90"', '}'])
+    lines.extend(['{', '"classname" "light"', '"origin" "78 44 100"', '"_light" "214 104 48 225"', '}'])
     (folder / "room.map").write_text("\n".join(lines) + "\n", encoding="ascii")
 
 
@@ -143,6 +151,7 @@ def details(text):
     patterns = {
         "ao": (r"AO samples: GPU BSP (\d+), GPU models (\d+), CPU (\d+)", int),
         "vulkan": (r"submit-to-fence ([\d.]+)s, pacing sleep ([\d.]+)s", float),
+        "vulkan_timing": (r"Vulkan charged ([\d.]+)s, device AO ([\d.]+)s across (\d+) timed submissions", float),
         "rad_phases": (r"RAD DirectWall=([\d.]+)s TransferWall=([\d.]+)s BounceWall=([\d.]+)s", float),
         "lights": (r"(\d+) direct lights and (\d+) fast direct lights", int),
         "models": (r"(\d+) opaque studio models", int),
@@ -197,8 +206,8 @@ def compile_map(args, tools, source, directory, preset, device, serial):
         raise AssertionError("missing Vulkan duty report")
     if record["fallback"]:
         raise AssertionError("unexpected GPU fallback\n" + log[-2000:])
-    if not args.map and args.scene == "studio" and preset in ("release", "cinematic"):
-        if record.get("models") != [4 * args.size**2]:
+    if not args.map and args.scene in ("studio", "arcade", "exhibit") and preset in ("release", "cinematic"):
+        if record.get("models") != [(16 if args.scene == "exhibit" else 4) * args.size**2]:
             raise AssertionError("studio shadows missing from benchmark\n" + log[:3000])
     bsp, lumps, light = inspect_bsp(directory / (name + ".bsp"))
     record.update(bsp=bsp, other_lumps=digest("".join(lumps.values()).encode("ascii")),
@@ -210,7 +219,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--tools-dir", required=True, type=Path)
     p.add_argument("--reference-dir", required=True, type=Path)
-    p.add_argument("--scene", choices=["atrium", "gallery", "grid", "sun", "studio"], default="atrium")
+    p.add_argument("--scene", choices=["atrium", "gallery", "grid", "sun", "studio", "arcade", "exhibit"], default="atrium")
     p.add_argument("--size", type=int, default=3)
     p.add_argument("--map", type=Path, help="optional prepared .map with its WADs beside it")
     p.add_argument("--moddir", type=Path, help="optional folder containing models/")
@@ -222,6 +231,7 @@ def main():
     p.add_argument("--threads", type=int, default=min(5, max(1, (os.cpu_count() or 1) // 2)))
     p.add_argument("--duty", type=int, default=20)
     p.add_argument("--repeats", type=int, default=2, help="paired runs, alternating AB and BA")
+    p.add_argument("--cooldown", type=int, default=0, help="untimed seconds between full builds")
     p.add_argument("--presets", choices=list(PRESETS), nargs="+", default=list(PRESETS))
     p.add_argument("--timeout", type=int, default=1800, help="seconds per tool")
     p.add_argument("--max-delta", type=int, default=0, help="allowed absolute channel difference")
@@ -231,6 +241,8 @@ def main():
         p.error("positive counts and a paced duty of 1..99 required")
     if not 0 <= args.max_delta <= 255:
         p.error("--max-delta must be in 0..255")
+    if args.cooldown < 0:
+        p.error("--cooldown cannot be negative")
     builds = {"A": args.reference_dir.resolve(), "B": args.tools_dir.resolve()}
     devices = {"A": args.reference_device or args.device, "B": args.device}
     if args.serial_reference and "cpu" in devices.values():
@@ -238,7 +250,7 @@ def main():
     report = dict(scene=args.map.stem if args.map else args.scene, size=args.size, device=args.device,
                   serial_reference=args.serial_reference, repeats=args.repeats, max_delta=args.max_delta,
                   devices=devices, threads=args.threads, duty=args.duty if set(devices.values()) != {"cpu"} else None,
-                  binaries={}, runs=[], medians={})
+                  cooldown=args.cooldown, binaries={}, runs=[], medians={})
     for arm, directory in builds.items():
         rad = find_tool(directory, "sdHLRAD").read_bytes()
         report["binaries"][arm] = {"RAD": digest(rad), **{
@@ -260,18 +272,21 @@ def main():
             elif args.scene == "gallery":
                 make_gallery(folder, args.size)
             else:
-                make_atrium(folder, args.size)
-                if args.scene == "studio":
-                    add_posts(folder, args.size)
+                make_atrium(folder, args.size, lamps=args.scene in ("arcade", "exhibit"))
+                if args.scene in ("studio", "arcade", "exhibit"):
+                    add_posts(folder, args.size, spacing=64 if args.scene == "exhibit" else 128)
         report["input"] = digest(source.read_bytes())
         if not args.map:
             report["resources"] = {p.relative_to(folder).as_posix(): digest(p.read_bytes())
                                    for p in sorted(folder.rglob("*")) if p.is_file() and p != source}
         for preset in args.presets:
             times = {"A": [], "B": []}
+            hashes = {}
             first = None
             for repeat in range(args.repeats):
                 for arm in ("AB" if repeat % 2 == 0 else "BA"):
+                    if args.cooldown and report["runs"]:
+                        time.sleep(args.cooldown)
                     # A new directory prevents reuse of both geometry and RAD caches.
                     with tempfile.TemporaryDirectory(dir=temp) as directory:
                         row, lumps, light = compile_map(args, builds[arm], source, Path(directory), preset, devices[arm],
@@ -288,6 +303,8 @@ def main():
                           "changed", row["changed"], "max", row["max_delta"], flush=True)
                     if row["max_delta"] > args.max_delta:
                         raise AssertionError("lighting delta exceeded tolerance")
+                    if hashes.setdefault(arm, row["lighting"]) != row["lighting"]:
+                        raise AssertionError(f"{preset} arm {arm} lighting changed between runs")
             a, b = (statistics.median(times[arm]) for arm in "AB")
             result = {"A": a, "B": b, "speedup": a / b}
             for arm in "AB":

@@ -6,6 +6,8 @@ The compiler does less work per light. CSG clips the side of a polygon it keeps.
 
 For dense scenes, CPU workers can trace direct light while Vulkan evaluates ambient occlusion. On a shared desktop, small scenes can cost more to upload than to calculate. The automatic policy can keep those on the CPU. Compatible Vulkan workloads use a group of lanes to evaluate multiple rays or lights for one sample, preserving the original accumulation order. A failed AO job falls back to CPU and prevents the hybrid face cache from being written.
 
+With model shadows and a target of 50% or below, hybrid mode leaves BSP-only samples on the CPU. With fewer than 128 active lights and a target up to 20%, the CPU shares the model work too. A sample's position and surface determine its assignment. Repeated runs take the same path even if a thread wakes up late. Switching between partitions invalidates incompatible face data.
+
 ## How to compare two builds
 
 Use two Windows x64 tool directories containing the same build flavor. The examples assume a checkout of this version, an AVX2 build of v2.8.0 in `../reference` and the new build in `../candidate`. For release archives, point the arguments at the extracted `tools` directories.
@@ -22,6 +24,8 @@ Every comparison requires a GoldSrc BSP with a nonempty, nonblack lighting lump.
 |---|---|
 | `atrium --size 3` | Texture-lit ceiling, raised ledges, columns and short walls |
 | `studio --size 3` | Same atrium with 36 rotated, 108-triangle studio meshes |
+| `arcade --size 6` | Point lights and 144 meshes spaced 128 units apart |
+| `exhibit --size 3` | Point lights and 144 meshes spaced 64 units apart |
 | `gallery --size 8` | 64 opaque brush entities and 16 lights |
 | `grid --size 6` | Partitioned grid with point lights and full visibility for the final presets |
 | `sun --size 1` | Small room with a sky opening and environment light |
@@ -40,6 +44,8 @@ python tests/rad_hybrid.py --tools-dir ../candidate --duty 12
 
 Use `--serial-reference` with two Vulkan builds to disable the cooperative kernels on A. Check the reported kernel and AO counts to confirm that the scene exercised the intended path. `-gpuauto` can choose CPU work independently in each phase. A speedup from selecting a cheaper path does not measure shader throughput.
 
-`-gpuduty` paces queue submissions. A target of 12 means that for each millisecond from submission through fence completion, the next submission waits for at least another 7.33 ms, including intervening CPU work. Driver stalls count against this budget. A single submission can temporarily occupy the device. Use the device's own monitoring tools for whole-GPU utilization. The target is independent of VRAM use.
+`-gpuduty` paces queue submissions. A target of 12 means that each millisecond charged requires another 7.33 ms before the next submission, including intervening CPU work. AO uses the queue clock plus 10% and 50 microseconds of headroom when supported, capped at the submission-to-fence time. Other submissions and invalid readings use the entire interval. A single submission can temporarily occupy the device. Use the device's own monitoring tools for whole-GPU utilization. The target is independent of VRAM use.
+
+Use `--cooldown 2` to leave two untimed seconds between builds on a shared desktop. A nonzero `--max-delta` permits differences between A and B. Repeated builds of the same preset on each side must still have identical lighting.
 
 For cache behavior and command-line controls, see [Final lighting](FINAL_LIGHTING.md).

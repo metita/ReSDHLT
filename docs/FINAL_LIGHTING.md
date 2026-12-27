@@ -63,9 +63,11 @@ For example, on a 12-thread PC pass `-threads 5 -low` to each tool. Add the foll
 -gpuauto -gpuduty 25 -profile
 ```
 
-`-gpuduty` accepts integers from 1 to 100. The command line defaults to 100, which leaves submission unrestricted. Lower settings pace the Vulkan queue. RAD charges the entire interval from submission to fence completion, including driver waits. It counts intervening CPU work towards the rest before the next submission. A long idle period cannot accumulate credit for a burst. At 25%, a 2 ms submission requires a 6 ms gap. Other processes, driver scheduling and short bursts can raise device-wide utilization above the target. This setting does not limit VRAM or clock speeds.
+`-gpuduty` accepts integers from 1 to 100. The command line defaults to 100, which leaves submission unrestricted. Lower settings pace the Vulkan queue. At 25%, a charge of 2 ms requires a 6 ms gap. Intervening CPU work counts towards that gap. A long idle period cannot accumulate credit for a burst. Other processes, driver scheduling and short bursts can raise device-wide utilization above the target. This setting does not limit VRAM or clock speeds.
 
-With a target below 100, `-profile` prints the number of submissions, longest interval, total submit-to-fence time and pacing sleep. Zero submissions means the job completed without sending work to Vulkan. For hybrid lighting, the AO counters separate BSP-only, model and CPU samples. The times overlap with CPU work. Use total elapsed time to compare builds.
+For AO, RAD uses the Vulkan queue clock when available. It adds 10% and 50 microseconds for overhead, capped at the time from submission to the completion fence. That avoids multiplying a CPU scheduling delay by the rest factor. All other work and any invalid or missing readings use the whole submission-to-fence interval. Set `SDHLT_GPU_TIMESTAMPS=0` to test this fallback.
+
+With a target below 100, `-profile` reports submissions, the longest interval, total submission-to-fence time, pacing sleep, time charged and timed AO work. Zero submissions means the job completed without sending work to Vulkan. For hybrid lighting, the AO counters separate BSP-only, model and CPU samples. The times overlap with CPU work. Use total elapsed time to compare builds.
 
 ## Rendering
 
