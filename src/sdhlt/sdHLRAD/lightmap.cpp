@@ -12,6 +12,10 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <memory>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 
 edgeshare_t     g_edgeshare[MAX_MAP_EDGES];
 vec3_t          g_face_centroids[MAX_MAP_EDGES]; // BUG: should this be [MAX_MAP_FACES]?
@@ -581,6 +585,10 @@ typedef struct
 	vec3_t			*lmcache_normal; // record the phong normals
 	int				*lmcache_wallflags; // wallflag_t
 	vec_t			*lmcache_ao; // -aoall: AO blend factor of each point, NULL otherwise
+	bool            defer_ao;
+#ifdef SDHLT_GPU
+	HybridAOJob     *ao_job;
+#endif
 	int				lmcachewidth;
 	int				lmcacheheight;
 }
@@ -722,7 +730,7 @@ static void     CalcFaceExtents(lightinfo_t* l)
 		l->lmcache_stride = g_lmcache_stride;
 		if (g_face_patches[l->surfnum] && (unsigned)g_face_patches[l->surfnum]->emitstyle >= ALLSTYLES)
 			l->lmcache_stride = ALLSTYLES;
-		if (g_gpu_phase == 0)
+		if (g_gpu_phase == 0 && !l->defer_ao)
 		{
 			// Reuse thread-local buffers across faces to avoid ~3 GB of VirtualAlloc/free churn
 			struct tls_lm_buf_t
@@ -3122,51 +3130,60 @@ struct pcf_cache_t
 };
 static_assert (MAX_PCF * MAX_PCF <= 64, "PCF validity mask overflow");
 
-template <typename Test>
-static float PCFVisibility (const vec3_t pos, const pcfplane_t *p, pcf_cache_t &cache, Test test,
-                            const signed char *early_beam = NULL, bool taps_proven_empty = false)
+static inline void CheckPCFTap(const vec3_t pos, const pcfplane_t *p, pcf_cache_t &cache,
+                               int i, int j, bool taps_proven_empty)
 {
 	const int n = g_pcf;
 	const vec_t step = (vec_t)TEXTURE_STEP / n;
 	const vec_t start = -TEXTURE_STEP / 2.0 + step / 2.0;
 	const vec_t rot = 0.70710678118;
 
+	const int index = i * n + j;
+	const unsigned long long bit = 1ULL << index;
+	vec3_t &tap = cache.taps[index];
+	if (!(cache.checked & bit))
+	{
+		cache.checked |= bit;
+		const vec_t raw_s = start + i * step;
+		const vec_t raw_t = start + j * step;
+		VectorCopy (pos, tap);
+		VectorMA (tap, raw_s * rot - raw_t * rot, p->textoworld[0], tap);
+		VectorMA (tap, raw_s * rot + raw_t * rot, p->textoworld[1], tap);
+		const vec_t s = DotProduct (tap, p->worldtotex[0]) + p->texshift[0];
+		const vec_t t = DotProduct (tap, p->worldtotex[1]) + p->texshift[1];
+		if (s < p->texbounds[0] || s > p->texbounds[1] || t < p->texbounds[2] || t > p->texbounds[3])
+			return;
+		if (taps_proven_empty)
+		{
+			cache.valid |= bit;
+		}
+		else
+		{
+			if (cache.tap_root == INT_MIN)
+			{
+				cache.tap_root = std::isfinite (p->tap_radius) ? FindTnodeForSphere (pos, p->tap_radius) : 0;
+			}
+			const bool tap_ok = (cache.tap_root < 0)
+				? (cache.tap_root != CONTENTS_SOLID && cache.tap_root != CONTENTS_SKY)
+				: (TestLineFromNode (cache.tap_root, pos, tap) == CONTENTS_EMPTY);
+			if (tap_ok)
+				cache.valid |= bit;
+		}
+	}
+}
+
+template <typename Test>
+static float PCFVisibility (const vec3_t pos, const pcfplane_t *p, pcf_cache_t &cache, Test test,
+                            const signed char *early_beam = NULL, bool taps_proven_empty = false)
+{
+	const int n = g_pcf;
 	auto eval_tap = [&](int i, int j, int &tested_acc, int &visible_acc)
 	{
 		const int index = i * n + j;
-		const unsigned long long bit = 1ULL << index;
-		vec3_t &tap = cache.taps[index];
-		if (!(cache.checked & bit))
-		{
-			cache.checked |= bit;
-			const vec_t raw_s = start + i * step;
-			const vec_t raw_t = start + j * step;
-			VectorCopy (pos, tap);
-			VectorMA (tap, raw_s * rot - raw_t * rot, p->textoworld[0], tap);
-			VectorMA (tap, raw_s * rot + raw_t * rot, p->textoworld[1], tap);
-			const vec_t s = DotProduct (tap, p->worldtotex[0]) + p->texshift[0];
-			const vec_t t = DotProduct (tap, p->worldtotex[1]) + p->texshift[1];
-			if (s < p->texbounds[0] || s > p->texbounds[1] || t < p->texbounds[2] || t > p->texbounds[3])
-				return;
-			if (taps_proven_empty)
-			{
-				cache.valid |= bit;
-			}
-			else
-			{
-				if (cache.tap_root == INT_MIN)
-				{
-					cache.tap_root = std::isfinite (p->tap_radius) ? FindTnodeForSphere (pos, p->tap_radius) : 0;
-				}
-				const bool tap_ok = (cache.tap_root < 0)
-					? (cache.tap_root != CONTENTS_SOLID && cache.tap_root != CONTENTS_SKY)
-					: (TestLineFromNode (cache.tap_root, pos, tap) == CONTENTS_EMPTY);
-				if (tap_ok)
-					cache.valid |= bit;
-			}
-		}
-		if (!(cache.valid & bit))
+		CheckPCFTap(pos, p, cache, i, j, taps_proven_empty);
+		if (!(cache.valid & (1ULL << index)))
 			return;
+		const vec3_t &tap = cache.taps[index];
 		tested_acc++;
 		if (test (tap))
 			visible_acc++;
@@ -3231,6 +3248,7 @@ static float PCFVisibility (const vec3_t pos, const pcfplane_t *p, pcf_cache_t &
 
 // After all tap positions have been checked they are immutable for this
 // sample. Pack only valid ones, keeping the four-corner early exit intact.
+template<bool sky = false>
 static float PCFPackedVisibility(const vec3_t pos, const vec3_t target, pcf_cache_t &cache, int node)
 {
 	if (cache.packed_count < 0)
@@ -3252,17 +3270,25 @@ static float PCFPackedVisibility(const vec3_t pos, const vec3_t target, pcf_cach
 				if ((i != 0 && i != n - 1) || (j != 0 && j != n - 1))
 					append(i * n + j);
 	}
+	auto visible_one = [&](const vec3_t start)
+	{
+		if (!sky)
+			return TestLineFromNode(node, start, target) == CONTENTS_EMPTY;
+		vec3_t end;
+		VectorAdd(start, target, end);
+		return TestLine(start, end) == CONTENTS_SKY;
+	};
 	if (!cache.packed_count)
-		return TestLineFromNode(node, pos, target) == CONTENTS_EMPTY ? 1.0f : 0.0f;
+		return visible_one(pos) ? 1.0f : 0.0f;
 	int visible = 0, k = 0;
 	for (; k + 4 <= cache.packed_count; k += 4)
 	{
-		visible += VisiblePCFTaps4(node, &cache.packed[k], target);
+		visible += sky ? SkyPCFTaps4(&cache.packed[k], target) : VisiblePCFTaps4(node, &cache.packed[k], target);
 		if (!k && cache.four_corners && (visible == 0 || visible == 4))
 			return visible ? 1.0f : 0.0f;
 	}
 	for (; k < cache.packed_count; ++k)
-		visible += TestLineFromNode(node, cache.packed[k], target) == CONTENTS_EMPTY;
+		visible += visible_one(cache.packed[k]);
 	return (float)visible / cache.packed_count;
 }
 
@@ -3301,12 +3327,17 @@ float RadGpuPCFNear (const vec3_t pos, const vec3_t target, int face)
 static float PCFShadowSky (const vec3_t pos, const vec3_t skydir, const pcfplane_t *p, pcf_cache_t &cache,
                            bool taps_proven_empty = false)
 {
-	return PCFVisibility (pos, p, cache, [&](const vec3_t tap)
+	// Diffuse sky rays share one grid across thousands of directions. Validate
+	// it once and keep the first four lanes in the original corner order.
+	if (cache.checked != (~0ULL >> (64 - g_pcf * g_pcf)))
 	{
-		vec3_t end;
-		VectorMA (tap, -BOGUS_RANGE, skydir, end);
-		return TestLine (tap, end) == CONTENTS_SKY;
-	}, NULL, taps_proven_empty);
+		for (int i = 0; i < g_pcf; ++i)
+			for (int j = 0; j < g_pcf; ++j)
+				CheckPCFTap(pos, p, cache, i, j, taps_proven_empty);
+	}
+	vec3_t offset;
+	VectorScale(skydir, -BOGUS_RANGE, offset);
+	return PCFPackedVisibility<true>(pos, offset, cache, 0);
 }
 
 // =====================================================================================
@@ -3505,6 +3536,9 @@ struct gathertile_t
     bool            ao_root_is_single;
     single_tnode_t  ao_root_stn;
     vec3_t          ao_normal;
+    int             ao_free_axis;
+    unsigned        ao_rows_used;
+    struct AORow { vec_t x, y, alpha; } ao_rows[GATHERTILE_SIDE];
     unsigned        ao_oct_resolved;
     int             ao_oct_roots[8];
     unsigned        ao_oct_is_single;
@@ -5774,6 +5808,53 @@ struct AORaySchedule
 	vec3_t cone_min[48], cone_max[48];
 	vec3_t cone_end_min[48], cone_end_max[48];
 	std::vector<AORay> rays;
+	// Lazily bucket a dense hemisphere by cone. Keep original indices for
+	// the final reduction, including the order of floating-point rounding.
+	std::vector<unsigned> order;
+	unsigned ends[48];
+	std::vector<uint32_t> hits;
+
+	void prepare_cones()
+	{
+		if (order.empty())
+		{
+			unsigned counts[48] = {};
+			for (const auto& r : rays)
+				++counts[r.cone];
+			unsigned total_count = 0;
+			for (int k = 0; k < 48; ++k)
+			{
+				ends[k] = total_count;
+				total_count += counts[k];
+			}
+			order.resize(rays.size());
+			for (unsigned i = 0; i < rays.size(); ++i)
+				order[ends[rays[i].cone]++] = i;
+		}
+		hits.assign((rays.size() + 31) / 32, 0);
+	}
+
+	vec_t sum_hits(vec_t saturation) const
+	{
+		vec_t sum = 0;
+		for (size_t k = 0; k < hits.size(); ++k)
+		{
+			for (uint32_t bits = hits[k]; bits; bits &= bits - 1)
+			{
+#ifdef _MSC_VER
+				unsigned long bit;
+				_BitScanForward(&bit, bits);
+#else
+				const unsigned bit = (unsigned)__builtin_ctz(bits);
+#endif
+				sum += rays[k * 32 + bit].weight;
+				if (sum >= saturation)
+					return total;
+			}
+		}
+		return sum;
+	}
+
 	std::vector<vec_t> dir_axis[3];
 	std::vector<vec_t> ray_weight;
 	static constexpr unsigned wall_slots = 16;
@@ -5860,6 +5941,7 @@ static AORaySchedule& GetAORaySchedule(const vec3_t normal)
 		e.cone_end_max[i][0] = e.cone_end_max[i][1] = e.cone_end_max[i][2] = -1e30f;
 	}
 	e.rays.clear();
+	e.order.clear();
 	e.total = 0;
 	for (int i = 0; i < directions; ++i)
 	{
@@ -5967,7 +6049,7 @@ static bool HybridAOTileClear(const gathertile_t &tile, const vec3_t normal)
 }
 #endif
 
-static vec_t AmbientOcclusionAlpha (const vec3_t spot, const vec3_t pointnormal, gathertile_t *tile = NULL)
+static vec_t TraceAmbientOcclusion (const vec3_t spot, const vec3_t pointnormal, gathertile_t *tile)
 {
 	// Diagnostic switch for exact same-binary comparisons. The legacy path
 	// also handles exceptional normals without caching them.
@@ -6001,6 +6083,8 @@ static vec_t AmbientOcclusionAlpha (const vec3_t spot, const vec3_t pointnormal,
 				tile->ao_root_is_single = (tile->ao_root >= 0)
 					? TryClassifyAOSingleWall(tile->ao_root, tile->aabb_min, tile->aabb_max, tmins, tmaxs, tile->ao_root_stn, 16)
 					: false;
+				if (tile->ao_root >= 0 && !tile->ao_root_is_single && !tile->ao_check_opaque && batch.rays.size() >= 96)
+					tile->ao_free_axis = AOIndependentAxis(tile->ao_root, tmins, tmaxs);
 				tile->ao_oct_resolved = 0;
 				tile->ao_oct_is_single = 0;
 				tile->ao_cone_resolved = 0;
@@ -6193,7 +6277,8 @@ static vec_t AmbientOcclusionAlpha (const vec3_t spot, const vec3_t pointnormal,
 		}
 
 		// Hierarchical octant -> 48 sub-cone culling with endpoint-solid and virtual single-wall proofs.
-		// Iterate in the exact original ray order so weights and saturation keep identical math.
+		// Resolve the BSP subtree or wall once for a cone, then test its
+		// rays and reduce the resulting hit bits in the original order.
 		const bool use_octants = ao_root >= 0 && batch.rays.size() >= 16;
 		const bool use_cones = ao_root >= 0 && batch.rays.size() >= 96;
 		int oct_roots[8] = {};
@@ -6207,8 +6292,13 @@ static vec_t AmbientOcclusionAlpha (const vec3_t spot, const vec3_t pointnormal,
 		float cone_front[48];
 		unsigned long long cone_is_single = 0;
 
-		for (const AORay& ray : batch.rays)
+		const bool grouped = use_cones;
+		if (grouped)
+			batch.prepare_cones();
+		for (size_t first = 0, end; first < batch.rays.size(); first = end)
 		{
+			const AORay& ray = batch.rays[grouped ? batch.order[first] : first];
+			end = grouped ? batch.ends[ray.cone] : first + 1;
 			int node = ao_root;
 			const single_tnode_t* active_stn = NULL;
 			float active_front = 0.0f;
@@ -6371,62 +6461,72 @@ static vec_t AmbientOcclusionAlpha (const vec3_t spot, const vec3_t pointnormal,
 			const bool test_opaque = (opaque_octants & (1u << ray.octant)) != 0;
 			if (node < 0 && node != CONTENTS_SOLID && !test_opaque)
 				continue;
-			bool hit;
-			if (node < 0)
+			for (size_t ri = first; ri < end; ++ri)
 			{
-				hit = (node == CONTENTS_SOLID);
-			}
-			else if (active_stn)
-			{
-				const single_tnode_t& stn = *active_stn;
-				const vec_t* d = dirs[ray.direction];
-				float back;
-				if (stn.type < plane_anyx)
+				const size_t index = grouped ? batch.order[ri] : ri;
+				const AORay& current = batch.rays[index];
+				bool hit;
+				if (node < 0)
 				{
-					const int axis = stn.type;
-					back = (float)((spot[axis] + g_ao_scale * d[axis]) - stn.dist);
+					hit = (node == CONTENTS_SOLID);
+				}
+				else if (active_stn)
+				{
+					const single_tnode_t& stn = *active_stn;
+					const vec_t* d = dirs[current.direction];
+					float back;
+					if (stn.type < plane_anyx)
+					{
+						const int axis = stn.type;
+						back = (float)((spot[axis] + g_ao_scale * d[axis]) - stn.dist);
+					}
+					else
+					{
+						const vec_t d0 = spot[0] + g_ao_scale * d[0];
+						const vec_t d1 = spot[1] + g_ao_scale * d[1];
+						const vec_t d2 = spot[2] + g_ao_scale * d[2];
+						back = (float)((d0 * stn.normal[0] + d1 * stn.normal[1] + d2 * stn.normal[2]) - stn.dist);
+					}
+					hit = eval_single_tnode_solid(stn, active_front, back);
 				}
 				else
 				{
-					const vec_t d0 = spot[0] + g_ao_scale * d[0];
-					const vec_t d1 = spot[1] + g_ao_scale * d[1];
-					const vec_t d2 = spot[2] + g_ao_scale * d[2];
-					back = (float)((d0 * stn.normal[0] + d1 * stn.normal[1] + d2 * stn.normal[2]) - stn.dist);
+					vec3_t dest;
+					VectorMA(spot, g_ao_scale, dirs[current.direction], dest);
+					hit = TestLineSolidFromNode(node, spot, dest);
+					if (!hit && test_opaque)
+					{
+						vec3_t transparency;
+						int opaquestyle;
+						hit = TestSegmentAgainstOpaqueList(spot, dest, transparency, opaquestyle);
+					}
+					goto apply_hit;
 				}
-				hit = eval_single_tnode_solid(stn, active_front, back);
-			}
-			else
-			{
-				vec3_t dest;
-				VectorMA(spot, g_ao_scale, dirs[ray.direction], dest);
-				hit = TestLineSolidFromNode(node, spot, dest);
 				if (!hit && test_opaque)
 				{
+					vec3_t dest;
+					VectorMA(spot, g_ao_scale, dirs[current.direction], dest);
 					vec3_t transparency;
 					int opaquestyle;
 					hit = TestSegmentAgainstOpaqueList(spot, dest, transparency, opaquestyle);
 				}
-				goto apply_hit;
-			}
-			if (!hit && test_opaque)
-			{
-				vec3_t dest;
-				VectorMA(spot, g_ao_scale, dirs[ray.direction], dest);
-				vec3_t transparency;
-				int opaquestyle;
-				hit = TestSegmentAgainstOpaqueList(spot, dest, transparency, opaquestyle);
-			}
-		apply_hit:
-			if (hit)
-			{
-				occluded += ray.weight;
-				if (occluded >= saturlimit)
+			apply_hit:
+				if (hit)
 				{
-					occluded = batch.total;
-					break;
+					if (grouped)
+						batch.hits[index >> 5] |= 1u << (index & 31);
+					else
+						occluded += current.weight;
 				}
 			}
+			if (!grouped && occluded >= saturlimit)
+			{
+				occluded = batch.total;
+				break;
+			}
 		}
+		if (grouped)
+			occluded = batch.sum_hits(saturlimit);
 		vec_t occlusion = occluded / batch.total;
 		if (g_ao_gain != 1.0)
 			occlusion = pow(occlusion, g_ao_gain);
@@ -6502,6 +6602,25 @@ static vec_t AmbientOcclusionAlpha (const vec3_t spot, const vec3_t pointnormal,
 	return occlusion * g_ao_opacity;
 }
 
+// On an extruded wall or floor, a whole row can see the same BSP planes.
+// Reuse only a fully computed result with an identical normal and the same
+// coordinates on both remaining axes. Model and brush shadows opt out.
+static vec_t AmbientOcclusionAlpha(const vec3_t spot, const vec3_t normal, gathertile_t *tile = NULL)
+{
+	if (!tile || tile->ao_free_axis < 0 || tile->ao_normal[0] != normal[0]
+		|| tile->ao_normal[1] != normal[1] || tile->ao_normal[2] != normal[2])
+		return TraceAmbientOcclusion(spot, normal, tile);
+	const int axis = tile->ao_free_axis;
+	const vec_t x = spot[(axis + 1) % 3], y = spot[(axis + 2) % 3];
+	for (unsigned i = 0; i < tile->ao_rows_used; ++i)
+		if (tile->ao_rows[i].x == x && tile->ao_rows[i].y == y)
+			return tile->ao_rows[i].alpha;
+	const vec_t alpha = TraceAmbientOcclusion(spot, normal, tile);
+	if (tile->ao_rows_used < GATHERTILE_SIDE)
+		tile->ao_rows[tile->ao_rows_used++] = {x, y, alpha};
+	return alpha;
+}
+
 // -ao as upstream: darken the direct light gathered for this sample, except what came
 // from texlights on occluding faces (emitterlight)
 static void ApplyAmbientOcclusion (const vec3_t spot, const vec3_t pointnormal, vec3_t *sampled,
@@ -6544,9 +6663,8 @@ static thread_local std::vector<gathertile_t> t_gathertiles;
 // a candidate; only identical gather inputs may share a completed cell.
 static thread_local std::vector<int> t_sample_slots;
 
-static int PreviousSample(const std::vector<lmsample_t> &prep, int i)
+static uint32_t SamplePositionKey(const lmsample_t &p)
 {
-	const lmsample_t &p = prep[i];
 	uint32_t key = (uint32_t)p.surface;
 	for (int k = 0; k < 3; ++k)
 	{
@@ -6555,7 +6673,13 @@ static int PreviousSample(const std::vector<lmsample_t> &prep, int i)
 		memcpy (&bits, &p.spot[k], sizeof bits);
 		key = (key ^ bits) * 2654435761u;
 	}
-	int &slot = t_sample_slots[(key ^ (key >> 16)) & (t_sample_slots.size () - 1)];
+	return key ^ (key >> 16);
+}
+
+static int PreviousSample(const std::vector<lmsample_t> &prep, int i)
+{
+	const lmsample_t &p = prep[i];
+	int &slot = t_sample_slots[SamplePositionKey(p) & (t_sample_slots.size () - 1)];
 	if (slot >= 0)
 	{
 		const lmsample_t &old = prep[slot];
@@ -6633,6 +6757,8 @@ static void BuildGatherTiles (const lightinfo_t *l, const std::vector<lmsample_t
 			tile.key = 0;
 			tile.lights.clear ();
 			tile.ao_state = 0;
+			tile.ao_free_axis = -1;
+			tile.ao_rows_used = 0;
 			tile.hybrid_clear = 0;
 			tile.ao_check_opaque = false;
 			tile.ao_root = 0;
@@ -7089,6 +7215,7 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 	{
 		const bool host_models = num_models > 0 && !GpuHybridAOModels ();
 		const bool models_only = GpuHybridAOModelsOnly ();
+		const bool split = GpuHybridAOSplit ();
 		size_t host_samples = 0;
 		for (int cell = 0; cell < numpoints; ++cell)
 		{
@@ -7106,7 +7233,10 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 			// Keep those samples on the face worker, overlapping Vulkan.
 			// At low duty, the existing BSP cone and wall cache is cheaper
 			// than a round trip for a sample with no nearby models.
-			if ((g_opaque_face_count && OpaqueSphereNearAny(p.spot, g_ao_scale)) ||
+			// Select by position, never by worker availability. Repeated
+			// samples must always take the same floating-point path.
+			if ((split && (SamplePositionKey(p) & 0x80000000u)) ||
+				(g_opaque_face_count && OpaqueSphereNearAny(p.spot, g_ao_scale)) ||
 				(host_models && StudioSphereNearAny(p.spot, g_ao_scale)) ||
 				(models_only && !StudioSphereNearAny(p.spot, g_ao_scale)))
 			{
@@ -7384,7 +7514,9 @@ void CalcLightmap (lightinfo_t *l, byte *styles, int pass, unsigned char *lmflag
 	}
 	} // end apass
 #ifdef SDHLT_GPU
-	if (ao_job)
+	if (ao_job && l->defer_ao && !cpu_adapt)
+		l->ao_job = ao_job;
+	else if (ao_job)
 		GpuHybridAOCollect (ao_job, l->lmcache_ao);
 #endif
 	if (cpu_adapt)
@@ -7419,7 +7551,7 @@ static bool EmptyDirectGrid(int pass)
 	return pass == LM_NORMAL && !g_has_step0_lights && !g_ao_enable && !g_drawnudge && !g_raybench;
 }
 
-static bool     BuildFacelights_Begin(const int facenum, facebuild_t *fb, int pass)
+static bool     BuildFacelights_Begin(const int facenum, facebuild_t *fb, int pass, bool defer_ao = false)
 {
     dface_t*        f;
 	unsigned char  *f_styles = fb->f_styles;
@@ -7465,6 +7597,7 @@ static bool     BuildFacelights_Begin(const int facenum, facebuild_t *fb, int pa
 
     l.surfnum = facenum;
     l.face = f;
+    l.defer_ao = defer_ao;
 
 	VectorCopy (g_translucenttextures[g_texinfo[f->texinfo].miptex], l.translucent_v);
 	l.translucent_b = !VectorCompare (l.translucent_v, vec3_origin);
@@ -8221,7 +8354,7 @@ static void     BuildFacelights_End(const int facenum, facebuild_t *fb, int pass
 		patch->totallight_all = NULL;
 		patch->directlight_all = NULL;
 	}
-	if (pass != LM_NORMAL)
+	if (pass != LM_NORMAL || l.defer_ao)
 	{
 		free (l.lmcache);
 		free (l.lmcache_normal);
@@ -8231,6 +8364,48 @@ static void     BuildFacelights_End(const int facenum, facebuild_t *fb, int pass
 	}
 	free (l.lmcache_ao);
 }
+
+#ifdef SDHLT_GPU
+// A small FIFO per worker keeps CPU lighting moving during Vulkan pacing.
+// Each pending face owns its lightmap buffers until the same worker finishes
+// the blur. The queue is drained before the worker returns or cache writes.
+void BuildFacelightsHybrid(int)
+{
+	constexpr unsigned capacity = 4;
+	std::unique_ptr<facebuild_t[]> faces(new facebuild_t[capacity]);
+	unsigned head = 0, count = 0;
+	auto finish = [&]()
+	{
+		facebuild_t &fb = faces[head];
+		const int face = fb.l.surfnum;
+		CpuFaceDependency dependency(face);
+		PROF_SCOPE(PROF_BUILDFACELIGHTS);
+		GpuHybridAOCollect(fb.l.ao_job, fb.l.lmcache_ao);
+		BuildFacelights_End(face, &fb, LM_NORMAL);
+		head = (head + 1) % capacity;
+		--count;
+	};
+	int face;
+	while ((face = GetThreadWork()) != -1)
+	{
+		if (!cpu_face_reuse.empty() && cpu_face_reuse[face])
+			continue;
+		if (count == capacity)
+			finish();
+		CpuFaceDependency dependency(face);
+		PROF_SCOPE(PROF_BUILDFACELIGHTS);
+		facebuild_t &fb = faces[(head + count) % capacity];
+		if (!BuildFacelights_Begin(face, &fb, LM_NORMAL, true))
+			continue;
+		if (fb.l.ao_job)
+			++count;
+		else
+			BuildFacelights_End(face, &fb, LM_NORMAL);
+	}
+	while (count)
+		finish();
+}
+#endif
 
 void            BuildFacelights(const int facenum)
 {

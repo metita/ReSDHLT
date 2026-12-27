@@ -39,7 +39,14 @@ layout(push_constant) uniform Params
 };
 
 #define AO_THREADED_BVH
+#ifdef AO_PARALLEL
+// One bit per model, plus one bit per nonempty word. The second level
+// lets a ray skip a thousand distant props with a single mask test.
+shared uint groupMask[32];
+shared uint groupWords;
+#else
 uvec4 aoModelMask;
+#endif
 #include "studio_trace.glsl"
 
 // All AO endpoints lie inside the same cube. Skip strictly one-sided
@@ -78,6 +85,16 @@ int commonRoot(vec3 p, vec3 normal, float extent)
     return node;
 }
 
+void includeModel(inout uvec4 mask, uint m)
+{
+#ifdef AO_PARALLEL
+    atomicOr(groupMask[m >> 5u], 1u << (m & 31u));
+    atomicOr(groupWords, 1u << (m >> 5u));
+#else
+    mask[m >> 5u] |= 1u << (m & 31u);
+#endif
+}
+
 // Large combined MDLs often span the whole map even though their triangles
 // only occupy a few corners. Cull a model only if its entire hierarchy
 // excludes the ray envelope. Keep unsupported brushes for CPU fallback.
@@ -87,7 +104,11 @@ uvec4 candidateModels(vec3 p, float extent, uint first, uint stride)
     uint nodes = floatBitsToUint(faceGap[studioBoxOfs + 1u]);
     // One sample shares the candidate set across all its rays. Larger
     // scenes keep the full traversal, including unsupported model modes.
+#ifdef AO_PARALLEL
+    if (count > 1024u) return uvec4(0xffffffffu);
+#else
     if (count > 128u) return uvec4(0xffffffffu);
+#endif
     uvec4 mask = uvec4(0u);
     for (uint m = first; m < count; m += stride)
     {
@@ -95,7 +116,7 @@ uvec4 candidateModels(vec3 p, float extent, uint first, uint stride)
         uint i = floatBitsToUint(faceGap[header + 10u]);
         if (i == 0xffffffffu || floatBitsToUint(faceGap[header + 11u]) != 0u)
         {
-            mask[m >> 5u] |= 1u << (m & 31u);
+            includeModel(mask, m);
             continue;
         }
         if (i == 0xfffffffeu) continue;
@@ -114,7 +135,7 @@ uvec4 candidateModels(vec3 p, float extent, uint first, uint stride)
                 ++i;
             else
             {
-                mask[m >> 5u] |= 1u << (m & 31u);
+                includeModel(mask, m);
                 break;
             }
         }
@@ -127,7 +148,6 @@ uvec4 candidateModels(vec3 p, float extent, uint first, uint stride)
 // run out of order. A level 5 sample needs 1026 directions, just over 4 KiB.
 #ifdef AO_PARALLEL
 shared int groupRoot;
-shared uint groupMask[4];
 shared float weights[1026];
 shared uint contributions[33];
 shared float total;
@@ -150,12 +170,10 @@ void main()
     if (lane == 0u) groupRoot = commonRoot(center, vec3(s.nx, s.ny, s.nz), aoScale + 1.0);
     if (studioBoxOfs != 0u)
     {
-        if (lane < 4u) groupMask[lane] = 0u;
+        if (lane < 32u) groupMask[lane] = 0u;
+        if (lane == 0u) groupWords = 0u;
         barrier();
-        uvec4 localMask = candidateModels(center, aoScale + 1.0, lane, 64u);
-        for (uint word = 0u; word < 4u; ++word)
-            if (localMask[word] != 0u)
-                atomicOr(groupMask[word], localMask[word]);
+        candidateModels(center, aoScale + 1.0, lane, 64u);
     }
 
     if (lane < 33u) contributions[lane] = 0u;
@@ -182,9 +200,8 @@ void main()
     }
     barrier();
     aoTraceRoot = groupRoot;
-    aoModelMask = studioBoxOfs == 0u ? uvec4(0u) :
-        uvec4(groupMask[0], groupMask[1], groupMask[2], groupMask[3]);
-    bool hasModels = any(notEqual(aoModelMask, uvec4(0u)));
+    bool hasModels = studioBoxOfs != 0u &&
+        (groupWords != 0u || floatBitsToUint(faceGap[studioBoxOfs]) > 1024u);
     if (aoTraceRoot < 0 && aoTraceRoot != CONTENTS_SOLID && !hasModels)
     {
         if (lane == 0u) outAlpha[idx] = 0.0;

@@ -98,6 +98,24 @@ static void check_duty_cycle ()
     using rad::gpu::DutyCycle;
     using namespace std::chrono;
     const DutyCycle::Time start{};
+    using rad::gpu::elapsed_gpu_ns;
+    check(elapsed_gpu_ns(42, 46, 64, 2.5) == 10, "wrong timestamp period");
+    check(elapsed_gpu_ns((UINT64_C(1) << 36) - 2, 3, 36, 2) == 10, "timestamp wrap");
+    check(elapsed_gpu_ns(UINT64_MAX, 1, 64, 1) == 2, "full-width timestamp wrap");
+    check(elapsed_gpu_ns(0, 1, 0, 1) == 0 && elapsed_gpu_ns(0, 1, 65, 1) == 0,
+          "invalid timestamp bits");
+    DutyCycle queued(50);
+    queued.submitted(start);
+    queued.completed(start + milliseconds(20), 1000000);
+    check(queued.measured_count() == 1 && std::abs(queued.measured_seconds() - 0.001) < 1e-8,
+          "lost device measurement");
+    check(queued.delay(start + milliseconds(20)) == microseconds(1150), "unexpected padded charge");
+    queued.submitted(start + milliseconds(25));
+    queued.completed(start + milliseconds(26), 2000000);
+    check(queued.delay(start + milliseconds(26)) == milliseconds(1), "unreliable timestamp accepted");
+    check(queued.measured_count() == 1 && std::abs(queued.charged_seconds() - 0.00215) < 1e-8,
+          "wall time fallback not charged");
+    check(std::abs(queued.active_seconds() - 0.021) < 1e-8, "lost host time");
     for (int percent : {1, 25, 50, 100})
     {
         DutyCycle duty (percent);

@@ -1117,12 +1117,12 @@ namespace
                     batch[i].normal[1] = it.normal[1];
                     batch[i].normal[2] = it.normal[2];
                 }
-                const double before = paced ? rad::gpu::get_duty_metrics ().active_seconds : 0;
+                const double before = paced ? rad::gpu::get_duty_metrics ().charged_seconds : 0;
                 if (rad::gpu::ao_run (batch.data (), n, models, (float)g_ao_scale, (float)g_ao_gain,
                                       (float)g_ao_opacity, (float)g_ao_minweight, alphas))
                 {
                     if (paced)
-                        schedule.completed (n, limit, rad::gpu::get_duty_metrics ().active_seconds - before);
+                        schedule.completed (n, limit, rad::gpu::get_duty_metrics ().charged_seconds - before);
                     for (size_t i = 0; i < n; i++)
                     {
                         if (alphas[i] < 0.0f)
@@ -1364,12 +1364,18 @@ namespace
         std::condition_variable ready, completed;
         std::deque<HybridAOJob *> pending;
         size_t host_samples = 0;
-        bool models_only = false;
+        bool models_only = false, split = false;
         bool stopping = false, active = true, cacheable = true, enabled = true;
         std::thread worker;
 
         void run ()
         {
+#ifdef _WIN32
+            // Match the gather device thread. Waking promptly after a
+            // fence avoids charging a CPU time slice as GPU activity.
+            // The process-wide -low priority class is unchanged.
+            SetThreadPriority (GetCurrentThread (), THREAD_PRIORITY_ABOVE_NORMAL);
+#endif
             std::vector<HybridAOJob *> group;
             gpu_chunk combined{};
             std::unique_lock<std::mutex> lock (mutex);
@@ -1421,7 +1427,7 @@ namespace
 int GpuHybridAOMode ()
 {
     if (!hybrid || !hybrid->enabled) return 0;
-    return (g_data->ao_models ? 2 : 1) + (hybrid->models_only ? 8 : 0) +
+    return (g_data->ao_models ? 2 : 1) + (hybrid->models_only ? 8 : 0) + (hybrid->split ? 16 : 0) +
         (rad::gpu::ao_parallel_rays (g_numskynormals[g_ao_level]) ? 4 : 0);
 }
 
@@ -1473,6 +1479,11 @@ bool GpuHybridAOModels ()
 bool GpuHybridAOModelsOnly ()
 {
     return hybrid->models_only;
+}
+
+bool GpuHybridAOSplit ()
+{
+    return hybrid->split;
 }
 
 void GpuHybridAOSubmit (HybridAOJob *job, size_t host_samples)
@@ -1533,7 +1544,8 @@ bool GpuBuildFacelights ()
         // AO is independent of emitter count. A room with one sun and
         // thousands of model-adjacent samples can still be AO-bound.
         extern int num_models;
-        const bool heavy_ao = g_ao_enable && g_ao_all && g_numfaces >= 512 &&
+        const bool heavy_ao = g_ao_enable && g_ao_all &&
+            (g_numfaces >= 512 || (num_models >= 64 && g_ao_level >= 4)) &&
             (g_ao_level >= 4 || (num_models > 0 && g_ao_level >= 3));
         const char *policy = std::getenv ("SDHLT_GPU_HYBRID");
         const bool force_hybrid = policy && !std::strcmp (policy, "1");
@@ -1588,6 +1600,9 @@ bool GpuBuildFacelights ()
         g_data->ao_models = !(models && *models == '0');
         extern int num_models;
         hybrid->models_only = num_models > 0 && g_data->ao_models && g_gpu_duty <= 50;
+        // With few lights the CPU can finish its direct work well before a
+        // paced queue. Share the expensive mesh hemisphere work as well.
+        hybrid->split = hybrid->models_only && g_gpu_duty <= 20 && light_stats.total < 128;
         Log ("GPU auto: tiled CPU direct lighting + Vulkan AO (%s, %zu active lights)\n",
              rad::gpu::device_name ().c_str (), light_stats.total);
         return false;

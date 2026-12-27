@@ -610,6 +610,41 @@ int             RefineTnodeForAxialBounds(int node, const vec3_t mins, const vec
     return node;
 }
 
+// Find a coordinate that cannot affect a BSP trace anywhere inside this
+// envelope. A crossing removes its axis. Tilted planes and expensive
+// subtrees decline the shortcut. Keep a margin for rounded ray midpoints.
+static unsigned AOTraceAxes(int node, const vec3_t mins, const vec3_t maxs, unsigned axes, int &budget)
+{
+    while (node >= 0 && axes != 7)
+    {
+        const tnode_t &n = tnodes[node];
+        if (--budget < 0 || n.type >= plane_anyx)
+            return 7;
+        const int axis = n.type;
+        if (mins[axis] - n.dist > 1.0f)
+            node = n.children[0];
+        else if (maxs[axis] - n.dist < -1.0f)
+            node = n.children[1];
+        else
+        {
+            axes = AOTraceAxes(n.children[0], mins, maxs, axes | (1u << axis), budget);
+            node = n.children[1];
+        }
+    }
+    return axes;
+}
+
+int AOIndependentAxis(int node, const vec3_t mins, const vec3_t maxs)
+{
+    int budget = 48;
+    const unsigned axes = AOTraceAxes(node, mins, maxs, 0, budget);
+    int result = -1;
+    for (int k = 0; k < 3; ++k)
+        if (!(axes & (1u << k)) && (result < 0 || maxs[k] - mins[k] > maxs[result] - mins[result]))
+            result = k;
+    return result;
+}
+
 static inline double BoxPlaneMargin(const vec3_t mins, const vec3_t maxs)
 {
     const double mx = qmax(fabs((double)mins[0]), fabs((double)maxs[0]))
@@ -1069,7 +1104,9 @@ int             TestLineFromNode(int start_node, const vec3_t start, const vec3_
 // Four PCF rays often share almost the entire BSP walk. Keep their individual
 // endpoints and the scalar midpoint operation order. At a divergent or
 // coplanar node trace just that subtree normally, then resume the packet.
-template<bool common_start>
+// A sky packet uses parallel rays and records each lane's first sky hit.
+// A solid far child alone cannot reject it, since the near half may hit sky.
+template<bool common_start, bool sky = false>
 static int VisiblePacket(int start_node, const vec_t* const taps[4], const vec3_t target)
 {
 #if defined(__SSE2__) || defined(_M_X64)
@@ -1083,25 +1120,30 @@ static int VisiblePacket(int start_node, const vec_t* const taps[4], const vec3_
         const __m128 varying = _mm_setr_ps(taps[0][k], taps[1][k], taps[2][k], taps[3][k]);
         const __m128 fixed = _mm_set1_ps(target[k]);
         start.p[k] = common_start ? fixed : varying;
-        end.p[k] = common_start ? varying : fixed;
+        end.p[k] = sky ? _mm_add_ps(varying, fixed) : common_start ? varying : fixed;
     }
     const __m128 eps = _mm_set1_ps((float)ON_EPSILON);
     const __m128 half = _mm_set1_ps((float)(ON_EPSILON / 2));
     const __m128 neg_half = _mm_set1_ps((float)(-ON_EPSILON / 2));
     const __m128 sign = _mm_set1_ps(-0.0f);
-    int visible = 15, medium = 0, lane_medium[4] = {};
+    int visible = 15, hits = 0, medium = 0, lane_medium[4] = {};
+    auto enter_medium = [&](int leaf)
+    {
+        if (medium)
+            return medium == leaf;
+        for (int k = 0; k < 4; ++k)
+            if (lane_medium[k] && lane_medium[k] != leaf) visible &= ~(1 << k);
+        medium = leaf;
+        return visible != 0;
+    };
     for (;;)
     {
         if (node < 0)
         {
-            if (node == CONTENTS_SOLID || node == CONTENTS_SKY || (medium && medium != node))
-                return 0;
-            if (!medium)
-            {
-                for (int k = 0; k < 4; ++k)
-                    if (lane_medium[k] && lane_medium[k] != node) visible &= ~(1 << k);
-                medium = node;
-            }
+            if (sky && node == CONTENTS_SKY)
+                return hits | visible;
+            if (node == CONTENTS_SOLID || node == CONTENTS_SKY || !enter_medium(node))
+                return hits;
         }
         else
         {
@@ -1126,15 +1168,36 @@ static int VisiblePacket(int start_node, const vec_t* const taps[4], const vec3_
             {
                 const int side = sides != 0;
                 const int near_child = tn.children[side], far_child = tn.children[!side];
+                if (sky && near_child == CONTENTS_SKY)
+                    return hits | visible;
                 if (near_child == CONTENTS_SOLID || near_child == CONTENTS_SKY ||
-                    far_child == CONTENTS_SOLID || far_child == CONTENTS_SKY)
-                    return 0;
+                    (!sky && (far_child == CONTENTS_SOLID || far_child == CONTENTS_SKY)))
+                    return hits;
+                if (near_child < 0)
+                {
+                    if (!enter_medium(near_child))
+                        return hits;
+                    if (far_child < 0)
+                    {
+                        node = far_child;
+                        continue;
+                    }
+                }
                 const __m128 frac = _mm_max_ps(_mm_setzero_ps(),
                     _mm_min_ps(_mm_set1_ps(1.0f), _mm_div_ps(a, delta)));
                 Points mid;
                 for (int k = 0; k < 3; ++k)
                     mid.p[k] = _mm_add_ps(start.p[k], _mm_mul_ps(_mm_sub_ps(end.p[k], start.p[k]), frac));
-                stack[depth++] = {mid, end, far_child};
+                if (near_child < 0)
+                {
+                    start = mid;
+                    node = far_child;
+                    continue;
+                }
+                // A far leaf containing the already established medium
+                // cannot change a surviving ray's visibility.
+                if (far_child >= 0 || far_child != medium)
+                    stack[depth++] = {mid, end, far_child};
                 node = near_child;
                 end = mid;
                 continue;
@@ -1150,12 +1213,15 @@ static int VisiblePacket(int start_node, const vec_t* const taps[4], const vec3_
                 if (!(visible & (1 << k))) continue;
                 vec3_t p = {s[0][k], s[1][k], s[2][k]}, q = {e[0][k], e[1][k], e[2][k]};
                 if (medium) lane_medium[k] = medium;
-                if (TestLine_r(node, p, q, lane_medium[k], NULL) != CONTENTS_EMPTY)
+                const int result = TestLine_r(node, p, q, lane_medium[k], NULL);
+                if (sky && result == CONTENTS_SKY)
+                    hits |= 1 << k;
+                if (result != CONTENTS_EMPTY)
                     visible &= ~(1 << k);
             }
         }
         if (!visible || !depth)
-            return visible;
+            return sky ? hits : visible;
         const Frame &f = stack[--depth];
         node = f.node;
         start = f.start;
@@ -1164,9 +1230,14 @@ static int VisiblePacket(int start_node, const vec_t* const taps[4], const vec3_
 #else
     int mask = 0;
     for (int k = 0; k < 4; ++k)
+    {
+        vec3_t end;
+        if (sky)
+            VectorAdd(taps[k], target, end);
         if (TestLineFromNode(start_node, common_start ? target : taps[k],
-                             common_start ? taps[k] : target) == CONTENTS_EMPTY)
+                             sky ? end : common_start ? taps[k] : target) == (sky ? CONTENTS_SKY : CONTENTS_EMPTY))
             mask |= 1 << k;
+    }
     return mask;
 #endif
 }
@@ -1174,6 +1245,12 @@ static int VisiblePacket(int start_node, const vec_t* const taps[4], const vec3_
 int VisiblePCFTaps4(int start_node, const vec_t* const taps[4], const vec3_t target)
 {
     const int v = VisiblePacket<false>(start_node, taps, target);
+    return (v & 1) + ((v >> 1) & 1) + ((v >> 2) & 1) + (v >> 3);
+}
+
+int SkyPCFTaps4(const vec_t* const taps[4], const vec3_t offset)
+{
+    const int v = VisiblePacket<false, true>(0, taps, offset);
     return (v & 1) + ((v >> 1) & 1) + ((v >> 2) & 1) + (v >> 3);
 }
 

@@ -10,7 +10,7 @@ namespace gpu
 {
     // A fixed number of rays pays a high driver cost for open rooms, yet
     // can take too long near a detailed mesh. Learn separate BSP and mesh
-    // batch sizes from fenced submissions, excluding the pacing rests.
+    // batch sizes from charged GPU time, excluding the pacing rests.
     class AOBatchSchedule
     {
     public:

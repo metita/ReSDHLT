@@ -3611,7 +3611,16 @@ static void     RadWorld()
 			GpuHybridAOStart ();
 #endif
 			RadEnsurePositionMaps (reused > 0 && reused >= g_numfaces / 4);
-			NamedRunThreadsOnIndividual(g_numfaces, g_estimate, BuildFacelights);
+#ifdef SDHLT_GPU
+			if (GpuHybridAOMode() && !g_workbench && !g_raybench)
+			{
+				NamedRunThreadsOn(g_numfaces, g_estimate, BuildFacelightsHybrid);
+			}
+			else
+#endif
+			{
+				NamedRunThreadsOnIndividual(g_numfaces, g_estimate, BuildFacelights);
+			}
 		}
 #ifdef SDHLT_GPU
 		RadCpuFaceCacheEnd (GpuHybridAOEnd ());
@@ -5473,6 +5482,8 @@ int             main(const int argc, char** argv)
         Log("[PROF] Vulkan duty target %d%%, submit-to-fence %.6fs, pacing sleep %.6fs, "
             "%zu submissions, longest %.3fms\n", g_gpu_duty, metrics.active_seconds, metrics.sleep_seconds,
             metrics.submissions, metrics.longest_seconds * 1000.0);
+        Log("[PROF] Vulkan charged %.6fs, device AO %.6fs across %zu timed submissions\n",
+            metrics.charged_seconds, metrics.measured_seconds, metrics.measured_count);
     }
 #endif
 	FreeStudioModels(); //seedee

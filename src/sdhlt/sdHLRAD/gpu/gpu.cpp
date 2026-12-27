@@ -100,6 +100,11 @@ namespace rad
                 PFN_vkResetFences ResetFences = nullptr;
                 PFN_vkWaitForFences WaitForFences = nullptr;
                 PFN_vkQueueSubmit QueueSubmit = nullptr;
+                PFN_vkCreateQueryPool CreateQueryPool = nullptr;
+                PFN_vkDestroyQueryPool DestroyQueryPool = nullptr;
+                PFN_vkCmdResetQueryPool CmdResetQueryPool = nullptr;
+                PFN_vkCmdWriteTimestamp CmdWriteTimestamp = nullptr;
+                PFN_vkGetQueryPoolResults GetQueryPoolResults = nullptr;
             };
 
             struct device_state
@@ -110,6 +115,8 @@ namespace rad
                 VkPhysicalDevice physical = VK_NULL_HANDLE;
                 VkPhysicalDeviceMemoryProperties memory_properties = {};
                 uint32_t queue_family = 0;
+                uint32_t timestamp_bits = 0;
+                float timestamp_period = 0;
                 VkDevice device = VK_NULL_HANDLE;
                 VkQueue queue = VK_NULL_HANDLE;
                 VkCommandPool command_pool = VK_NULL_HANDLE;
@@ -251,13 +258,28 @@ namespace rad
                     g.fn.QueueSubmit(g.queue, 1, &submit, fence), vk_call::submit);
             }
 
-            bool wait_fences_locked(const char *scope, uint32_t count, const VkFence *fences)
+            bool wait_fences_locked(const char *scope, uint32_t count, const VkFence *fences,
+                                    VkQueryPool timestamps = VK_NULL_HANDLE)
             {
                 const bool ok = !g.quarantined && check_vk_locked(scope, "vkWaitForFences",
                     g.fn.WaitForFences(g.device, count, fences, VK_TRUE, GPU_FENCE_TIMEOUT_NS),
                     vk_call::fence);
                 if (ok && duty.limited())
-                    duty.completed(DutyCycle::Clock::now());
+                {
+                    const auto done = DutyCycle::Clock::now();
+                    double ns = 0;
+                    if (timestamps)
+                    {
+                        uint64_t ticks[2] = {};
+                        const auto result = g.fn.GetQueryPoolResults(g.device, timestamps, 0, 2, sizeof(ticks),
+                            ticks, sizeof(ticks[0]), VK_QUERY_RESULT_64_BIT);
+                        if (result == VK_ERROR_DEVICE_LOST)
+                            return check_vk_locked(scope, "vkGetQueryPoolResults", result);
+                        if (result == VK_SUCCESS)
+                            ns = elapsed_gpu_ns(ticks[0], ticks[1], g.timestamp_bits, g.timestamp_period);
+                    }
+                    duty.completed(done, ns);
+                }
                 return ok;
             }
 
@@ -416,6 +438,8 @@ namespace rad
                         best_score = score;
                         g.physical = devices[i];
                         g.queue_family = (uint32_t)family;
+                        g.timestamp_bits = families[family].timestampValidBits;
+                        g.timestamp_period = props.limits.timestampPeriod;
                         best_props = props;
                     }
                 }
@@ -500,6 +524,11 @@ namespace rad
                 g.fn.ResetFences = (PFN_vkResetFences)device_fn("vkResetFences");
                 g.fn.WaitForFences = (PFN_vkWaitForFences)device_fn("vkWaitForFences");
                 g.fn.QueueSubmit = (PFN_vkQueueSubmit)device_fn("vkQueueSubmit");
+                g.fn.CreateQueryPool = (PFN_vkCreateQueryPool)device_fn("vkCreateQueryPool");
+                g.fn.DestroyQueryPool = (PFN_vkDestroyQueryPool)device_fn("vkDestroyQueryPool");
+                g.fn.CmdResetQueryPool = (PFN_vkCmdResetQueryPool)device_fn("vkCmdResetQueryPool");
+                g.fn.CmdWriteTimestamp = (PFN_vkCmdWriteTimestamp)device_fn("vkCmdWriteTimestamp");
+                g.fn.GetQueryPoolResults = (PFN_vkGetQueryPoolResults)device_fn("vkGetQueryPoolResults");
 
                 g.fn.GetDeviceQueue(g.device, g.queue_family, 0, &g.queue);
 
@@ -1130,7 +1159,8 @@ namespace rad
         duty_metrics get_duty_metrics()
         {
             std::lock_guard<std::mutex> lock(g_mutex);
-            return { duty.active_seconds(), duty_sleep_seconds, duty.submissions(), duty.longest_seconds() };
+            return { duty.active_seconds(), duty_sleep_seconds, duty.submissions(), duty.longest_seconds(),
+                     duty.charged_seconds(), duty.measured_seconds(), duty.measured_count() };
         }
 
         std::string device_name()
@@ -2568,6 +2598,7 @@ namespace rad
             struct ao_session
             {
                 bool active = false;
+                VkQueryPool timestamps = VK_NULL_HANDLE;
                 VkDescriptorPool pool = VK_NULL_HANDLE;
                 VkDescriptorSet set = VK_NULL_HANDLE;
                 gpu_buffer tnode_buf, normal_buf, sample_buf, out_buf, readback_buf, geometry_buf;
@@ -2608,6 +2639,11 @@ namespace rad
                 aosess.sample_buf.destroy();
                 aosess.out_buf.destroy();
                 aosess.readback_buf.destroy();
+                if (aosess.timestamps)
+                {
+                    g.fn.DestroyQueryPool(g.device, aosess.timestamps, nullptr);
+                    aosess.timestamps = VK_NULL_HANDLE;
+                }
                 if (aosess.pool)
                 {
                     g.fn.DestroyDescriptorPool(g.device, aosess.pool, nullptr);
@@ -2625,7 +2661,7 @@ namespace rad
             // The shared array in ao.comp covers up to AO level 5. For
             // smaller hemispheres a lane per sample avoids three barriers.
             const char *policy = std::getenv("SDHLT_GPU_PARALLEL_AO");
-            return directions <= 1026 && (policy && *policy ? *policy == '1' : directions >= 258);
+            return directions <= 1026 && (policy && *policy ? *policy == '1' : directions >= 66);
         }
 
         // The six axial receivers share exact cosine weights for the whole
@@ -2797,6 +2833,20 @@ namespace rad
             g.fn.UpdateDescriptorSets(g.device, 5, writes, 0, nullptr);
             aosess.max_samples = max_samples;
             aosess.num_normals = (uint32_t)(ao_normals.size() / 4);
+            // Only AO uses these optional Vulkan 1.0 timestamps. Its commands
+            // are synchronous, so neither query is reused before its fence.
+            const char *timing = std::getenv("SDHLT_GPU_TIMESTAMPS");
+            if (duty.limited() && g.timestamp_bits && g.timestamp_period > 0 &&
+                g.fn.CreateQueryPool && g.fn.DestroyQueryPool && g.fn.CmdResetQueryPool &&
+                g.fn.CmdWriteTimestamp && g.fn.GetQueryPoolResults && !(timing && *timing == '0'))
+            {
+                VkQueryPoolCreateInfo info = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+                info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+                info.queryCount = 2;
+                VkQueryPool pool = VK_NULL_HANDLE;
+                if (g.fn.CreateQueryPool(g.device, &info, nullptr, &pool) == VK_SUCCESS)
+                    aosess.timestamps = pool;
+            }
             aosess.active = true;
             return true;
         }
@@ -2845,6 +2895,11 @@ namespace rad
             if (!check_vk_locked("ao_run", "vkBeginCommandBuffer",
                     g.fn.BeginCommandBuffer(g.command_buffer, &cbbi)))
                 return false;
+            if (aosess.timestamps)
+            {
+                g.fn.CmdResetQueryPool(g.command_buffer, aosess.timestamps, 0, 2);
+                g.fn.CmdWriteTimestamp(g.command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, aosess.timestamps, 0);
+            }
             g.fn.CmdBindPipeline(g.command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, g.ao_pipeline);
             g.fn.CmdBindDescriptorSets(g.command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
                                        g.ao_pipeline_layout, 0, 1, &aosess.set, 0, nullptr);
@@ -2864,6 +2919,8 @@ namespace rad
             to_host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
             g.fn.CmdPipelineBarrier(g.command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                     VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &to_host, 0, nullptr, 0, nullptr);
+            if (aosess.timestamps)
+                g.fn.CmdWriteTimestamp(g.command_buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, aosess.timestamps, 1);
             if (!check_vk_locked("ao_run", "vkEndCommandBuffer",
                     g.fn.EndCommandBuffer(g.command_buffer)))
                 return false;
@@ -2875,7 +2932,7 @@ namespace rad
             submit.commandBufferCount = 1;
             submit.pCommandBuffers = &g.command_buffer;
             if (!queue_submit_locked("ao_run", submit, g.fence) ||
-                !wait_fences_locked("ao_run", 1, &g.fence))
+                !wait_fences_locked("ao_run", 1, &g.fence, aosess.timestamps))
                 return false;
             alphas.resize(count);
             std::memcpy(alphas.data(), aosess.readback_buf.mapped, (size_t)out_size);

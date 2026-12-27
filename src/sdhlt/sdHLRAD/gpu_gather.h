@@ -55,6 +55,7 @@ extern HybridAOJob *GpuHybridAOBeginFace(int capacity);
 extern void     GpuHybridAOAppend(HybridAOJob *job, int cell, const vec3_t pos, const vec3_t normal);
 extern bool     GpuHybridAOModels();
 extern bool     GpuHybridAOModelsOnly();
+extern bool     GpuHybridAOSplit();
 extern void     GpuHybridAOSubmit(HybridAOJob *job, size_t host_samples);
 extern void     GpuHybridAOCollect(HybridAOJob *job, vec_t *alphas);
 extern void     GpuHybridAOStart();

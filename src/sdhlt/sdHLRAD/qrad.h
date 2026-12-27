@@ -561,6 +561,9 @@ extern void     BuildDiffuseNormals ();
 extern void     EnsureSkyLevel (int level);
 extern void     EnsureSkyParents (int level);
 extern void     BuildFacelights(int facenum);
+#ifdef SDHLT_GPU
+extern void     BuildFacelightsHybrid(int threadnum);
+#endif
 extern void     RadCpuFaceCacheArguments(int argc, char **argv);
 extern int      RadCpuFaceCacheBegin();
 extern void     RadCpuFaceCacheEnd(bool cacheable = true);
@@ -581,6 +584,7 @@ extern int      TestLine(const vec3_t start, const vec3_t stop
 extern int      FindTnodeForSphere(const vec3_t center, vec_t radius);
 extern int      RefineTnodeForAxialBounds(int node, const vec3_t mins, const vec3_t maxs);
 extern int      RefineTnodeForBounds(int node, const vec3_t mins, const vec3_t maxs);
+extern int      AOIndependentAxis(int node, const vec3_t mins, const vec3_t maxs);
 extern bool     TestBoxAllEmpty(int node, const vec3_t mins, const vec3_t maxs, int& content, int& budget);
 extern bool     TestBoxAllSolid(int node, const vec3_t mins, const vec3_t maxs, int& budget);
 extern int      ClassifyAOBoxFast(int node, const vec3_t seg_mins, const vec3_t seg_maxs,
@@ -600,6 +604,7 @@ extern bool     TryClassifyAOSingleWall(int node, const vec3_t spot_min, const v
                                         single_tnode_t& out, int budget);
 extern bool     TestLineSolidFromNode(int start_node, const vec3_t start, const vec3_t stop);
 extern int      VisiblePCFTaps4(int start_node, const vec_t* const taps[4], const vec3_t target);
+extern int      SkyPCFTaps4(const vec_t* const taps[4], const vec3_t offset);
 extern int      VisiblePatchLights4(const vec3_t pos, const vec3_t targets[4]);
 extern int      TestLineFromNode(int start_node, const vec3_t start, const vec3_t stop
 						 , vec_t *skyhitout = NULL

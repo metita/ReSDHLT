@@ -93,9 +93,29 @@ int traceStudio(float sx, float sy, float sz, float ex, float ey, float ez)
 #else
     // Iterate set bits, preserving model order and CPU fallback precedence.
     uint nextModel = 0u;
+#ifdef AO_PARALLEL
+    uint words = groupWords;
+    uint bits = 0u;
+    uint base = 0u;
+#endif
     while (nextModel < nmodels)
     {
         uint m = nextModel++;
+#ifdef AO_PARALLEL
+        if (nmodels <= 1024u)
+        {
+            if (bits == 0u)
+            {
+                if (words == 0u) break;
+                uint word = uint(findLSB(words));
+                words &= words - 1u;
+                bits = groupMask[word];
+                base = word * 32u;
+            }
+            m = base + uint(findLSB(bits));
+            bits &= bits - 1u;
+        }
+#else
         if (nmodels <= 128u)
         {
             uint word = m >> 5u;
@@ -108,6 +128,7 @@ int traceStudio(float sx, float sy, float sz, float ex, float ey, float ez)
             m = word * 32u + uint(findLSB(bits));
             nextModel = m + 1u;
         }
+#endif
 #endif
         uint mbase = studioBoxOfs + 9u + m * 12u;
         if (!segHitsAABB(sx, sy, sz, ex, ey, ez, mbase))
