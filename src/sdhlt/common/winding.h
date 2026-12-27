@@ -104,6 +104,7 @@ public:
     // Misc
 private:
     void initFromPlane(const vec3_t normal, const vec_t dist);
+    bool clipFront(const vec3_t normal, vec_t dist, bool keepon, vec_t epsilon);
 
 public:
     // Data

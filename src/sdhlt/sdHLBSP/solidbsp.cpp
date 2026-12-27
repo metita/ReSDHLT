@@ -1707,8 +1707,7 @@ static void     BuildBspTree_r(node_t* node)
 	{
 		for (int k = 0; k < 2; k++)
 		{
-			dplane_t p;
-			brush_t *copy, *front, *back;
+			dplane_t p = {};
 			if (k == 0)
 			{ // front child
 				VectorCopy (g_dplanes[split->planenum].normal, p.normal);
@@ -1719,19 +1718,15 @@ static void     BuildBspTree_r(node_t* node)
 				VecSubtractVector (0, g_dplanes[split->planenum].normal, p.normal);
 				p.dist = -g_dplanes[split->planenum].dist - BOUNDS_EXPANSION;
 			}
-			copy = NewBrushFromBrush (node->boundsbrush);
-			SplitBrush (copy, &p, &front, &back);
-			if (back)
-			{
-				FreeBrush (back);
-			}
-			if (!front)
+			// Each child keeps only the front of its own expanded plane.
+			// SplitBrush consumes its input, so only the first needs a copy.
+			brush_t *bounds = k == 0 ? NewBrushFromBrush (node->boundsbrush) : node->boundsbrush;
+			SplitBrush (bounds, &p, &node->children[k]->boundsbrush, NULL);
+			if (!node->children[k]->boundsbrush)
 			{
 				Warning ("BuildBspTree_r: bounds was clipped away at (%f,%f,%f)-(%f,%f,%f).", node->loosemins[0], node->loosemins[1], node->loosemins[2], node->loosemaxs[0], node->loosemaxs[1], node->loosemaxs[2]);
 			}
-			node->children[k]->boundsbrush = front;
 		}
-		FreeBrush (node->boundsbrush);
 	}
 	node->boundsbrush = NULL;
 
@@ -1774,11 +1769,16 @@ node_t*         SolidBSP(const surfchain_t* const surfhead,
     headnode->surfaces = surfhead->surfaces;
 	headnode->detailbrushes = detailbrushes;
 	headnode->isdetail = false;
-	vec3_t brushmins, brushmaxs;
-	VectorAddVec (surfhead->mins, -SIDESPACE, brushmins);
-	VectorAddVec (surfhead->maxs, SIDESPACE, brushmaxs);
-	headnode->boundsbrush = BrushFromBox (brushmins, brushmaxs);
-
+	// Only the draw hull writes loose bounds for detail nodes and leaves.
+	// Clipnodes use the planes and contents. Keep the diagnostic walk for
+	// verbose/developer runs, including warnings about clipped-away bounds.
+	if (g_hullnum == 0 || g_verbose || g_developer != DEFAULT_DEVELOPER)
+	{
+		vec3_t brushmins, brushmaxs;
+		VectorAddVec (surfhead->mins, -SIDESPACE, brushmins);
+		VectorAddVec (surfhead->maxs, SIDESPACE, brushmaxs);
+		headnode->boundsbrush = BrushFromBox (brushmins, brushmaxs);
+	}
 
     // generate six portals that enclose the entire world
     MakeHeadnodePortals(headnode, surfhead->mins, surfhead->maxs);

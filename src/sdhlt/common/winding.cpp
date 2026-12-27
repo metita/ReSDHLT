@@ -390,9 +390,8 @@ void Winding::initFromPlane(const vec3_t normal, const vec_t dist)
     VectorScale(vright, BOGUS_RANGE, vright);
 
     // project a really big     axis aligned box onto the plane
-    m_NumPoints = 4;
+    m_NumPoints = m_MaxPoints = 4;
 #ifdef SDHLRAD
-    m_MaxPoints = 4;
     m_Points = allocPoints(m_MaxPoints);
 #else
     m_Points = new vec3_t[m_NumPoints];
@@ -429,6 +428,7 @@ Winding::Winding(const dface_t& face
     m_MaxPoints = (m_NumPoints + 3) & ~3;
     m_Points = m_NumPoints ? allocPoints(m_MaxPoints) : NULL;
 #else
+    m_MaxPoints = m_NumPoints;
     m_Points = new vec3_t[m_NumPoints];
 #endif
 
@@ -679,55 +679,9 @@ bool          Winding::Chop(const vec3_t normal, const vec_t dist
 							, vec_t epsilon
 							)
 {
-    Winding*      f;
-    Winding*      b;
-
-    Clip(normal, dist, &f, &b
-		, epsilon
-		);
-    if (b)
-    {
-        delete b;
-    }
-
-    if (f)
-    {
-#ifdef SDHLRAD
-        freePoints();
-        m_NumPoints = f->m_NumPoints;
-        m_MaxPoints = f->m_MaxPoints;
-        if (f->m_Points == f->m_InlinePoints)
-        {
-            m_Points = m_InlinePoints;
-            memcpy(m_Points, f->m_InlinePoints, sizeof(vec3_t) * m_NumPoints);
-        }
-        else
-        {
-            m_Points = f->m_Points;
-            f->m_Points = NULL;
-        }
-#else
-        delete[] m_Points;
-        m_NumPoints = f->m_NumPoints;
-        m_Points = f->m_Points;
-        f->m_Points = NULL;
-#endif
-        delete f;
-        return true;
-    }
-    else
-    {
-        m_NumPoints = 0;
-#ifdef SDHLRAD
-        freePoints();
-        m_Points = NULL;
-        m_MaxPoints = 0;
-#else
-        delete[] m_Points;
-        m_Points = NULL;
-#endif
-        return false;
-    }
+    // CSG only keeps the front. Passing through dplane_t here would narrow
+    // its double-precision brush planes to the float BSP format.
+    return clipFront(normal, dist, false, epsilon);
 }
 
 int             Winding::WindingOnPlaneSide(const vec3_t normal, const vec_t dist
@@ -779,20 +733,30 @@ bool Winding::Clip(const dplane_t& split, bool keepon
 				   , vec_t epsilon
 				   )
 {
-    vec_t           dists[MAX_POINTS_ON_WINDING];
-    int             sides[MAX_POINTS_ON_WINDING];
+    vec3_t normal;
+    VectorCopy(split.normal, normal);
+    return clipFront(normal, split.dist, keepon, epsilon);
+}
+
+bool Winding::clipFront(const vec3_t normal, vec_t dist, bool keepon, vec_t epsilon)
+{
+    // The last edge reads a copy of the first vertex's classification.
+    vec_t           dists[MAX_POINTS_ON_WINDING + 1];
+    int             sides[MAX_POINTS_ON_WINDING + 1];
     int             counts[3];
     vec_t           dot;
     int             i, j;
 
     counts[0] = counts[1] = counts[2] = 0;
 
+    if (m_NumPoints > MAX_POINTS_ON_WINDING)
+        Error("Winding::Clip : MAX_POINTS_ON_WINDING");
+
     // determine sides for each point
-    // do this exactly, with no epsilon so tiny portals still work
     for (i = 0; i < m_NumPoints; i++)
     {
-        dot = DotProduct(m_Points[i], split.normal);
-        dot -= split.dist;
+        dot = DotProduct(m_Points[i], normal);
+        dot -= dist;
         dists[i] = dot;
         if (dot > ON_EPSILON)
         {
@@ -808,9 +772,6 @@ bool Winding::Clip(const dplane_t& split, bool keepon
         }
         counts[sides[i]]++;
     }
-    sides[i] = sides[0];
-    dists[i] = dists[0];
-
     if (keepon && !counts[0] && !counts[1])
     {
         return true;
@@ -818,15 +779,7 @@ bool Winding::Clip(const dplane_t& split, bool keepon
 
     if (!counts[0])
     {
-#ifdef SDHLRAD
-        freePoints();
-        m_Points = NULL;
-        m_NumPoints = m_MaxPoints = 0;
-#else
-        delete[] m_Points;
-        m_Points = NULL;
-        m_NumPoints = 0;
-#endif
+        Reset();
         return false;
     }
 
@@ -835,9 +788,17 @@ bool Winding::Clip(const dplane_t& split, bool keepon
         return true;
     }
 
+    sides[i] = sides[0];
+    dists[i] = dists[0];
     unsigned maxpts = m_NumPoints + 4;                            // can't use counts[0]+2 because of fp grouping errors
     unsigned newNumPoints = 0;
-#ifdef SDHLRAD
+#ifdef SDHLCSG
+    // Most brush faces are small. Allow one input and one crossing per edge
+    // so even malformed faces fit in scratch space until the limit checks.
+    const unsigned scratchSize = m_NumPoints * 2;
+    vec3_t stackPoints[24];
+    vec3_t* newPoints = scratchSize <= 24 ? stackPoints : new vec3_t[scratchSize];
+#elif defined(SDHLRAD)
     vec3_t stackPoints[MAX_POINTS_ON_WINDING];
     vec3_t* newPoints = (maxpts <= MAX_POINTS_ON_WINDING) ? stackPoints : new vec3_t[maxpts];
 #else
@@ -877,10 +838,10 @@ bool Winding::Clip(const dplane_t& split, bool keepon
         dot = dists[i] / (dists[i] - dists[i + 1]);
         for (j = 0; j < 3; j++)
         {                                                  // avoid round off error when possible
-            if (split.normal[j] == 1)
-                mid[j] = split.dist;
-            else if (split.normal[j] == -1)
-                mid[j] = -split.dist;
+            if (normal[j] == 1)
+                mid[j] = dist;
+            else if (normal[j] == -1)
+                mid[j] = -dist;
             else
                 mid[j] = p1[j] + dot * (p2[j] - p1[j]);
         }
@@ -894,51 +855,49 @@ bool Winding::Clip(const dplane_t& split, bool keepon
         Error("Winding::Clip : points exceeded estimate");
     }
 
-#ifdef SDHLRAD
+#ifdef SDHLCSG
+    // Both sides receive every split point and on-plane vertex. Preserve
+    // Chop's original limit checks without materializing the discarded side.
+    const unsigned backPoints = newNumPoints - counts[SIDE_FRONT] + counts[SIDE_BACK];
+    if (backPoints > maxpts)
+        Error("Winding::Clip : points exceeded estimate");
+    if (newNumPoints > MAX_POINTS_ON_WINDING || backPoints > MAX_POINTS_ON_WINDING)
+        Error("Winding::Clip : MAX_POINTS_ON_WINDING");
+#endif
+
+#if defined(SDHLCSG) || defined(SDHLRAD)
     if (newPoints == stackPoints)
     {
         if (newNumPoints > m_MaxPoints)
         {
-            freePoints();
+            Reset();
             m_MaxPoints = (newNumPoints + 3) & ~3;
+#ifdef SDHLRAD
             m_Points = allocPoints(m_MaxPoints);
+#else
+            m_Points = new vec3_t[m_MaxPoints];
+#endif
         }
         memcpy(m_Points, stackPoints, sizeof(vec3_t) * newNumPoints);
     }
     else
+#endif
     {
-        freePoints();
+        Reset();
         m_Points = newPoints;
+#ifdef SDHLCSG
+        m_MaxPoints = scratchSize;
+#else
         m_MaxPoints = maxpts;
+#endif
     }
     m_NumPoints = newNumPoints;
-
-    RemoveColinearPoints(
-		epsilon
-		);
-	if (m_NumPoints == 0)
-	{
-		freePoints();
-		m_Points = NULL;
-		m_NumPoints = m_MaxPoints = 0;
-		return false;
-	}
-#else
-    delete[] m_Points;
-    m_Points = newPoints;
-    m_NumPoints = newNumPoints;
-
-    RemoveColinearPoints(
-		epsilon
-		);
-	if (m_NumPoints == 0)
-	{
-		delete[] m_Points;
-		m_Points = NULL;
-		m_NumPoints = 0;
-		return false;
-	}
-#endif
+    RemoveColinearPoints(epsilon);
+    if (!m_NumPoints)
+    {
+        Reset();
+        return false;
+    }
 
     return true;
 }

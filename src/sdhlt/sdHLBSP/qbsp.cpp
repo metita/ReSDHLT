@@ -653,6 +653,20 @@ void SplitBrush (brush_t *in, const dplane_t *split, brush_t **front, brush_t **
 		if (onfront && onback)
 			break;
 	}
+
+	// Loose bounds only need the front half. Keep the same side test and
+	// clipping epsilon, but avoid building a back brush just to destroy it.
+	// Detail brushes always request both halves and follow the full split.
+	if (!back)
+	{
+		*front = onfront ? in : NULL;
+		if (!onfront)
+			FreeBrush (in);
+		else if (onback)
+			ClipBrush (front, split, NORMAL_EPSILON);
+		return;
+	}
+
 	if (!onfront && !onback)
 	{
 		FreeBrush (in);
