@@ -539,6 +539,12 @@ if (BUILD_TESTING)
                 "-DSDHLT_SOURCE_DIR=${CMAKE_SOURCE_DIR}"
                 -P "${CMAKE_SOURCE_DIR}/tests/package_smoke.cmake")
         set_tests_properties(package-layout-smoke PROPERTIES TIMEOUT 120)
+        add_test(NAME nulldetail-texture
+            COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_SOURCE_DIR}/tests/nulldetail_texture.py"
+                --tools-dir "$<TARGET_FILE_DIR:CSG>"
+                --sdhlt-wad "${CMAKE_SOURCE_DIR}/tools/sdhlt.wad")
+        set_tests_properties(nulldetail-texture PROPERTIES TIMEOUT 120)
     else()
         message(WARNING "${CMAKE_PROJECT_NAME} > Python was not found; package-layout-smoke is disabled")
     endif()

@@ -102,6 +102,7 @@ These two usually give large reductions in face count on irregular geometry, whi
 | `CLIP` | Collision with no visible face. For smoothing stairs and edges |
 | `CLIPBEVEL` / `CLIPBEVELBRUSH` | Beveled collision, avoids getting stuck on corners |
 | `NOCLIP` | Visible but with no collision |
+| `NULLDETAIL` | Discards this face like `NULL` and promotes only this brush to `detaillevel + 1` (with `chopdown = 0`) while keeping full collision on all hulls. Prevents bars/trims inside the same brush entity (e.g. `func_door`) from chopping adjacent frame faces. Also accepts `NULLDETAIL1`..`NULLDETAIL9` and `DETAILBRUSH` |
 | `BEVEL` | Bevels clipnodes, against getting stuck on protrusions |
 | `SPLITFACE` | Subdivides the faces it touches along its edges (equivalent to `zhlt_chopdown`) |
 | `ORIGIN` | Defines the rotation point of brush entities |

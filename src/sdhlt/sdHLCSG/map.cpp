@@ -684,6 +684,7 @@ static void ParseBrush(entity_t* mapent)
 		}
 	}
     mapent->numbrushes++;
+	const int base_detaillevel = b->detaillevel;
 	ok = GetToken(true);
 
     while (ok) //Loop through brush sides
@@ -736,6 +737,43 @@ static void ParseBrush(entity_t* mapent)
 			{
 				strcpy (g_token, "NULL");
 				b->noclip = true;
+			}
+			// NULLDETAIL / NULLDETAIL1..9 (and DETAILBRUSH / DETAILBRUSH1..9):
+			// discard this face like NULL and promote only this brush to a
+			// higher detaillevel so it does not chop lower-detail brushes in
+			// the same entity (e.g. bars inside a func_door) while keeping
+			// full collision on all hulls.
+			{
+				const char* suffix = NULL;
+				if (!strncasecmp (g_token, "NULLDETAIL", 10))
+				{
+					suffix = g_token + 10;
+				}
+				else if (!strncasecmp (g_token, "DETAILBRUSH", 11))
+				{
+					suffix = g_token + 11;
+				}
+				if (suffix)
+				{
+					int target = 0;
+					if (suffix[0] == '\0')
+					{
+						target = base_detaillevel + 1;
+					}
+					else if (suffix[0] >= '1' && suffix[0] <= '9' && suffix[1] == '\0')
+					{
+						target = suffix[0] - '0';
+					}
+					if (target > 0)
+					{
+						strcpy (g_token, "NULL");
+						if (b->detaillevel < target)
+						{
+							b->detaillevel = target;
+						}
+						b->chopdown = 0;
+					}
+				}
 			}
 			if (!strncasecmp (g_token, "BEVELBRUSH", 10))
 			{

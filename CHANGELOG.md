@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+- Add `NULLDETAIL` tool texture (with `DETAILBRUSH` alias and optional `1`–`9`
+  level suffix) in `sdHLCSG` and `sdhlt.wad`: discards the painted face like
+  `NULL` and promotes only that solid brush to a higher `detaillevel`
+  (`chopdown = 0`) while keeping full collision on hull 0 and clip hulls 1–3,
+  preventing detail brushes inside brush entities (such as bars in a
+  `func_door`) from chopping adjacent frame faces.
+
 ## [2.9.0] - 2026-12-27
 
 - RAD can overlap tiled CPU lighting with Vulkan ambient occlusion. A bounded
