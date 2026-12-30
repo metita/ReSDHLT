@@ -58,6 +58,8 @@ jobs:
             # Exercise the binaries that will actually go into the archive.
             python tests/geometry_pipeline.py --tools-dir "staging/$variant" --grid 10 --legacy-merge
             if ($LASTEXITCODE) { throw "Geometry pipeline regression failed for $variant" }
+            python tests/nulldetail_texture.py --tools-dir "staging/$variant" --sdhlt-wad "tools/sdhlt.wad"
+            if ($LASTEXITCODE) { throw "NULLDETAIL tool texture regression failed for $variant" }
             python tests/lightmap_output.py --tools-dir "staging/$variant"
             if ($LASTEXITCODE) { throw "RAD lightmap regression failed for $variant" }
             python tests/rad_presets.py --tools-dir "staging/$variant"
