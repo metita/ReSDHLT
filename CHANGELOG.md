@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.10.2] - 2026-12-30
+
+- Prefer tiled CPU direct lighting in sdHLRAD GPU auto mode when many sun
+  directions dominate PCF work. Preserve sunlight spread, shadow settings
+  and the existing GPU transfer policy. Forced Vulkan remains available.
+
 ## [2.10.1] - 2026-12-30
 
 - Accept up to 96 vertices per CSG polygon in sdHLBSP, including collision

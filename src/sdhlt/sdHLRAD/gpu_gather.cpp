@@ -1559,7 +1559,13 @@ bool GpuBuildFacelights ()
         // A long per-sample loop duplicates thousands of shadow rays the
         // CPU can prove together for an entire tile. Under a duty target
         // even one such item can monopolize the queue. Offload AO instead.
-        const bool dense = stats.surface >= 1024 ||
+        // With PCF the Vulkan sun loop traces each direction independently
+        // per sample. CPU tiles can prove visibility for neighboring samples
+        // together. Prefer them when the sun dominates and its four corner
+        // taps alone account for at least 1024 potential rays per sample.
+        const bool spread_pcf = g_pcf > 1 && stats.sky_rays >= 1024 / taps &&
+            stats.sky_rays >= stats.surface + stats.point_spot;
+        const bool dense = spread_pcf || stats.surface >= 1024 ||
             (g_gpu_duty < 100 && stats.total >= 1024 && (g_pcf > 1 || num_models)) ||
             (g_gpu_duty <= 50 && stats.surface >= 128);
         // A BSP-only hemisphere is cheap in the tiled path, and small maps
@@ -1579,7 +1585,11 @@ bool GpuBuildFacelights ()
             Log ("GPU auto: AO level %d on %d faces with %d shadow models\n", g_ao_level, g_numfaces, num_models);
         if (!hybrid_ao && dense && !g_lightcache && !(policy && !std::strcmp (policy, "0")))
         {
-            Log ("GPU auto: tiled CPU direct lighting for %zu active lights, transfer policy unchanged\n", stats.total);
+            if (spread_pcf)
+                Log ("GPU auto: tiled CPU direct lighting for %zu sun directions with PCF %dx%d, transfer policy unchanged\n",
+                     stats.sky_rays, g_pcf, g_pcf);
+            else
+                Log ("GPU auto: tiled CPU direct lighting for %zu active lights, transfer policy unchanged\n", stats.total);
             return false;
         }
         if (!hybrid_ao && (!heavy_ao || !offload_ao) && small_direct)

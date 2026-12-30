@@ -108,6 +108,28 @@ def check(directory, tools, reference):
                                  f"changed {sum(d > 0 for d in diffs)}, max delta {max(diffs)}")
         print(f"PASS PCF {n}: {len(cpu)} identical lighting bytes", flush=True)
 
+    # A broad sun with PCF should keep all directions but use tile proofs.
+    path = directory / "room.map"
+    text = path.read_text(encoding="ascii")
+    path.write_text(text.replace('"pitch" "-60"', '"pitch" "-60"\n"_spread" "6"'), encoding="ascii")
+    run(tools, "sdHLCSG", "-wadinclude", "room.wad")
+    run(tools, "sdHLBSP")
+    run(tools, "sdHLVIS", "-full")
+    unlit = bsp.read_bytes()
+    cpu = render(tools, 2)
+    bsp.write_bytes(unlit)
+    log = run(tools, "sdHLRAD", "-extra", "-bounce", "0", "-softsky", "1",
+              "-skylevel", "4", "-pcf", "2", "-gpuauto")
+    if "sun directions with PCF 2x2" not in log:
+        raise AssertionError(log[-3500:])
+    data = bsp.read_bytes()
+    start, size = struct.unpack_from("<II", data, 4 + 8 * 8)
+    if data[start:start + size] != cpu:
+        raise AssertionError("Auto changed spread sunlight")
+    if cpu != render(tools, 2, gpu=True):
+        raise AssertionError("Forced Vulkan and tiled CPU disagree on spread sunlight")
+    print("PASS spread sun: auto, CPU and forced Vulkan agree", flush=True)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
