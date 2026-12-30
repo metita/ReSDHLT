@@ -92,6 +92,7 @@ jobs:
     - name: Run geometry and RAD regressions on Linux
       if: runner.os == 'Linux'
       run: |
+        python3 tests/large_faces.py --tools-dir tools
         python3 tests/geometry_pipeline.py --tools-dir tools --grid 10 --legacy-merge
         python3 tests/test_nvidia_guard.py
         python3 tests/lightmap_output.py --tools-dir tools
@@ -108,6 +109,8 @@ jobs:
       if: runner.os == 'Windows'
       shell: pwsh
       run: |
+        python tests/large_faces.py --tools-dir tools/Release
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
         python tests/geometry_pipeline.py --tools-dir tools/Release --grid 10 --legacy-merge
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
         python tests/lightmap_output.py --tools-dir tools/Release

@@ -147,7 +147,7 @@ static face_t*  TryMerge(face_t* f1, face_t* f2)
     //
     // build the new polygon
     //
-    if (f1->numpoints + f2->numpoints > MAXEDGES)
+    if (f1->numpoints + f2->numpoints > MAX_MERGE_EDGES)
     {
         //              Error ("TryMerge: too many edges!");
         return NULL;

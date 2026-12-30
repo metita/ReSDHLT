@@ -539,6 +539,11 @@ if (BUILD_TESTING)
                 "-DSDHLT_SOURCE_DIR=${CMAKE_SOURCE_DIR}"
                 -P "${CMAKE_SOURCE_DIR}/tests/package_smoke.cmake")
         set_tests_properties(package-layout-smoke PROPERTIES TIMEOUT 120)
+        add_test(NAME large-faces
+            COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_SOURCE_DIR}/tests/large_faces.py"
+                --tools-dir "$<TARGET_FILE_DIR:CSG>")
+        set_tests_properties(large-faces PROPERTIES TIMEOUT 120)
         add_test(NAME nulldetail-texture
             COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_SOURCE_DIR}/tests/nulldetail_texture.py"

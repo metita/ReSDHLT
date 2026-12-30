@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.10.1] - 2026-12-30
+
+- Accept up to 96 vertices per CSG polygon in sdHLBSP, including collision
+  hulls. Split large draw faces to retain the 28-edge output limit even
+  with `-notjunc`. Report the actual vertex count and limit on failure.
+
 ## [2.10.0] - 2026-12-30
 
 - Add `NULLDETAIL` tool texture (with `DETAILBRUSH` alias and optional `1`–`9`

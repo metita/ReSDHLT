@@ -335,35 +335,33 @@ static void     SplitFaceTmp(face_t* in, const dplane_t* const split, face_t** f
     *back = newf = NewFaceFromFace(in);
     *front = new2 = NewFaceFromFace(in);
 
+    auto appendPoint = [](face_t* face, const vec3_t point) {
+        if (face->numpoints >= MAXEDGES)
+            Error("SplitFace: exceeded %i vertices while clipping", MAXEDGES);
+        VectorCopy(point, face->pts[face->numpoints]);
+        ++face->numpoints;
+    };
+
     // distribute the points and generate splits
 
     for (i = 0; i < in->numpoints; i++)
     {
-        if (newf->numpoints > MAXEDGES || new2->numpoints > MAXEDGES)
-        {
-            Error("SplitFace: numpoints > MAXEDGES");
-        }
-
         p1 = in->pts[i];
 
         if (sides[i] == SIDE_ON)
         {
-            VectorCopy(p1, newf->pts[newf->numpoints]);
-            newf->numpoints++;
-            VectorCopy(p1, new2->pts[new2->numpoints]);
-            new2->numpoints++;
+            appendPoint(newf, p1);
+            appendPoint(new2, p1);
             continue;
         }
 
         if (sides[i] == SIDE_FRONT)
         {
-            VectorCopy(p1, new2->pts[new2->numpoints]);
-            new2->numpoints++;
+            appendPoint(new2, p1);
         }
         else
         {
-            VectorCopy(p1, newf->pts[newf->numpoints]);
-            newf->numpoints++;
+            appendPoint(newf, p1);
         }
 
         if (sides[i + 1] == SIDE_ON || sides[i + 1] == sides[i])
@@ -391,16 +389,10 @@ static void     SplitFaceTmp(face_t* in, const dplane_t* const split, face_t** f
             }
         }
 
-        VectorCopy(mid, newf->pts[newf->numpoints]);
-        newf->numpoints++;
-        VectorCopy(mid, new2->pts[new2->numpoints]);
-        new2->numpoints++;
+        appendPoint(newf, mid);
+        appendPoint(new2, mid);
     }
 
-    if (newf->numpoints > MAXEDGES || new2->numpoints > MAXEDGES)
-    {
-        Error("SplitFace: numpoints > MAXEDGES");
-    }
 	auto removeColinearInPlace = [](vec3_t* pts, int& numpts) {
 		vec3_t v1, v2;
 		for (int k = 0; k < numpts; k++)
@@ -1031,9 +1023,9 @@ static surfchain_t* ReadSurfs(FILE* file)
                 Error("ReadSurfs (line %i): scanf failure", line);
             }
         }
-        if (numpoints > MAXPOINTS)
+        if (numpoints < 0 || numpoints > MAX_INPUT_POINTS)
         {
-            Error("ReadSurfs (line %i): %i > MAXPOINTS\nThis is caused by a face with too many verticies (typically found on end-caps of high-poly cylinders)\n", line, numpoints);
+            Error("ReadSurfs (line %i): invalid face vertex count %i (maximum %i). Split the brush or reduce its sides.", line, numpoints, MAX_INPUT_POINTS);
         }
         if (planenum > g_numplanes)
         {
@@ -1084,7 +1076,7 @@ static surfchain_t* ReadSurfs(FILE* file)
 
         if (is_bin)
         {
-            double pts_buf[MAXPOINTS][3];
+            double pts_buf[MAX_INPUT_POINTS][3];
             if (fread(pts_buf, sizeof(double) * 3, f->numpoints, file) != (size_t)f->numpoints)
                 Error("::ReadSurfs (bin), fread of points failed");
             for (i = 0; i < f->numpoints; i++)

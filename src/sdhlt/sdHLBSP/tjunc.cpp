@@ -556,12 +556,27 @@ static void     tjunc_fix_r(node_t* node)
         return;
     }
 
-    newlist = NULL;
+    newlist = g_notjunc ? node->faces : NULL;
 
     for (f = node->faces; f; f = next)
     {
         next = f->next;
-        FixFaceEdges(f);
+        if (g_notjunc)
+        {
+            if (f->numpoints <= MAXPOINTS)
+                continue;
+
+            // Keep the original face in place and splice its fragments after it.
+            face_t* head = newlist;
+            newlist = next;
+            face_t copy = *f;
+            SplitFaceForTjunc(&copy, f);
+            newlist = head;
+        }
+        else
+        {
+            FixFaceEdges(f);
+        }
     }
 
     node->faces = newlist;
@@ -585,6 +600,8 @@ void            tjunc(node_t* headnode)
 
     if (g_notjunc)
     {
+        // Skip edge insertion, but still cap the size of draw faces.
+        tjunc_fix_r(headnode);
         return;
     }
 

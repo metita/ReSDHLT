@@ -64,8 +64,11 @@
 #endif
 
 
-#define	MAXEDGES			48                 // 32
-#define	MAXPOINTS			28                 // don't let a base face get past this
+// Collision hull expansion can add corners beyond the source brush count.
+constexpr int MAX_INPUT_POINTS = 96;
+constexpr int MAXEDGES = MAX_INPUT_POINTS + 16; // room for BSP clipping
+constexpr int MAX_MERGE_EDGES = 48; // preserve the existing merge policy
+constexpr int MAXPOINTS = 28; // final draw faces after subdivision
                                                                               // because it can be split more later
 #define MAXNODESIZE     1024                               // Valve default is 1024
 
